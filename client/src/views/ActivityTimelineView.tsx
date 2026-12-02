@@ -42,7 +42,7 @@ export const ActivityTimelineView: React.FC<ActivityTimelineViewProps> = ({ snap
                 </div>
                 <div className="timeline-content">
                   <div className="timeline-header">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <div className="timeline-title" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                       <strong style={{ fontSize: '13px', color: '#fff' }}>{evt.type}</strong>
                       {evt.agentId && (
                         <span className="status-pill status-idle btn-sm" style={{ padding: '2px 6px', fontSize: '10px' }}>

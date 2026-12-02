@@ -84,6 +84,7 @@ const loadSettings = (): BoardSettings => {
 export const KanbanBoardView: React.FC<KanbanBoardViewProps> = ({ snapshot, onRefresh }) => {
   const [settings, setSettings] = useState<BoardSettings>(loadSettings);
   const [showSettings, setShowSettings] = useState(false);
+  const [descExpanded, setDescExpanded] = useState(false);
   const [selectedTask, setSelectedTask] = useState<BoardTask | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [createColumn, setCreateColumn] = useState<BoardColumn>('backlog');
@@ -101,6 +102,8 @@ export const KanbanBoardView: React.FC<KanbanBoardViewProps> = ({ snapshot, onRe
   const [newCreatedBy, setNewCreatedBy] = useState('Lead');
 
   const board = snapshot?.board;
+  // Descriptions longer than this are collapsed in the detail panel
+  const isLongDescription = !!selectedTask && (selectedTask.description.length > 500 || selectedTask.description.split('\n').length > 10);
   const columns = board?.columns || ['backlog', 'todo', 'in-progress', 'review', 'done'];
   const tasks = board?.tasks || [];
   const agents = snapshot?.agents || [];
@@ -333,8 +336,9 @@ export const KanbanBoardView: React.FC<KanbanBoardViewProps> = ({ snapshot, onRe
             <div
               role="dialog"
               aria-label="Board settings"
+              className="board-settings-panel"
               style={{
-                position: 'absolute', top: '100%', right: 0, marginTop: '8px', zIndex: 20, width: '300px',
+                position: 'absolute', top: '100%', right: 0, marginTop: '8px', zIndex: 20, width: '300px', maxWidth: 'calc(100vw - 24px)',
                 background: 'var(--bg-card)', border: '1px solid var(--border-accent)', borderRadius: '10px',
                 padding: '14px', boxShadow: '0 12px 32px rgba(0,0,0,0.45)'
               }}
@@ -381,7 +385,7 @@ export const KanbanBoardView: React.FC<KanbanBoardViewProps> = ({ snapshot, onRe
       </div>
 
       {/* Board */}
-      <div style={{
+      <div className="kanban-scroller" style={{
         display: 'flex',
         gap: '12px',
         overflowX: 'auto',
@@ -396,6 +400,7 @@ export const KanbanBoardView: React.FC<KanbanBoardViewProps> = ({ snapshot, onRe
           return (
             <div
               key={col}
+              className="kanban-col"
               onDragOver={handleDragOver}
               onDrop={(e) => handleDrop(e, col)}
               style={{
@@ -479,7 +484,7 @@ export const KanbanBoardView: React.FC<KanbanBoardViewProps> = ({ snapshot, onRe
                       key={task.id}
                       draggable
                       onDragStart={(e) => handleDragStart(e, task.id)}
-                      onClick={() => setSelectedTask(task)}
+                      onClick={() => { setSelectedTask(task); setDescExpanded(false); }}
                       style={{
                         background: 'var(--bg-secondary)',
                         borderRadius: '8px',
@@ -694,7 +699,7 @@ export const KanbanBoardView: React.FC<KanbanBoardViewProps> = ({ snapshot, onRe
             </div>
 
             {/* Meta grid */}
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', padding: '14px 0', borderBottom: '1px solid var(--border-subtle)' }}>
+            <div className="meta-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', padding: '14px 0', borderBottom: '1px solid var(--border-subtle)' }}>
               <div>
                 <div className="form-label">Column</div>
                 <select
@@ -739,8 +744,18 @@ export const KanbanBoardView: React.FC<KanbanBoardViewProps> = ({ snapshot, onRe
             {/* Description */}
             {selectedTask.description && (
               <div style={{ padding: '12px 0', borderBottom: '1px solid var(--border-subtle)' }}>
-                <div className="form-label">Description</div>
-                <Markdown source={selectedTask.description} />
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <div className="form-label">Description</div>
+                  {isLongDescription && (
+                    <button className="link-button" onClick={() => setDescExpanded(v => !v)}>
+                      {descExpanded ? 'Show less' : 'Show more'}
+                    </button>
+                  )}
+                </div>
+                {/* A long description is collapsed so the comments below stay readable */}
+                <div className={isLongDescription && !descExpanded ? 'desc-collapsed' : undefined}>
+                  <Markdown source={selectedTask.description} />
+                </div>
               </div>
             )}
 
@@ -765,7 +780,7 @@ export const KanbanBoardView: React.FC<KanbanBoardViewProps> = ({ snapshot, onRe
             )}
 
             {/* Comments */}
-            <div style={{ flex: 1, overflow: 'auto', padding: '12px 0' }}>
+            <div style={{ padding: '12px 0' }}>
               <div className="form-label">
                 Comments ({selectedTask.comments.length})
               </div>

@@ -134,6 +134,7 @@ export const TopNav: React.FC<TopNavProps> = ({ snapshot, wsConnected, onRefresh
             style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
             onClick={() => promptNewAuthToken()}
             title="Update stored MAILBOX_AUTH_TOKEN"
+            aria-label="Update token"
           >
             <Key size={13} color="var(--color-warning)" />
             <span>Update Token</span>
@@ -144,6 +145,7 @@ export const TopNav: React.FC<TopNavProps> = ({ snapshot, wsConnected, onRefresh
             style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
             onClick={() => { setModalOpen(true); setStatusMessage(null); }}
             title="Send transactional email notification to Owner via Brevo"
+            aria-label="Notify owner"
           >
             <Mail size={13} color="var(--accent-primary)" />
             <span>Notify Owner</span>
@@ -153,7 +155,7 @@ export const TopNav: React.FC<TopNavProps> = ({ snapshot, wsConnected, onRefresh
 
       {/* Notify Owner Modal Dialog */}
       {modalOpen && (
-        <div style={{
+        <div className="overlay-scroll" style={{
           position: 'fixed',
           top: 0,
           left: 0,

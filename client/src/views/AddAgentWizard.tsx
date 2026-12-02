@@ -183,10 +183,12 @@ export const AddAgentWizard: React.FC<AddAgentWizardProps> = ({ onAgentAdded }) 
       </div>
 
       {/* Stepper Progress */}
-      <div style={{ display: 'flex', gap: '8px', marginBottom: '24px' }}>
+      <div className="wizard-steps" style={{ display: 'flex', gap: '8px', marginBottom: '24px' }}>
         {stepsList.map((st, i) => (
           <div 
             key={i} 
+            className={step === i + 1 ? 'wizard-step wizard-step-active' : 'wizard-step'}
+            aria-current={step === i + 1 ? 'step' : undefined}
             style={{ 
               flex: 1, 
               padding: '10px 12px', 
