@@ -540,6 +540,189 @@ async function run() {
     assert.throws(() => execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'setup-agents.js'), '--bogus'], { env: cliEnv, stdio: 'pipe' }));
   });
 
+  // ─── One-step setup (--auto) and launchers ─────────────────────
+  const autoHome = path.join(TMP, 'auto-home');
+  const autoEnv = {
+    ...process.env,
+    USERPROFILE: autoHome, HOME: autoHome,
+    APPDATA: path.join(autoHome, 'AppData', 'Roaming'), LOCALAPPDATA: path.join(autoHome, 'AppData', 'Local')
+  };
+  const runAuto = (extra = []) => {
+    try {
+      const out = execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'setup-agents.js'), '--auto', '--no-claude-code', ...extra], { env: autoEnv, encoding: 'utf8', stdio: 'pipe' });
+      return { code: 0, out };
+    } catch (err) {
+      return { code: err.status, out: String(err.stdout || '') };
+    }
+  };
+
+  await test('Installed-app detection works without a config file and creatableConfigPaths never guesses Antigravity', () => {
+    const h = path.join(TMP, 'detect-home');
+    const e = { APPDATA: path.join(h, 'AppData', 'Roaming'), LOCALAPPDATA: path.join(h, 'AppData', 'Local') };
+    const o = { home: h, env: e, platform: 'win32' };
+    assert.deepStrictEqual(installer.detectInstalledApps(o), { claude: false, codex: false, antigravity: false });
+    fs.mkdirSync(path.join(e.APPDATA, 'Claude'), { recursive: true });
+    fs.mkdirSync(path.join(h, '.codex'), { recursive: true });
+    fs.mkdirSync(path.join(h, '.gemini', 'antigravity'), { recursive: true });
+    assert.deepStrictEqual(installer.detectInstalledApps(o), { claude: true, codex: true, antigravity: true });
+    assert.strictEqual(installer.creatableConfigPaths('claude', o)[0], path.join(e.APPDATA, 'Claude', 'claude_desktop_config.json'));
+    assert.strictEqual(installer.creatableConfigPaths('codex', o)[0], path.join(h, '.codex', 'config.toml'));
+    assert.deepStrictEqual(installer.creatableConfigPaths('antigravity', o), [], 'unknown location: do not guess');
+  });
+
+  await test('--auto on a machine with nothing installed changes nothing and says so', () => {
+    fs.mkdirSync(autoHome, { recursive: true });
+    const r = runAuto();
+    assert.strictEqual(r.code, 0, r.out);
+    assert.ok(r.out.includes('not installed'));
+    assert.deepStrictEqual(fs.readdirSync(autoHome), [], 'no files or folders created');
+  });
+
+  await test('--auto configures installed apps (creating missing config files), skips the rest, and is repeatable', () => {
+    fs.mkdirSync(path.join(autoEnv.APPDATA, 'Claude'), { recursive: true });
+    fs.mkdirSync(path.join(autoHome, '.codex'), { recursive: true });
+    fs.mkdirSync(path.join(autoHome, '.gemini', 'antigravity'), { recursive: true });
+    const r1 = runAuto();
+    assert.strictEqual(r1.code, 0, r1.out);
+    const claudeFile = path.join(autoEnv.APPDATA, 'Claude', 'claude_desktop_config.json');
+    const codexFile = path.join(autoHome, '.codex', 'config.toml');
+    assert.deepStrictEqual(readJson(claudeFile).mcpServers['mailsocket-claude'].args, [installer.MCP_SERVER_PATH, '--agent', 'Claude']);
+    assert.ok(fs.readFileSync(codexFile, 'utf8').includes('[mcp_servers.mailsocket]'));
+    assert.ok(/Antigravity\s+installed, config file not found/.test(r1.out), 'Antigravity location is not guessed');
+    assert.ok(!fs.existsSync(path.join(autoHome, '.gemini', 'antigravity', 'mcp_config.json')));
+    assert.ok(r1.out.includes('quit and reopen'.slice(0, 4)) || /Done\./.test(r1.out));
+    const second = runAuto();
+    assert.strictEqual(second.code, 0, second.out);
+    assert.ok(/Nothing needed changing|already/.test(second.out));
+    assert.strictEqual(fs.readdirSync(path.dirname(claudeFile)).filter(n => n.includes('mailsocket-backup')).length, 0, 'a new file needs no backup, an unchanged one none either');
+  });
+
+  await test('--auto: an Antigravity config that exists is updated, with a backup of the original', () => {
+    const agFile = path.join(autoHome, '.gemini', 'antigravity', 'mcp_config.json');
+    fs.writeFileSync(agFile, JSON.stringify({ mcpServers: { unity: { command: 'x' } } }));
+    const r = runAuto();
+    assert.strictEqual(r.code, 0, r.out);
+    const saved = readJson(agFile);
+    assert.ok(saved.mcpServers.unity && saved.mcpServers['mailsocket-antigravity']);
+    assert.strictEqual(fs.readdirSync(path.dirname(agFile)).filter(n => n.includes('mailsocket-backup')).length, 1);
+  });
+
+  await test('--auto reports a broken config file as a problem (exit 2) without touching it', () => {
+    const claudeFile = path.join(autoEnv.APPDATA, 'Claude', 'claude_desktop_config.json');
+    fs.writeFileSync(claudeFile, '{ broken');
+    const r = runAuto(['--agent', 'claude']);
+    assert.strictEqual(r.code, 2, r.out);
+    assert.ok(r.out.includes('Some items need attention'));
+    assert.strictEqual(fs.readFileSync(claudeFile, 'utf8'), '{ broken');
+  });
+
+  await test('Launchers exist: .bat runs setup + --auto, .command is a bash script with LF endings', () => {
+    const bat = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'Setup-Agents.bat'), 'utf8');
+    assert.ok(bat.includes('setup-agents.js --auto') && bat.includes('setup.js') && /where node/.test(bat));
+    const cmd = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'Setup-Agents.command'), 'utf8');
+    assert.ok(cmd.startsWith('#!/bin/bash\n'));
+    assert.ok(!cmd.includes('\r'), 'macOS script must use LF line endings');
+    assert.ok(cmd.includes('setup-agents.js --auto'));
+    const ps1 = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'Setup-Agents.ps1'), 'utf8');
+    assert.ok(ps1.includes('setup-agents.js --auto'));
+  });
+
+  // ─── Dashboard builds itself when missing or outdated ──────────
+  const { ensureClientBuild, isBuildCurrent } = require('../src/service/ClientBuilder');
+  const mkClient = (name) => {
+    const root = path.join(TMP, name);
+    fs.mkdirSync(path.join(root, 'client', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'client', 'node_modules'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'client', 'package.json'), '{"name":"c"}');
+    fs.writeFileSync(path.join(root, 'client', 'index.html'), '<html></html>');
+    fs.writeFileSync(path.join(root, 'client', 'src', 'App.tsx'), 'v1');
+    return root;
+  };
+  // Fake "npm run build -- --outDir <dir>": writes index.html into that folder
+  const fakeRun = (calls, { fail = false } = {}) => async (cmd, args, cwd) => {
+    calls.push(`${cmd} ${args.join(' ')}`);
+    if (fail) return { code: 1, output: 'tsc error TS2322' };
+    if (args[0] === 'run') {
+      const out = path.join(cwd, args[args.indexOf('--outDir') + 1]);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'index.html'), '<html>built</html>');
+    }
+    return { code: 0, output: '' };
+  };
+  const quiet = { log() {}, warn() {} };
+
+  await test('Dashboard: no build -> built; same sources -> current (no rebuild); changed sources -> rebuilt', async () => {
+    const root = mkClient('ui1');
+    const calls = [];
+    const run = fakeRun(calls);
+    assert.strictEqual((await ensureClientBuild({ root, run, log: quiet })).status, 'built');
+    assert.ok(fs.existsSync(path.join(root, 'client', 'dist', 'index.html')));
+    assert.strictEqual(isBuildCurrent(path.join(root, 'client')), true);
+    assert.strictEqual(calls.length, 1);
+    assert.strictEqual((await ensureClientBuild({ root, run, log: quiet })).status, 'current');
+    assert.strictEqual(calls.length, 1, 'no build when nothing changed');
+    fs.writeFileSync(path.join(root, 'client', 'src', 'App.tsx'), 'v2');
+    assert.strictEqual(isBuildCurrent(path.join(root, 'client')), false);
+    assert.strictEqual((await ensureClientBuild({ root, run, log: quiet })).status, 'built');
+    assert.strictEqual(calls.length, 2);
+    assert.ok(!fs.existsSync(path.join(root, 'client', 'dist-next')) && !fs.existsSync(path.join(root, 'client', 'dist-old')), 'temp folders cleaned up');
+    assert.ok(!fs.existsSync(path.join(root, 'client', '.build.lock')), 'lock released');
+  });
+
+  await test('Dashboard: a failed build keeps the previous dashboard and reports failure', async () => {
+    const root = mkClient('ui2');
+    await ensureClientBuild({ root, run: fakeRun([]), log: quiet });
+    fs.writeFileSync(path.join(root, 'client', 'src', 'App.tsx'), 'broken');
+    const r = await ensureClientBuild({ root, run: fakeRun([], { fail: true }), log: quiet });
+    assert.strictEqual(r.status, 'failed');
+    assert.strictEqual(fs.readFileSync(path.join(root, 'client', 'dist', 'index.html'), 'utf8'), '<html>built</html>', 'old build still served');
+    assert.ok(!fs.existsSync(path.join(root, 'client', 'dist-next')));
+  });
+
+  await test('Dashboard: dependencies are installed first when node_modules is missing; opt-out and missing sources are skipped', async () => {
+    const root = mkClient('ui3');
+    fs.rmSync(path.join(root, 'client', 'node_modules'), { recursive: true });
+    const calls = [];
+    await ensureClientBuild({ root, run: fakeRun(calls), log: quiet });
+    assert.ok(calls[0].startsWith('npm install') && calls[1].startsWith('npm run build -- --outDir dist-next'), calls.join(' | '));
+    const off = await ensureClientBuild({ root: mkClient('ui4'), run: fakeRun([]), log: quiet, env: { MAILSOCKET_NO_AUTOBUILD: '1' } });
+    assert.strictEqual(off.status, 'skipped');
+    const none = await ensureClientBuild({ root: path.join(TMP, 'no-client'), run: fakeRun([]), log: quiet });
+    assert.strictEqual(none.status, 'skipped');
+  });
+
+  await test('Dashboard: a second process does not build at the same time (busy), a dead process\'s lock is taken over', async () => {
+    const root = mkClient('ui5');
+    const lock = path.join(root, 'client', '.build.lock');
+    fs.writeFileSync(lock, String(process.pid)); // held by a live process (this one)
+    assert.strictEqual((await ensureClientBuild({ root, run: fakeRun([]), log: quiet })).status, 'busy');
+    fs.writeFileSync(lock, '999999'); // pid that does not exist
+    assert.strictEqual((await ensureClientBuild({ root, run: fakeRun([]), log: quiet })).status, 'built');
+  });
+
+  await test('Broker placeholder page says the dashboard is being built and reloads itself', async () => {
+    const b = new EventBroker({
+      port: 9992, httpPort: 9993, authToken: TOKEN, heartbeatIntervalMs: 60000,
+      registryPath: path.join(TMP, 'r2.json'), logFilePath: path.join(TMP, 'a2.jsonl'), usageStoragePath: path.join(TMP, 'u2.json'),
+      localConfigPath: path.join(TMP, 'l2.json'), projectsRoot: TMP, projectList: [], configPath: path.join(TMP, 'agents2.json')
+    });
+    b.distPath = path.join(TMP, 'no-dist-here');
+    await b.start();
+    try {
+      const get = () => new Promise((resolve) => http.get({ host: '127.0.0.1', port: 9993, path: '/' }, (res) => {
+        let d = ''; res.on('data', c => { d += c; }); res.on('end', () => resolve(d));
+      }));
+      b.setClientBuildState('building');
+      const building = await get();
+      assert.ok(/being built/.test(building) && /http-equiv="refresh"/.test(building));
+      b.setClientBuildState('failed', 'tsc error <script>');
+      const failed = await get();
+      assert.ok(/could not be built/.test(failed) && !/<script>/.test(failed) && !/http-equiv="refresh"/.test(failed));
+    } finally {
+      await b.stop();
+    }
+  });
+
   console.log('\n===================================================================');
   console.log(`PROJECT SETUP SUMMARY: ${passed} PASSED, ${failed} FAILED (Total: ${passed + failed})`);
   console.log('===================================================================');

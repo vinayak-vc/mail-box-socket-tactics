@@ -149,6 +149,8 @@ class EventBroker {
     };
 
     this.distPath = path.resolve(__dirname, '../../client/dist');
+    // Dashboard build progress, shown on the placeholder page while client/dist is missing (see ClientBuilder)
+    this.clientBuild = { state: 'unknown', message: '' };
   }
 
   /**
@@ -1179,10 +1181,22 @@ class EventBroker {
   /**
    * Serves static assets from client/dist
    */
+  /** Called by ServiceRunner with the ClientBuilder state: 'building' | 'ready' | 'failed' */
+  setClientBuildState(state, message = '') {
+    this.clientBuild = { state, message };
+  }
+
   serveStaticFile(req, res, pathname) {
-    if (!fs.existsSync(this.distPath)) {
+    if (!fs.existsSync(path.join(this.distPath, 'index.html'))) {
+      const building = this.clientBuild.state === 'building';
+      const failed = this.clientBuild.state === 'failed';
+      const note = building
+        ? 'The dashboard is being built (first start only). This page reloads by itself.'
+        : failed
+          ? `The dashboard could not be built${this.clientBuild.message ? ` (${String(this.clientBuild.message).replace(/[<>&]/g, '')})` : ''}. Run <code>npm run build:ui</code> in the MailSocket folder and look at the error.`
+          : 'Frontend assets are missing. Run <code>npm run build:ui</code>, or <code>npm run dev</code> on port 5173.';
       res.writeHead(200, { 'Content-Type': 'text/html' });
-      return res.end('<!DOCTYPE html><html><head><title>MailSocketTactics Control Center</title></head><body style="font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:40px;"><h2>MailSocketTactics Control Center Backend Active</h2><p>Frontend assets are building or run via <code>npm run dev</code> on port 5173.</p><p>API snapshot: <a style="color:#38bdf8" href="/api/snapshot">/api/snapshot</a></p></body></html>');
+      return res.end(`<!DOCTYPE html><html><head><title>MailSocketTactics Control Center</title>${building ? '<meta http-equiv="refresh" content="3">' : ''}</head><body style="font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:40px;"><h2>MailSocketTactics Control Center Backend Active</h2><p>${note}</p><p>API snapshot: <a style="color:#38bdf8" href="/api/snapshot">/api/snapshot</a></p></body></html>`);
     }
 
     let filePath = path.join(this.distPath, pathname === '/' ? 'index.html' : pathname);

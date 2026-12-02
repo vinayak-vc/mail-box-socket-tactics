@@ -66,6 +66,57 @@ function candidatePaths(agentKey, { home = os.homedir(), env = process.env, plat
   return [...new Set(out)];
 }
 
+const dirExists = (p) => { try { return fs.statSync(p).isDirectory(); } catch (_) { return false; } };
+
+/**
+ * Is the app installed on this machine, even if it has not written its MCP config file yet?
+ * Looks for the app's install or data folders (no process is started).
+ */
+function detectInstalledApps({ home = os.homedir(), env = process.env, platform = process.platform } = {}) {
+  const local = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const appData = env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const apps = (...names) => names.some(n => dirExists(path.join('/Applications', n)) || dirExists(path.join(home, 'Applications', n)));
+  const any = (...dirs) => dirs.some(dirExists);
+
+  const claude = platform === 'win32'
+    ? any(path.join(appData, 'Claude'), path.join(local, 'AnthropicClaude'), path.join(local, 'Programs', 'Claude')) ||
+      safeReaddir(path.join(local, 'Packages')).some(n => /^Claude_/i.test(n))
+    : platform === 'darwin'
+      ? apps('Claude.app') || dirExists(path.join(home, 'Library', 'Application Support', 'Claude'))
+      : dirExists(path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'Claude'));
+
+  const codex = any(env.CODEX_HOME || path.join(home, '.codex')) ||
+    (platform === 'win32' && dirExists(path.join(local, 'OpenAI', 'Codex'))) ||
+    (platform === 'darwin' && apps('Codex.app'));
+
+  const antigravity = dirExists(path.join(home, '.gemini', 'antigravity')) ||
+    (platform === 'win32' && dirExists(path.join(local, 'Programs', 'antigravity'))) ||
+    (platform === 'darwin' && apps('Antigravity.app')) ||
+    safeReaddir(path.join(home, '.gemini')).some(n => /^antigravity/i.test(n) && !/backup/i.test(n));
+
+  return { claude, codex, antigravity };
+}
+
+/**
+ * Where to create the config file for an installed app that has none yet.
+ * Returns [] when the location is not certain (Antigravity: use --file), so nothing is guessed.
+ */
+function creatableConfigPaths(agentKey, options = {}) {
+  const { home = os.homedir(), env = process.env, platform = process.platform } = options;
+  if (agentKey === 'codex') return [candidatePaths('codex', options)[0]];
+  if (agentKey === 'claude') {
+    const candidates = candidatePaths('claude', options);
+    if (platform === 'win32') {
+      const local = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+      const store = safeReaddir(path.join(local, 'Packages')).some(n => /^Claude_/i.test(n));
+      // The Store build reads its own copy of AppData, the classic installer reads %APPDATA%
+      if (store && candidates.length > 1) return candidates.slice(1);
+    }
+    return [candidates[0]];
+  }
+  return [];
+}
+
 /** Name for the server entry: keep an existing mailsocket* key, else mailsocket-<agent> (codex: mailsocket) */
 function defaultEntryKey(agentKey) {
   return agentKey === 'codex' ? 'mailsocket' : `mailsocket-${agentKey}`;
@@ -267,6 +318,8 @@ module.exports = {
   candidatePaths,
   buildServerEntry,
   detectAgentConfigs,
+  detectInstalledApps,
+  creatableConfigPaths,
   manualSnippet,
   claudeCodeCommand,
   applyAgentConfig,

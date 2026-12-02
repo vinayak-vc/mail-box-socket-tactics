@@ -101,7 +101,7 @@ Every mailbox, task and board tool also accepts an optional **`project`** argume
 
 ## 6. Desktop Application Configuration
 
-**Easiest way:** run `npm run setup:agents` in the MailSocket folder. It finds the MCP config of Claude Desktop, Codex and Antigravity, shows what it would add, and with `-- --apply` writes the entry (backup first, other servers kept, working entries left alone). Restart the agent apps afterwards. One entry covers every project, and projects created later (dashboard *New project*) are picked up without touching any config, so no `MAILBOX_PATH` is needed. The manual entries below are only for reference or for an app the script does not know. `--file <path>` targets a config in an unusual place.
+**Easiest way:** double-click `scripts/Setup-Agents.bat` (Windows) or `scripts/Setup-Agents.command` (macOS), or run `npm run setup:agents -- --auto`. It finds the MCP config of Claude Desktop, Codex and Antigravity, shows what it would add, and with `-- --apply` writes the entry (backup first, other servers kept, working entries left alone). Restart the agent apps afterwards. One entry covers every project, and projects created later (dashboard *New project*) are picked up without touching any config, so no `MAILBOX_PATH` is needed. The manual entries below are only for reference or for an app the script does not know. `--file <path>` targets a config in an unusual place.
 
 ### Claude Desktop
 Config file: `%APPDATA%\Claude\claude_desktop_config.json`

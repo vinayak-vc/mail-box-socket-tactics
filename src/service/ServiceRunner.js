@@ -15,6 +15,7 @@ const CodexAdapter = require('../adapters/CodexAdapter');
 const AntigravityAdapter = require('../adapters/AntigravityAdapter');
 const { normalizeProjects } = require('../config/ProjectConfig');
 const { loadMergedConfig } = require('../config/ConfigLoader');
+const { ensureClientBuild } = require('./ClientBuilder');
 
 const CONFIG_PATH = path.resolve(__dirname, '../../config/default.json');
 const ENV_PATH = path.resolve(__dirname, '../../config/.env');
@@ -241,6 +242,17 @@ async function main() {
     });
 
     await broker.start();
+
+    // Build the dashboard when it is missing or older than its sources. Runs in the background:
+    // the broker is already up, and the page shows "being built" and reloads itself until it is ready.
+    if (!(config.dashboard && config.dashboard.autoBuild === false)) {
+      broker.setClientBuildState('building');
+      ensureClientBuild({ log: console }).then((result) => {
+        broker.setClientBuildState(result.status === 'failed' ? 'failed' : 'ready', result.reason || '');
+      }).catch((err) => {
+        broker.setClientBuildState('failed', err.message);
+      });
+    }
 
     if (zrokManager) {
       // Start zrok tunnel asynchronously so broker is available immediately

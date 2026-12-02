@@ -6,18 +6,13 @@ A real-time, event-driven socket notification architecture and rich desktop Cont
 
 ## 1. Quickstart & Control Center
 
-### New machine: three commands
+### New machine: install, start, click
 
-```bash
-npm install
-npm run setup          # creates config/.env with a random token, builds the dashboard
-npm start              # open http://127.0.0.1:8766
-```
+1. **Connect your agents (no JSON editing):** double-click `scripts/Setup-Agents.bat` (Windows) or `scripts/Setup-Agents.command` (macOS; Linux: run it from a terminal). It installs dependencies, creates `config/.env` with a random token, then finds every installed agent app (Claude Desktop, Codex, Antigravity, Claude Code) and adds the MailSocket MCP server to each, creating a config file when an app has none yet. A backup copy of each file is made first, and nothing else in them is touched. PowerShell users can run `scripts/Setup-Agents.ps1`. Then quit and reopen those apps. Safe to run again.
+2. **Start MailSocket:** `npm start` (or `scripts/StartDashboard.bat`) and open http://127.0.0.1:8766. **The dashboard builds itself**: at start the broker checks `client/dist` against the dashboard sources and builds it when it is missing or outdated (about a minute the first time, a few seconds after an update). Until it is ready the page says so and reloads on its own; if a build fails, the previous dashboard keeps being served. Set `MAILSOCKET_NO_AUTOBUILD=1` (or `"dashboard": {"autoBuild": false}` in `config/local.json`) to turn this off; `npm run build:ui` builds by hand.
+3. **Create your first project** in the dashboard (top bar: *New project*). Give it a name and click create. MailSocket creates the mailbox, board and task tracking, switches to it, and shows a text to paste into your agents. No file editing, no restart.
 
-Then, in the dashboard:
-
-1. **Create your first project** (top bar: *New project*). Give it a name and click create. MailSocket creates the mailbox, board and task tracking, switches to it, and shows a text to paste into your agents. No file editing, no restart.
-2. **Connect your agents once per machine:** `npm run setup:agents` finds the MCP config of Claude Desktop, Codex and Antigravity and shows what it would add. `npm run setup:agents -- --apply` writes it (a backup copy is made first). Restart those apps. The same panel is in the dashboard under *Settings > Connect agents*.
+Without the launchers: `npm install`, `npm run setup`, then `npm run setup:agents` (preview) and `npm run setup:agents -- --apply`, or `-- --auto` for the same one-step run the launchers do. The same panel is in the dashboard under *Settings > Connect agents*.
 
 From then on, every new project is just *New project*: the MCP server reads the project list itself, so agents see new projects without any config change.
 
@@ -88,7 +83,7 @@ One MailSocket install can watch several projects' mailboxes. Create them from t
 
 ### 1c. Connecting agents (MCP) without hunting for config files
 
-`npm run setup:agents` locates each agent's MCP config and adds (or updates) one `mailsocket-<agent>` entry that runs `node src/mcp/McpServer.js --agent <Agent>`:
+`scripts/Setup-Agents.bat` / `.command` (or `npm run setup:agents -- --auto`) detect the installed apps; `npm run setup:agents` on its own only previews. It locates each agent's MCP config and adds (or updates) one `mailsocket-<agent>` entry that runs `node src/mcp/McpServer.js --agent <Agent>`:
 
 | Agent | Config file it looks for |
 |---|---|
@@ -97,7 +92,7 @@ One MailSocket install can watch several projects' mailboxes. Create them from t
 | Antigravity | `~/.gemini/antigravity/mcp_config.json` and the other `mcp_config.json` files under `~/.gemini` (the exact file depends on the Antigravity version, so every existing one is listed; backup folders are skipped) |
 | Claude Code (CLI) | prints the `claude mcp add ...` command (it keeps its own store) |
 
-Without `--apply` it only previews. Options: `--agent claude|codex|antigravity|all`, `--file <path>` for a config in an unusual place, `--project <id>` to pin an agent's default project. A backup copy (`<file>.mailsocket-backup-<time>`) is made before any change, other servers in the file are kept, a working entry is left alone, and a file that is not valid JSON is never overwritten. One entry covers every project (tools take a `project` argument and the server re-reads the project list), so adding a project never needs a config edit. The dashboard (*Settings > Connect agents*) shows the same paths and snippets read-only: it never writes agent config files, because the HTTP API may be reachable through a tunnel.
+Without `--apply` it only previews; `--auto` is `--apply` plus: create the config file for an installed app that has none yet (Claude Desktop and Codex, whose locations are fixed), and run `claude mcp add` for Claude Code when the `claude` command exists. Antigravity's config location differs between versions, so if it is installed but its file is not found, it says so and you pass `--file`. Options: `--agent claude|codex|antigravity|all`, `--file <path>` for a config in an unusual place, `--project <id>` to pin an agent's default project. A backup copy (`<file>.mailsocket-backup-<time>`) is made before any change, other servers in the file are kept, a working entry is left alone, and a file that is not valid JSON is never overwritten. One entry covers every project (tools take a `project` argument and the server re-reads the project list), so adding a project never needs a config edit. The dashboard (*Settings > Connect agents*) shows the same paths and snippets read-only: it never writes agent config files, because the HTTP API may be reachable through a tunnel.
 
 ---
 
@@ -224,7 +219,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_powershell_integr
 - **Multi-Project Suite (`tests/test_projects_suite.js`, `npm run test:projects`):** 32/32 Passed. Covers config loading (legacy + multi), the tel header format (date-only, date+time and ISO timestamps; the post script writes local time), per-project isolation (HTTP, WebSocket, board, logs), concurrent sessions of one agent, concurrent posters (8 processes, unique MSG numbers; an abandoned mutex), duplicate-id warnings, and the MCP `project` argument.
 - **Board Concurrency Suite (`tests/test_board_concurrency.js`, `npm run test:board`):** 8/8 Passed. Separate Node processes move, comment on and create tasks on one `board.json` at the same moment; every write must persist, ids are never reissued, a corrupt file is never overwritten, and stale locks from dead processes are taken over. Board writes are a read-modify-write under `<board>.json.lock` with an atomic temp-file + rename (`src/domain/FileLock.js`).
 - **State Concurrency Suite (`tests/test_state_concurrency.js`, `npm run test:state`):** 7/7 Passed. Separate Node processes create, claim and complete tasks in one `mailbox_state.json` at the same moment; every change persists and a message is claimed exactly once. `StateStore` changes are a read-modify-write under `<state>.json.lock`; a corrupt file is moved aside, not overwritten.
-- **Project Setup Suite (`tests/test_project_setup_suite.js`, `npm run test:setup`):** 36/36 Passed. Layered config and repository hygiene (no token, projects or machine paths in the tracked default), creating and removing projects at runtime (auth, safe paths, tunnel refusal, first-run placeholder, welcome message), MCP picking up new projects without a restart, and the agent MCP config installer (JSON and TOML, backups, idempotent, invalid files untouched).
+- **Project Setup Suite (`tests/test_project_setup_suite.js`, `npm run test:setup`):** 47/47 Passed. One-step agent setup (`--auto`, launchers), the dashboard building itself when missing or outdated, layered config and repository hygiene (no token, projects or machine paths in the tracked default), creating and removing projects at runtime (auth, safe paths, tunnel refusal, first-run placeholder, welcome message), MCP picking up new projects without a restart, and the agent MCP config installer (JSON and TOML, backups, idempotent, invalid files untouched).
 - **PowerShell Integration Suite (`tests/test_powershell_integration.ps1`):** 5/5 Passed
 
 ---
