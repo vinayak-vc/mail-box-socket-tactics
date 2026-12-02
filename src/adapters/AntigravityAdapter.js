@@ -19,7 +19,7 @@ class AntigravityAdapter extends BaseAgentAdapter {
     });
 
     this.execMode = options.execMode || 'agentapi'; // 'agentapi' or 'mock'
-    this.cliCommand = options.cliCommand || 'C:\\Users\\Rushit Vaghela\\AppData\\Local\\Programs\\antigravity\\resources\\bin\\language_server.exe';
+    this.cliCommand = options.cliCommand || ''; // machine specific: set agents.Antigravity.cliCommand in config/local.json
     this.conversationId = options.conversationId || 'f3c213cd-dec6-440b-a5b5-afef6b3a13ca';
     this.waitForMailboxResponse = options.waitForMailboxResponse !== undefined ? options.waitForMailboxResponse : false;
     this.responseWaitTimeoutMs = options.responseWaitTimeoutMs || 60000;

@@ -16,7 +16,7 @@ class CodexAdapter extends BaseAgentAdapter {
     });
 
     this.execMode = options.execMode || 'cli'; // 'cli' or 'mock'
-    this.cliCommand = options.cliCommand || 'C:\\Users\\Rushit Vaghela\\AppData\\Local\\OpenAI\\Codex\\bin\\2993767bd1dfb009\\codex.exe';
+    this.cliCommand = options.cliCommand || 'codex';
     this.sessionMode = options.sessionMode || 'independent'; // 'independent' or 'resume_last'
     this.timeoutMs = options.timeoutMs || 300000; // 5 minutes default
     this.mockHandler = options.mockHandler || null;

@@ -7,10 +7,12 @@
 
 const fs = require('fs');
 const path = require('path');
+const { loadMergedConfig } = require('../config/ConfigLoader');
 
 class AgentRegistry {
   constructor(options = {}) {
     this.registryPath = options.registryPath || path.resolve(__dirname, '../../data/agent_registry.json');
+    this.explicitConfigPath = options.configPath || null;
     this.configPath = options.configPath || path.resolve(__dirname, '../../config/default.json');
     this.agents = new Map();
     this.load();
@@ -39,9 +41,12 @@ class AgentRegistry {
     this.agents.clear();
     let seedData = [];
 
-    if (fs.existsSync(this.configPath)) {
+    // An explicit configPath (tests) is read alone; otherwise default.json + local.json
+    if (this.explicitConfigPath ? fs.existsSync(this.configPath) : true) {
       try {
-        const cfg = JSON.parse(fs.readFileSync(this.configPath, 'utf8'));
+        const cfg = this.explicitConfigPath
+          ? JSON.parse(fs.readFileSync(this.configPath, 'utf8'))
+          : loadMergedConfig();
         if (cfg.agents) {
           for (const [key, a] of Object.entries(cfg.agents)) {
             seedData.push({
@@ -53,7 +58,7 @@ class AgentRegistry {
               cliCommand: a.cliCommand || '',
               cliArgs: a.cliArgs || [],
               conversationId: a.conversationId || '',
-              workingDir: a.workingDir || 'C:\\UnrealProject\\OneBossFight',
+              workingDir: a.workingDir || '',
               enabled: a.enabled !== false,
               paused: false,
               onboardingStatus: 'ready',
@@ -79,7 +84,7 @@ class AgentRegistry {
           integrationMethod: 'mcp',
           cliCommand: 'claude',
           cliArgs: ['-c', '-p'],
-          workingDir: 'C:\\UnrealProject\\OneBossFight',
+          workingDir: '',
           enabled: true,
           paused: false,
           onboardingStatus: 'ready',
@@ -96,7 +101,7 @@ class AgentRegistry {
           integrationMethod: 'mcp',
           cliCommand: 'codex.exe',
           cliArgs: ['exec', 'resume', '--last'],
-          workingDir: 'C:\\UnrealProject\\OneBossFight',
+          workingDir: '',
           enabled: true,
           paused: false,
           onboardingStatus: 'ready',
@@ -113,7 +118,7 @@ class AgentRegistry {
           integrationMethod: 'agentapi',
           cliCommand: 'agentapi.bat',
           cliArgs: ['send-message'],
-          workingDir: 'C:\\UnrealProject\\OneBossFight',
+          workingDir: '',
           enabled: true,
           paused: false,
           onboardingStatus: 'ready',
@@ -175,7 +180,7 @@ class AgentRegistry {
       cliCommand: (agentData.cliCommand || '').trim(),
       cliArgs: Array.isArray(agentData.cliArgs) ? agentData.cliArgs : [],
       conversationId: (agentData.conversationId || '').trim(),
-      workingDir: (agentData.workingDir || 'C:\\UnrealProject\\OneBossFight').trim(),
+      workingDir: (agentData.workingDir || '').trim(),
       enabled: agentData.enabled !== false,
       paused: false,
       onboardingStatus: agentData.onboardingStatus || 'configured',

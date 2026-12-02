@@ -18,7 +18,7 @@ class ClaudeAdapter extends BaseAgentAdapter {
     });
 
     this.execMode = options.execMode || 'cli'; // 'cli' or 'mock'
-    this.cliCommand = options.cliCommand || 'C:\\Users\\Rushit Vaghela\\.local\\bin\\claude.exe';
+    this.cliCommand = options.cliCommand || 'claude';
     this.sessionMode = options.sessionMode || 'continue'; // 'continue', 'new', 'session_id'
     this.sessionId = options.sessionId || null;
     this.timeoutMs = options.timeoutMs || 300000; // 5 minutes default

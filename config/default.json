@@ -3,73 +3,64 @@
     "host": "127.0.0.1",
     "port": 8765,
     "httpPort": 8766,
-    "authToken": "ManchesterUnited",
     "heartbeatIntervalMs": 15000,
     "clientTimeoutMs": 35000,
     "leaseTimeoutMs": 120000,
     "maxRetries": 3,
     "backoffInitialMs": 2000
   },
-  "defaultProject": "onebossfight",
-  "projects": {
-    "onebossfight": {
-      "name": "OneBossFight",
-      "mailbox": {
-        "path": "C:\\UnrealProject\\OneBossFight\\Documentation\\TEAM_MAILBOX.md",
-        "fallbackPath": "C:\\UnrealProject\\MailBoxSocketTactics\\Documentation\\TEAM_MAILBOX.md",
-        "mutexName": "Global\\OneBossFightMailbox",
-        "headerFormat": "broker"
-      },
-      "statePath": "data/mailbox_state.json",
-      "boardPath": "data/board.json"
-    },
-    "musical-tambola": {
-      "name": "Media Tambola",
-      "mailbox": {
-        "path": "C:\\React\\musical-tambola\\docs\\Tel_Mailbox\\MAILBOX.md",
-        "mutexName": "Global\\MusicalTambolaMailbox",
-        "headerFormat": "tel"
-      },
-      "docsDir": "C:\\React\\musical-tambola\\docs",
-      "workingDir": "C:\\React\\musical-tambola"
-    }
-  },
+  "projects": {},
   "zrok": {
-    "enabled": true,
-    "binPath": "C:\\scrcpy-win64-v2.4\\zrok2.exe",
+    "enabled": false,
     "target": "http://127.0.0.1:8766"
   },
   "agents": {
     "Claude": {
       "id": "Claude",
       "partyCode": "C",
-      "aliases": ["Claude", "Claude (Tech Lead)", "Claude (Interim Lead)"],
+      "aliases": [
+        "Claude",
+        "Claude (Tech Lead)",
+        "Claude (Interim Lead)"
+      ],
       "enabled": true,
       "execMode": "mcp",
       "cliCommand": "claude",
-      "cliArgs": ["-c", "-p"],
-      "workingDir": "C:\\UnrealProject\\OneBossFight"
+      "cliArgs": [
+        "-c",
+        "-p"
+      ]
     },
     "Codex": {
       "id": "Codex",
       "partyCode": "X",
-      "aliases": ["Codex", "Codex (Tech Lead)", "Codex (Independent Critic)"],
+      "aliases": [
+        "Codex",
+        "Codex (Tech Lead)",
+        "Codex (Independent Critic)"
+      ],
       "enabled": true,
       "execMode": "mcp",
-      "cliCommand": "C:\\Users\\Rushit Vaghela\\AppData\\Local\\OpenAI\\Codex\\bin\\2993767bd1dfb009\\codex.exe",
-      "cliArgs": ["exec", "resume", "--last"],
-      "workingDir": "C:\\UnrealProject\\OneBossFight"
+      "cliCommand": "codex",
+      "cliArgs": [
+        "exec",
+        "resume",
+        "--last"
+      ]
     },
     "Antigravity": {
       "id": "Antigravity",
       "partyCode": "A",
-      "aliases": ["Antigravity", "Antigravity (C++ Implementer)", "AG"],
+      "aliases": [
+        "Antigravity",
+        "Antigravity (C++ Implementer)",
+        "AG"
+      ],
       "enabled": true,
-      "execMode": "agentapi",
-      "cliCommand": "C:\\Users\\Rushit Vaghela\\.gemini\\antigravity\\bin\\agentapi.bat",
-      "cliArgs": ["send-message"],
-      "conversationId": "f3c213cd-dec6-440b-a5b5-afef6b3a13ca",
-      "workingDir": "C:\\UnrealProject\\OneBossFight"
+      "execMode": "mcp",
+      "cliArgs": [
+        "send-message"
+      ]
     }
   }
 }

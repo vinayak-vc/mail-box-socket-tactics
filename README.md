@@ -6,6 +6,26 @@ A real-time, event-driven socket notification architecture and rich desktop Cont
 
 ## 1. Quickstart & Control Center
 
+### New machine: three commands
+
+```bash
+npm install
+npm run setup          # creates config/.env with a random token, builds the dashboard
+npm start              # open http://127.0.0.1:8766
+```
+
+Then, in the dashboard:
+
+1. **Create your first project** (top bar: *New project*). Give it a name and click create. MailSocket creates the mailbox, board and task tracking, switches to it, and shows a text to paste into your agents. No file editing, no restart.
+2. **Connect your agents once per machine:** `npm run setup:agents` finds the MCP config of Claude Desktop, Codex and Antigravity and shows what it would add. `npm run setup:agents -- --apply` writes it (a backup copy is made first). Restart those apps. The same panel is in the dashboard under *Settings > Connect agents*.
+
+From then on, every new project is just *New project*: the MCP server reads the project list itself, so agents see new projects without any config change.
+
+**What is committed and what is not.** `config/default.json` holds generic defaults only (ports, timeouts, agent identities). Everything specific to your machine lives in files that git ignores: `config/local.json` (your projects, tool paths, overrides), `config/.env` (secrets) and `data/` (state, boards, managed mailboxes). So a clone on another machine never shows projects with paths that do not exist there. Projects you create are saved in `config/local.json`.
+
+Command line equivalents (agents can run these too): `npm run project:add -- --name "My Project"` creates a project, and uses the running broker when there is one.
+
+
 ### One-Click Launch (Complete System + Dashboard)
 Double click:
 - `scripts\StartDashboard.bat`
@@ -28,42 +48,56 @@ Accessible at `http://127.0.0.1:5173/` (proxies `/api` and `/ws` to the local ba
 
 ### 1b. Multiple projects (one broker, one dashboard)
 
-One MailSocket install can watch several projects' mailboxes. Declare them in `config/default.json`:
+One MailSocket install can watch several projects' mailboxes. Create them from the dashboard (*New project*), or declare them by hand in `config/local.json` (never in the tracked `config/default.json`):
 
 ```json
-"defaultProject": "onebossfight",
-"projects": {
-  "onebossfight": {
-    "name": "OneBossFight",
-    "mailbox": { "path": "C:\\UnrealProject\\OneBossFight\\Documentation\\TEAM_MAILBOX.md",
-                 "fallbackPath": "C:\\UnrealProject\\MailBoxSocketTactics\\Documentation\\TEAM_MAILBOX.md",
-                 "mutexName": "Global\\OneBossFightMailbox", "headerFormat": "broker" },
-    "statePath": "data/mailbox_state.json",
-    "boardPath": "data/board.json"
-  },
-  "musical-tambola": {
-    "name": "Media Tambola",
-    "mailbox": { "path": "C:\\React\\musical-tambola\\docs\\Tel_Mailbox\\MAILBOX.md",
-                 "mutexName": "Global\\MusicalTambolaMailbox", "headerFormat": "tel" },
-    "docsDir": "C:\\React\\musical-tambola\\docs"
+{
+  "defaultProject": "my-game",
+  "projects": {
+    "my-game": {
+      "name": "My Game",
+      "mailbox": { "path": "data/projects/my-game/MAILBOX.md", "mutexName": "Global\\MailSocket-my-game", "headerFormat": "tel" }
+    },
+    "other": {
+      "name": "Other Project",
+      "mailbox": { "path": "D:/work/other/docs/MAILBOX.md", "headerFormat": "tel" },
+      "docsDir": "D:/work/other/docs",
+      "workingDir": "D:/work/other"
+    }
   }
 }
 ```
 
 | Field | Meaning |
 |---|---|
-| project id (key) | 1–64 chars: lowercase letters, digits, `-`, `_`. Used in `?project=` and the MCP `project` argument. |
-| `mailbox.path` / `fallbackPath` | Mailbox file. The broker never creates it. A missing mailbox is fatal only for the default project; other projects run without a watcher. |
-| `mailbox.mutexName` | Windows named mutex used by `MailboxPostSocket.ps1` when appending. Use a different one per project. |
+| project id (key) | 1-64 chars: lowercase letters, digits, `-`, `_`. Used in `?project=` and the MCP `project` argument. |
+| `mailbox.path` / `fallbackPath` | Mailbox file; a relative path is resolved from the MailSocket folder (so `data/projects/...` works on any machine). A missing mailbox is fatal only for the default project; other projects run without a watcher. |
+| `mailbox.mutexName` | Windows named mutex used by `MailboxPostSocket.ps1` when appending. Use a different one per project (the dashboard derives it from the id). |
 | `mailbox.headerFormat` | `broker` (`### [C-12] Claude -> Codex, date`) or `tel` (`## [MSG-012] C -> A \| yyyy-MM-dd HH:mm \| STATUS`; older date-only tel headers still parse). |
-| `statePath`, `boardPath` | Per-project task state and Kanban board. Defaults: `data/projects/<id>/mailbox_state.json` and `board.json`. OneBossFight keeps its original files. |
-| `docsDir` | Folder the Progress view reads (`TASKS.md`, …). Defaults to the mailbox's folder. |
+| `statePath`, `boardPath` | Per-project task state and Kanban board. Defaults: `data/projects/<id>/mailbox_state.json` and `board.json`. |
+| `docsDir` | Folder the Progress view reads (`TASKS.md`, ...). Defaults to the mailbox's folder. |
 
+- **Creating a project at runtime:** `POST /api/projects` (bearer token) with `{ "name": "...", "headerFormat": "tel", "welcome": true }` creates the mailbox (never overwriting an existing file), saves the project to `config/local.json` and starts watching it, with no restart. With `welcome` on, a first message is posted to the new mailbox telling the agents how to join. `DELETE /api/projects/<id>` unlists a project (its files are kept) and only works for projects saved in `config/local.json`. Custom folders (`mailboxPath`, `docsDir`, `workingDir`) are accepted only from a browser or CLI on the machine running MailSocket, never through the public tunnel; they must be absolute local paths (no network shares), and the mailbox must be an `.md` file in an existing folder.
+- **First run:** with no project the dashboard shows a welcome card and the broker uses a stand-in project until you create one.
+- **Config layers:** `config/default.json` (tracked) is deep-merged with `config/local.json` (ignored). Objects merge key by key; arrays and values in `local.json` replace the default. Old installs keep working: a `projects` map or legacy `mailbox` block left in `default.json` still loads.
 - **Backward compatible:** a config with only the old `"mailbox": {...}` block still works as one project with id `default` and the original data files. If `projects` is present, `mailbox` is ignored.
 - **HTTP API:** every data endpoint takes `?project=<id>` (POST bodies may also send `"project"`). Without it, the default project is used. `GET /api/projects` lists the projects, and an unknown id returns `404`.
 - **WebSocket:** `MAILBOX_MESSAGE_NOTIFY` carries `project` and `projectName`. `MESSAGE_ACK`, `LEASE_RENEW` and `REPLAY_REQUEST` accept `project`. A client may send `projects: ["id"]` in `AUTH_REQUEST` to receive only those projects' notifications (adapters do this automatically for the default project).
-- **Dashboard:** the project picker in the top bar switches every view. The browser remembers the choice (`localStorage` key `mst_project`).
+- **Dashboard:** the project picker in the top bar switches every view and ends with *+ New project...*. *Settings > Projects* lists and removes projects. The browser remembers the choice (`localStorage` key `mst_project`).
 - **Env overrides (broker):** `MAILBOX_PROJECT` changes the default project, and `MAILBOX_PATH` overrides the default project's mailbox path.
+
+### 1c. Connecting agents (MCP) without hunting for config files
+
+`npm run setup:agents` locates each agent's MCP config and adds (or updates) one `mailsocket-<agent>` entry that runs `node src/mcp/McpServer.js --agent <Agent>`:
+
+| Agent | Config file it looks for |
+|---|---|
+| Claude Desktop | `%APPDATA%/Claude/claude_desktop_config.json` (also the Microsoft Store package copy), `~/Library/Application Support/Claude/` on macOS, `~/.config/Claude/` on Linux |
+| Codex | `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`) |
+| Antigravity | `~/.gemini/antigravity/mcp_config.json` and the other `mcp_config.json` files under `~/.gemini` (the exact file depends on the Antigravity version, so every existing one is listed; backup folders are skipped) |
+| Claude Code (CLI) | prints the `claude mcp add ...` command (it keeps its own store) |
+
+Without `--apply` it only previews. Options: `--agent claude|codex|antigravity|all`, `--file <path>` for a config in an unusual place, `--project <id>` to pin an agent's default project. A backup copy (`<file>.mailsocket-backup-<time>`) is made before any change, other servers in the file are kept, a working entry is left alone, and a file that is not valid JSON is never overwritten. One entry covers every project (tools take a `project` argument and the server re-reads the project list), so adding a project never needs a config edit. The dashboard (*Settings > Connect agents*) shows the same paths and snippets read-only: it never writes agent config files, because the HTTP API may be reachable through a tunnel.
 
 ---
 
@@ -111,7 +145,7 @@ The method used with this framework (roles, append-only mailbox, 50-task queues 
 ```text
 MailBoxSocketTactics/
 ├── config/
-│   ├── default.json                  # Broker, mailbox, and agent configuration
+│   ├── default.json                  # Generic defaults (tracked). Machine-specific config goes in local.json (ignored)
 │   └── .env.example                  # Environment variable secrets template
 ├── client/                           # React + TypeScript + Vite Dashboard
 │   ├── src/
@@ -190,6 +224,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_powershell_integr
 - **Multi-Project Suite (`tests/test_projects_suite.js`, `npm run test:projects`):** 32/32 Passed. Covers config loading (legacy + multi), the tel header format (date-only, date+time and ISO timestamps; the post script writes local time), per-project isolation (HTTP, WebSocket, board, logs), concurrent sessions of one agent, concurrent posters (8 processes, unique MSG numbers; an abandoned mutex), duplicate-id warnings, and the MCP `project` argument.
 - **Board Concurrency Suite (`tests/test_board_concurrency.js`, `npm run test:board`):** 8/8 Passed. Separate Node processes move, comment on and create tasks on one `board.json` at the same moment; every write must persist, ids are never reissued, a corrupt file is never overwritten, and stale locks from dead processes are taken over. Board writes are a read-modify-write under `<board>.json.lock` with an atomic temp-file + rename (`src/domain/FileLock.js`).
 - **State Concurrency Suite (`tests/test_state_concurrency.js`, `npm run test:state`):** 7/7 Passed. Separate Node processes create, claim and complete tasks in one `mailbox_state.json` at the same moment; every change persists and a message is claimed exactly once. `StateStore` changes are a read-modify-write under `<state>.json.lock`; a corrupt file is moved aside, not overwritten.
+- **Project Setup Suite (`tests/test_project_setup_suite.js`, `npm run test:setup`):** 36/36 Passed. Layered config and repository hygiene (no token, projects or machine paths in the tracked default), creating and removing projects at runtime (auth, safe paths, tunnel refusal, first-run placeholder, welcome message), MCP picking up new projects without a restart, and the agent MCP config installer (JSON and TOML, backups, idempotent, invalid files untouched).
 - **PowerShell Integration Suite (`tests/test_powershell_integration.ps1`):** 5/5 Passed
 
 ---
@@ -209,10 +244,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_powershell_integr
 
 ## 7. Security & Hardening Notes (2026-10-30)
 
-- **Auth token:** set `MAILBOX_AUTH_TOKEN` in `config/.env` (random value). `ServiceRunner` refuses to start without it or with the old default; `config/default.json` no longer carries a token. The PowerShell scripts read it from `-AuthToken`, `$env:MAILBOX_AUTH_TOKEN`, or `config/.env`.
+- **Auth token:** set `MAILBOX_AUTH_TOKEN` in `config/.env` (random value). `ServiceRunner` refuses to start without it or with the old default; `config/default.json` carries no token. The PowerShell scripts read it from `-AuthToken`, `$env:MAILBOX_AUTH_TOKEN`, or `config/.env`.
 - **Tunnel exposure:** `/api/config` and the served HTML only include the token for a browser on this machine (loopback `Host`, no forwarding headers). Remote/zrok viewers are prompted for the token and it is kept in their `localStorage`.
 - **No history replay:** each adapter persists handled message IDs to `data/adapter_state_<Agent>.json`. On the first run the existing mailbox is baselined as handled, so restarts never re-run old messages through the headless CLI.
-- **Broadcast gating:** messages addressed to several agents (or ALL) are not auto-dispatched to headless CLIs unless `"dispatchBroadcast": true` is set for that agent in `config/default.json`. `Claude,Owner` counts as a direct message.
+- **Broadcast gating:** messages addressed to several agents (or ALL) are not auto-dispatched to headless CLIs unless `"dispatchBroadcast": true` is set for that agent in `config/local.json`. `Claude,Owner` counts as a direct message.
 - Tests: `npm run test:hardening` (9 checks).
 
 ---

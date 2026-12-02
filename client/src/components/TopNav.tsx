@@ -11,9 +11,11 @@ interface TopNavProps {
   activeProjectId?: string;
   /** Called when the operator picks another project */
   onProjectChange?: (projectId: string) => void;
+  /** Opens the "New project" dialog */
+  onNewProject?: () => void;
 }
 
-export const TopNav: React.FC<TopNavProps> = ({ snapshot, wsConnected, onRefresh, activeProjectId, onProjectChange }) => {
+export const TopNav: React.FC<TopNavProps> = ({ snapshot, wsConnected, onRefresh, activeProjectId, onProjectChange, onNewProject }) => {
   const isBrokerUp = snapshot?.broker.status === 'UP';
 
   // Project list survives the brief null snapshot during a project switch
@@ -25,7 +27,8 @@ export const TopNav: React.FC<TopNavProps> = ({ snapshot, wsConnected, onRefresh
     // Initial load (snapshot may 404 if a remembered project was removed)
     client.fetchProjects().then(r => setKnownProjects(r.projects)).catch(() => {});
   }, []);
-  const activeProject = knownProjects.find(p => p.id === activeProjectId);
+  const realProjects = knownProjects.filter(p => !p.placeholder);
+  const activeProject = realProjects.find(p => p.id === activeProjectId);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [subject, setSubject] = useState('');
@@ -92,7 +95,11 @@ export const TopNav: React.FC<TopNavProps> = ({ snapshot, wsConnected, onRefresh
             <span>{wsConnected ? 'LIVE' : 'RECONNECTING'}</span>
           </div>
 
-          {knownProjects.length > 0 && (
+          {knownProjects.length > 0 && realProjects.length === 0 && onNewProject && (
+            <button className="btn btn-primary btn-sm" onClick={onNewProject}>New project</button>
+          )}
+
+          {realProjects.length > 0 && (
             <label
               className="project-picker"
               title={activeProject ? `${activeProject.mailboxPath || ''}${activeProject.exists ? '' : ' (mailbox missing)'}` : 'Project'}
@@ -104,13 +111,17 @@ export const TopNav: React.FC<TopNavProps> = ({ snapshot, wsConnected, onRefresh
                 className="select-filter"
                 aria-label="Project"
                 value={activeProjectId || ''}
-                onChange={(e) => onProjectChange && onProjectChange(e.target.value)}
+                onChange={(e) => {
+                  if (e.target.value === '__new__') { onNewProject && onNewProject(); return; }
+                  onProjectChange && onProjectChange(e.target.value);
+                }}
               >
-                {knownProjects.map(p => (
+                {realProjects.map(p => (
                   <option key={p.id} value={p.id}>
                     {p.name}{p.exists ? '' : ' (missing)'}{p.taskCounts && p.taskCounts.pending > 0 ? ` · ${p.taskCounts.pending} pending` : ''}
                   </option>
                 ))}
+                {onNewProject && <option value="__new__">+ New project...</option>}
               </select>
             </label>
           )}

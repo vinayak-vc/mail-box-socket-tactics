@@ -1,13 +1,16 @@
 import React, { useState } from 'react';
-import { Settings, Shield, Server, FileText, Download, Copy, Check, Eye, EyeOff } from 'lucide-react';
+import { Settings, Shield, Server, FileText, Download, Copy, Check, Eye, EyeOff, FolderKanban, Plug } from 'lucide-react';
 import { SystemSnapshot } from '../types';
 import { getAuthToken } from '../api';
+import { AgentSetupPanel, ProjectsCard } from '../components/ProjectDialogs';
 
 interface SettingsViewProps {
   snapshot: SystemSnapshot | null;
+  onNewProject?: () => void;
+  onRefresh?: () => void;
 }
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot }) => {
+export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProject, onRefresh }) => {
   const [showToken, setShowToken] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -38,6 +41,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot }) => {
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px', maxWidth: '900px' }}>
+        {/* Projects */}
+        <div className="metric-card" style={{ gridColumn: 'span 2' }}>
+          <div className="metric-title">
+            <span>Projects</span>
+            <FolderKanban size={16} color="var(--accent-primary)" />
+          </div>
+          <ProjectsCard
+            projects={snapshot.projects || []}
+            onNewProject={() => onNewProject && onNewProject()}
+            onChanged={() => onRefresh && onRefresh()}
+          />
+        </div>
+
+        {/* Connect agents */}
+        <div className="metric-card" style={{ gridColumn: 'span 2' }}>
+          <div className="metric-title">
+            <span>Connect agents (MCP)</span>
+            <Plug size={16} color="var(--color-info)" />
+          </div>
+          <AgentSetupPanel />
+        </div>
+
         {/* Network & Endpoints */}
         <div className="metric-card">
           <div className="metric-title">

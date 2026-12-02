@@ -1,0 +1,239 @@
+/**
+ * ProjectCreator.js
+ * Creates a new MailSocket project: validates the input, creates the mailbox file when it does
+ * not exist, and saves the project to config/local.json (never to the tracked default.json).
+ *
+ * Used by the dashboard ("New project"), the broker HTTP API and `npm run project:add`.
+ *
+ * Safety (this runs behind an authenticated HTTP API that may be reachable through a tunnel):
+ *  - By default the mailbox is created inside this repository at data/projects/<id>/MAILBOX.md.
+ *  - A custom mailbox path, docs folder or working folder is only accepted when the caller is
+ *    trusted (a browser/CLI on this machine, `allowExternal: true`).
+ *  - Custom paths must be absolute local paths (no UNC/network shares), the mailbox must end in
+ *    .md and sit in an existing folder, and an existing file is never overwritten or followed
+ *    through a symlink.
+ *  - The mutex name is derived from the project id, never taken from the request.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const { normalizeProject, PROJECT_ID_REGEX, resolveFromRoot } = require('./ProjectConfig');
+const { updateLocalConfig, LOCAL_CONFIG_PATH, PROJECT_ROOT } = require('./ConfigLoader');
+const { HEADER_FORMATS } = require('../protocol/MessageProtocol');
+
+class ProjectInputError extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.name = 'ProjectInputError';
+    this.statusCode = status;
+  }
+}
+
+/** "Media Tambola!" -> "media-tambola" (valid project id) */
+function slugifyProjectId(name) {
+  const slug = String(name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+    .replace(/-+$/g, '');
+  return slug || 'project';
+}
+
+/** Appends -2, -3 ... until the id is not in `existing` */
+function uniqueProjectId(base, existing) {
+  const taken = existing instanceof Set ? existing : new Set(existing);
+  if (!taken.has(base)) return base;
+  for (let n = 2; n < 1000; n++) {
+    const suffix = `-${n}`;
+    const candidate = base.slice(0, 64 - suffix.length) + suffix;
+    if (!taken.has(candidate)) return candidate;
+  }
+  throw new ProjectInputError('Could not find a free project id; choose one explicitly.');
+}
+
+const mutexNameFor = (id) => `Global\\MailSocket-${id}`;
+
+function isUncOrDeviceOrUrl(p) {
+  return /^(\\\\|\/\/)/.test(p) || /^[a-z][a-z0-9+.-]*:\/\//i.test(p);
+}
+
+/** Absolute, local, no NUL, not a network share */
+function assertLocalAbsolutePath(p, label) {
+  if (typeof p !== 'string' || !p.trim() || p.length > 500 || p.includes('\0')) {
+    throw new ProjectInputError(`${label} must be a path of at most 500 characters.`);
+  }
+  if (isUncOrDeviceOrUrl(p) || !path.isAbsolute(p)) {
+    throw new ProjectInputError(`${label} must be an absolute local path (network shares and URLs are not allowed).`);
+  }
+  return path.normalize(p);
+}
+
+function assertExistingDirectory(p, label) {
+  const abs = assertLocalAbsolutePath(p, label);
+  let st;
+  try { st = fs.statSync(abs); } catch (_) { throw new ProjectInputError(`${label} does not exist: ${abs}`); }
+  if (!st.isDirectory()) throw new ProjectInputError(`${label} is not a folder: ${abs}`);
+  return abs;
+}
+
+function starterMailbox(name, id, format) {
+  const example = format === 'tel'
+    ? '## [MSG-001] C -> A | 2026-01-01 10:00 | OPEN'
+    : '### [C-1] Claude -> Codex, 2026-01-01 10:00';
+  return [
+    `# ${name} - Team Mailbox`,
+    '',
+    `Project id: \`${id}\`. Append-only; every message is a heading plus a body.`,
+    'Post with the MailSocket `send_message` tool (pass the project id) or `scripts/MailboxPostSocket.ps1`.',
+    'Never write headings by hand: the script numbers messages under a lock, a hand-written heading can duplicate a number.',
+    `Heading format (${format}): \`${example}\``,
+    ''
+  ].join('\n');
+}
+
+/** Text an owner can paste into any agent's chat to bring it into the project */
+function buildAgentBrief(def, { agents = ['Claude', 'Codex', 'Antigravity'] } = {}) {
+  return [
+    `New MailSocket project: "${def.name}" (project id: ${def.id}).`,
+    '',
+    `1. Use the MailSocket MCP tools with the argument project: "${def.id}" (call list_projects if unsure).`,
+    `2. Read tasks with get_pending_messages / wait_for_message { project: "${def.id}" }.`,
+    `3. Claim a task (claim_message), do the work, then post the result with send_message { project: "${def.id}", to, body${def.headerFormat === 'tel' ? ', status' : ''} }.`,
+    '4. Never edit the mailbox file by hand and never end a turn saying you will continue later: finish the work or post a BLOCKED message.',
+    `5. Mailbox file: ${def.mailboxPath}`,
+    '',
+    `Agents on this team: ${agents.join(', ')}. If the MailSocket MCP tools are missing in your session, ask the owner to run "npm run setup:agents" in the MailSocket folder and restart you.`
+  ].join('\n');
+}
+
+/**
+ * Validates `input` and returns the raw local.json entry (not yet saved) plus the id.
+ * input: { name, id?, headerFormat?, mailboxPath?, docsDir?, workingDir? }
+ */
+function prepareProject(input, { existingIds = [], root = PROJECT_ROOT, allowExternal = false } = {}) {
+  const name = String(input.name || '').trim();
+  if (!name || name.length > 80) throw new ProjectInputError('Project name is required (1-80 characters).');
+  if (/[\r\n\0]/.test(name)) throw new ProjectInputError('Project name must be a single line.');
+
+  const taken = new Set(existingIds);
+  let id;
+  if (input.id) {
+    id = String(input.id).trim().toLowerCase();
+    if (!PROJECT_ID_REGEX.test(id)) {
+      throw new ProjectInputError(`Invalid project id '${id}': use 1-64 lowercase letters, digits, '-' or '_', starting with a letter or digit.`);
+    }
+    if (taken.has(id)) throw new ProjectInputError(`Project id '${id}' already exists.`, 409);
+  } else {
+    id = uniqueProjectId(slugifyProjectId(name), taken);
+  }
+
+  const headerFormat = String(input.headerFormat || 'tel').toLowerCase();
+  if (!HEADER_FORMATS.includes(headerFormat)) {
+    throw new ProjectInputError(`headerFormat must be one of: ${HEADER_FORMATS.join(', ')}.`);
+  }
+
+  const wantsExternal = Boolean(input.mailboxPath || input.docsDir || input.workingDir);
+  if (wantsExternal && !allowExternal) {
+    throw new ProjectInputError('Custom folders can only be set from the dashboard or CLI on the machine that runs MailSocket.', 403);
+  }
+
+  let mailboxConfigPath;
+  if (input.mailboxPath) {
+    const abs = assertLocalAbsolutePath(input.mailboxPath, 'Mailbox path');
+    if (path.extname(abs).toLowerCase() !== '.md') throw new ProjectInputError('Mailbox path must end in .md.');
+    assertExistingDirectory(path.dirname(abs), 'Mailbox folder');
+    mailboxConfigPath = abs;
+  } else {
+    // Portable (relative) path inside this install; resolved against the repo root at load time
+    mailboxConfigPath = `data/projects/${id}/MAILBOX.md`;
+  }
+
+  const entry = {
+    name,
+    mailbox: { path: mailboxConfigPath, mutexName: mutexNameFor(id), headerFormat }
+  };
+  if (input.docsDir) entry.docsDir = assertExistingDirectory(input.docsDir, 'Docs folder');
+  if (input.workingDir) entry.workingDir = assertExistingDirectory(input.workingDir, 'Working folder');
+
+  // Make sure the result is a valid project definition before anything is written
+  const def = normalizeProject(id, entry, { root });
+  return { id, entry, def };
+}
+
+/** Creates the mailbox file when missing. Never overwrites, never follows a symlink. */
+function ensureMailboxFile(def) {
+  const file = def.configuredMailboxPath;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  try {
+    const st = fs.lstatSync(file);
+    if (st.isSymbolicLink() || !st.isFile()) throw new ProjectInputError(`Mailbox path is not a regular file: ${file}`);
+    return false; // exists: use as is
+  } catch (err) {
+    if (err instanceof ProjectInputError) throw err;
+    if (err.code !== 'ENOENT') throw err;
+  }
+  fs.writeFileSync(file, starterMailbox(def.name, def.id, def.headerFormat), { encoding: 'utf8', flag: 'wx' });
+  return true;
+}
+
+/**
+ * Validates, creates the mailbox file and saves the project to local.json.
+ * Returns { id, def, entry, createdMailbox }.
+ */
+function createProject(input, options = {}) {
+  const { localPath = LOCAL_CONFIG_PATH, root = PROJECT_ROOT } = options;
+  let prepared;
+  let makeDefault = false;
+
+  // Reserve the id and save under the lock, so two simultaneous creates cannot pick the same id
+  updateLocalConfig((cfg) => {
+    cfg.projects = cfg.projects && typeof cfg.projects === 'object' ? cfg.projects : {};
+    const ids = new Set([...Object.keys(cfg.projects), ...(options.existingIds || [])]);
+    prepared = prepareProject(input, { ...options, existingIds: ids, root });
+    cfg.projects[prepared.id] = prepared.entry;
+    if (!cfg.defaultProject && (options.existingIds || []).length === 0) {
+      cfg.defaultProject = prepared.id;
+      makeDefault = true;
+    }
+    return cfg;
+  }, { localPath });
+
+  let createdMailbox = false;
+  try {
+    createdMailbox = ensureMailboxFile(prepared.def);
+  } catch (err) {
+    // Do not leave a project behind that has no usable mailbox
+    removeProjectFromLocalConfig(prepared.id, { localPath });
+    throw err;
+  }
+  return { ...prepared, createdMailbox, makeDefault };
+}
+
+/** Removes a project from local.json (its mailbox, board and state files are kept). */
+function removeProjectFromLocalConfig(id, { localPath = LOCAL_CONFIG_PATH } = {}) {
+  let removed = false;
+  updateLocalConfig((cfg) => {
+    if (cfg.projects && Object.prototype.hasOwnProperty.call(cfg.projects, id)) {
+      delete cfg.projects[id];
+      removed = true;
+    }
+    if (cfg.defaultProject === id) delete cfg.defaultProject;
+    return cfg;
+  }, { localPath });
+  return removed;
+}
+
+module.exports = {
+  ProjectInputError,
+  slugifyProjectId,
+  uniqueProjectId,
+  mutexNameFor,
+  prepareProject,
+  createProject,
+  ensureMailboxFile,
+  removeProjectFromLocalConfig,
+  buildAgentBrief,
+  starterMailbox,
+  resolveFromRoot
+};

@@ -14,6 +14,7 @@ const ClaudeAdapter = require('../adapters/ClaudeAdapter');
 const CodexAdapter = require('../adapters/CodexAdapter');
 const AntigravityAdapter = require('../adapters/AntigravityAdapter');
 const { normalizeProjects } = require('../config/ProjectConfig');
+const { loadMergedConfig } = require('../config/ConfigLoader');
 
 const CONFIG_PATH = path.resolve(__dirname, '../../config/default.json');
 const ENV_PATH = path.resolve(__dirname, '../../config/.env');
@@ -49,14 +50,15 @@ function loadDotEnv() {
 function loadConfig() {
   loadDotEnv();
 
+  // config/default.json (tracked, generic) merged with config/local.json (this machine's projects and paths)
   let config = {};
-  if (fs.existsSync(CONFIG_PATH)) {
-    try {
-      config = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-    } catch (err) {
-      console.warn(`[ServiceRunner] Failed to parse ${CONFIG_PATH}: ${err.message}`);
-    }
+  try {
+    config = loadMergedConfig({ defaultPath: CONFIG_PATH });
+  } catch (err) {
+    console.warn(`[ServiceRunner] Failed to read configuration: ${err.message}`);
   }
+  if (!config.broker) config.broker = {};
+  if (!config.agents) config.agents = {};
 
   // Environment overrides
   if (process.env.MAILBOX_AUTH_TOKEN) config.broker.authToken = process.env.MAILBOX_AUTH_TOKEN;
@@ -88,14 +90,15 @@ function loadConfig() {
   // The auth token is a secret: it must come from config/.env (or the environment), never a default
   const tok = config.broker && config.broker.authToken;
   if (!tok || tok === 'mailbox-socket-secret-token') {
-    throw new Error('MAILBOX_AUTH_TOKEN is not set (or is the old default). Set a random value in config/.env before starting.');
+    throw new Error('MAILBOX_AUTH_TOKEN is not set (or is the old default). Run "npm run setup" (creates a random token in config/.env) before starting.');
   }
 
   // Normalize "projects" (or the legacy single "mailbox") into a validated project list.
   // Fallback paths are applied here; missing mailboxes are reported, not created.
+  // No project yet is a normal first-run state: the dashboard offers "New project".
   const { defaultProject, projects } = normalizeProjects(config);
   if (projects.length === 0) {
-    throw new Error('No mailbox configured: add a "projects" map (or a legacy "mailbox" block) to config/default.json.');
+    console.log('[ServiceRunner] No project configured yet. Create one in the dashboard ("New project") or run: npm run project:add -- --name "My Project"');
   }
   for (const p of projects) {
     if (p.usingFallback) {
@@ -108,7 +111,9 @@ function loadConfig() {
   config.defaultProject = defaultProject;
   const def = projects.find(p => p.id === defaultProject) || projects[0];
   // Legacy consumers (adapters) read config.mailbox: point it at the default project
-  config.mailbox = { ...(config.mailbox || {}), path: def.mailboxPath, mutexName: def.mutexName, projectId: def.id, headerFormat: def.headerFormat };
+  config.mailbox = def
+    ? { ...(config.mailbox || {}), path: def.mailboxPath, mutexName: def.mutexName, projectId: def.id, headerFormat: def.headerFormat }
+    : { ...(config.mailbox || {}) };
 
   return config;
 }
@@ -245,7 +250,9 @@ async function main() {
     }
   }
 
-  if (startAdapters) {
+  if (startAdapters && !config.mailbox.path) {
+    console.warn('[ServiceRunner] Adapters not started: no project exists yet (create one first).');
+  } else if (startAdapters) {
     const brokerUrl = `ws://${config.broker.host}:${config.broker.port}`;
 
     if (config.agents.Claude && config.agents.Claude.enabled) {

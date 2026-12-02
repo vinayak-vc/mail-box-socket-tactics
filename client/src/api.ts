@@ -3,7 +3,7 @@
  * Real-time WebSocket connection manager and REST client for MailSocketTactics Control Center.
  */
 
-import { SystemSnapshot, Agent, Task, ActivityEvent, UsageSummary, ProgressData, BoardData, BoardTask, BoardComment, ProjectsResponse } from './types';
+import { SystemSnapshot, Agent, Task, ActivityEvent, UsageSummary, ProgressData, BoardData, BoardTask, BoardComment, ProjectsResponse, CreateProjectInput, CreateProjectResponse, AgentSetupResponse } from './types';
 
 const isViteDev = window.location.port === '5173';
 const API_BASE = isViteDev ? 'http://127.0.0.1:8766' : '';
@@ -246,6 +246,47 @@ class ControlCenterClient {
     });
     if (!res.ok) throw new Error(`Projects request failed (${res.status})`);
     return res.json();
+  }
+
+  /** Creates a project on the broker (no restart needed). Throws with the server's message on refusal. */
+  public async createProject(input: CreateProjectInput): Promise<CreateProjectResponse> {
+    const res = await fetch(`${API_BASE}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${getAuthToken()}` },
+      body: JSON.stringify(input)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Create project failed (${res.status})`);
+    return data;
+  }
+
+  /** Unlists a project (its files are kept) */
+  public async deleteProject(projectId: string): Promise<ProjectsResponse> {
+    const res = await fetch(`${API_BASE}/api/projects/${encodeURIComponent(projectId)}`, {
+      method: 'DELETE',
+      headers: { 'Authorization': `Bearer ${getAuthToken()}` }
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Remove project failed (${res.status})`);
+    return data;
+  }
+
+  /** Where each agent keeps its MCP config on the machine running MailSocket, plus the snippets */
+  public async fetchAgentSetup(): Promise<AgentSetupResponse> {
+    const res = await fetch(`${API_BASE}/api/setup/agents`, {
+      headers: { 'Authorization': `Bearer ${getAuthToken()}` }
+    });
+    if (!res.ok) throw new Error(`Agent setup request failed (${res.status})`);
+    return res.json();
+  }
+
+  /** Text to paste into an agent chat for a project */
+  public async fetchProjectBrief(projectId: string): Promise<string> {
+    const res = await fetch(`${API_BASE}/api/projects/brief?project=${encodeURIComponent(projectId)}`, {
+      headers: { 'Authorization': `Bearer ${getAuthToken()}` }
+    });
+    if (!res.ok) throw new Error(`Brief request failed (${res.status})`);
+    return (await res.json()).brief;
   }
 
   public async fetchUsage(): Promise<UsageSummary> {

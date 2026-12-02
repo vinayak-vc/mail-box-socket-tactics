@@ -23,6 +23,9 @@ const AgentRegistry = require('./AgentRegistry');
 const ActivityLogger = require('./ActivityLogger');
 const ServiceController = require('./ServiceController');
 const PromptGenerator = require('./PromptGenerator');
+const ProjectCreator = require('../config/ProjectCreator');
+const { readJsonFile, LOCAL_CONFIG_PATH } = require('../config/ConfigLoader');
+const AgentConfigInstaller = require('../setup/AgentConfigInstaller');
 const { normalizeProjects, LEGACY_PROJECT_ID, findProjectByMailboxPath } = require('../config/ProjectConfig');
 
 /** Thrown when a request names a project that is not configured */
@@ -72,6 +75,11 @@ class EventBroker {
 
     this.zrokManager = config.zrokManager || null;
 
+    // Where projects created from the dashboard are saved, and what relative project paths resolve against
+    // (overridable so tests never touch this machine's real config/local.json or data/)
+    this.localConfigPath = config.localConfigPath || LOCAL_CONFIG_PATH;
+    this.projectsRoot = config.projectsRoot || undefined;
+
     // ─── Projects ───────────────────────────────────────────────
     // Each project has its own mailbox watcher, StateStore, board and progress reader.
     // Agents, usage, email and the activity log are shared across projects.
@@ -82,10 +90,7 @@ class EventBroker {
     let projectDefs = normalized.projects;
     if (projectDefs.length === 0) {
       // No mailbox configured at all: a watcher-less default project still owns task state
-      projectDefs = [{
-        id: LEGACY_PROJECT_ID, name: 'Default', mailboxPath: null, headerFormat: 'broker',
-        mutexName: null, statePath: undefined, boardPath: undefined, docsDir: null, legacy: true
-      }];
+      projectDefs = [this._placeholderDef()];
     }
     this.defaultProjectId = normalized.defaultProject || projectDefs[0].id;
 
@@ -250,12 +255,16 @@ class EventBroker {
 
   /** Public summary of every configured project (for /api/projects and the dashboard picker) */
   listProjects() {
-    return Array.from(this.projects.values()).map(ctx => {
+    const all = Array.from(this.projects.values());
+    // The placeholder only shows while no real project exists (first-run state)
+    const visible = all.some(c => !c.def.placeholder) ? all.filter(c => !c.def.placeholder) : all;
+    return visible.map(ctx => {
       const tasks = Array.from(ctx.stateStore.tasks.values());
       return {
         id: ctx.id,
         name: ctx.name,
         isDefault: ctx.isDefault,
+        placeholder: Boolean(ctx.def.placeholder),
         mailboxPath: ctx.def.mailboxPath,
         exists: ctx.def.mailboxPath ? fs.existsSync(ctx.def.mailboxPath) : false,
         headerFormat: ctx.def.headerFormat || 'broker',
@@ -269,6 +278,87 @@ class EventBroker {
         }
       };
     });
+  }
+
+  /**
+   * Adds a project while the broker is running (no restart). `def` is a normalized definition
+   * (see ProjectConfig.normalizeProject). The first real project replaces the first-run placeholder
+   * and becomes the default.
+   */
+  async addProject(def, { makeDefault = false } = {}) {
+    if (this.projects.has(def.id)) throw new Error(`Project '${def.id}' already exists.`);
+    const placeholder = Array.from(this.projects.values()).find(c => c.def.placeholder);
+    const becomesDefault = makeDefault || Boolean(placeholder);
+
+    const ctx = this._createProjectContext(def, { isDefault: false });
+    this.projects.set(def.id, ctx);
+    ctx.stateStore.reconcileCrashedTasks();
+    if (ctx.watcher) {
+      try {
+        await ctx.watcher.initBaseline();
+        ctx.watcher.start();
+        console.log(`[EventBroker] Watching new project '${ctx.id}' mailbox: ${def.mailboxPath}`);
+      } catch (err) {
+        ctx.watcherError = err.message;
+        ctx.watcher.stop();
+        console.warn(`[EventBroker] New project '${ctx.id}' watcher failed to start: ${err.message}`);
+      }
+    }
+
+    if (placeholder) this._dropProject(placeholder.id);
+    if (becomesDefault) this._setDefaultProject(def.id);
+
+    this.logger.log({ level: 'INFO', type: 'PROJECT_ADDED', project: def.id, summary: `Project '${def.name}' (${def.id}) added` });
+    this.broadcastDashboardEvent('PROJECTS_CHANGED', { added: def.id });
+    return ctx;
+  }
+
+  /**
+   * Removes a project from the running broker. Its mailbox, board and task state files are not touched.
+   * Removing the last project brings the first-run placeholder back.
+   */
+  removeProject(projectId) {
+    const ctx = this.getProject(projectId);
+    const wasDefault = ctx.id === this.defaultProjectId;
+    this._dropProject(ctx.id);
+
+    if (this.projects.size === 0) {
+      const placeholderDef = this._placeholderDef();
+      this.projects.set(placeholderDef.id, this._createProjectContext(placeholderDef, { isDefault: false }));
+      this._setDefaultProject(placeholderDef.id);
+    } else if (wasDefault) {
+      this._setDefaultProject(this.projects.keys().next().value);
+    }
+
+    this.logger.log({ level: 'WARN', type: 'PROJECT_REMOVED', project: ctx.id, summary: `Project '${ctx.name}' (${ctx.id}) removed from MailSocket (files kept)` });
+    this.broadcastDashboardEvent('PROJECTS_CHANGED', { removed: ctx.id });
+    return ctx.id;
+  }
+
+  /** Stands in until the first real project is created (dashboard or `npm run project:add`) */
+  _placeholderDef() {
+    const dir = path.resolve(this.projectsRoot || path.resolve(__dirname, '../..'), 'data/projects/_placeholder');
+    return {
+      id: LEGACY_PROJECT_ID, name: 'Default', mailboxPath: null, headerFormat: 'broker', mutexName: null,
+      statePath: path.join(dir, 'mailbox_state.json'), boardPath: path.join(dir, 'board.json'),
+      docsDir: null, legacy: true, placeholder: true
+    };
+  }
+
+  _dropProject(id) {
+    const ctx = this.projects.get(id);
+    if (!ctx) return;
+    if (ctx.watcher) ctx.watcher.stop();
+    this.projects.delete(id);
+  }
+
+  _setDefaultProject(id) {
+    this.defaultProjectId = id;
+    for (const c of this.projects.values()) c.isDefault = c.id === id;
+    const defaultCtx = this.projects.get(id);
+    this.stateStore = defaultCtx.stateStore;
+    this.watcher = defaultCtx.watcher;
+    if (this.domainServices) Object.assign(this.domainServices, defaultCtx.services);
   }
 
   /** Number of authenticated sockets currently bound to an agent id */
@@ -1219,6 +1309,108 @@ class EventBroker {
     if (req.method === 'GET' && url.pathname === '/api/projects') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ defaultProject: this.defaultProjectId, projects: this.listProjects() }));
+    }
+
+    // POST /api/projects (create a project at runtime: no config editing, no restart)
+    if (req.method === 'POST' && url.pathname === '/api/projects') {
+      if (!verifyAuth()) {
+        this.metrics.authFailures++;
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Unauthorized' }));
+      }
+      const sendJson = (status, payload) => {
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(payload));
+      };
+      readJsonBody().then(async (body) => {
+        // Custom folders are only honoured for requests from this machine, never through the tunnel
+        const allowExternal = this.isLocalBrowserRequest(req);
+        const existingIds = Array.from(this.projects.values()).filter(c => !c.def.placeholder).map(c => c.id);
+        const created = ProjectCreator.createProject(body, { existingIds, allowExternal, localPath: this.localConfigPath, root: this.projectsRoot });
+        let projectCtx;
+        try {
+          projectCtx = await this.addProject(created.def, { makeDefault: created.makeDefault });
+        } catch (err) {
+          ProjectCreator.removeProjectFromLocalConfig(created.id, { localPath: this.localConfigPath });
+          throw err;
+        }
+
+        // Tell the agents inside the project's own mailbox (they see it with get_pending_messages)
+        let welcomePosted = false;
+        let welcomeError = null;
+        if (body.welcome !== false && projectCtx.services && projectCtx.services.mailboxService && projectCtx.def.mailboxPath) {
+          try {
+            await projectCtx.services.mailboxService.postMessage({
+              as: 'H',
+              to: 'All',
+              body: ProjectCreator.buildAgentBrief(created.def),
+              status: 'OPEN'
+            });
+            welcomePosted = true;
+          } catch (err) {
+            welcomeError = err.message; // creation still succeeded; the owner can paste the brief by hand
+          }
+        }
+
+        const summary = this.listProjects().find(p => p.id === created.id);
+        sendJson(201, {
+          success: true,
+          project: summary,
+          createdMailbox: created.createdMailbox,
+          welcomePosted,
+          welcomeError,
+          brief: ProjectCreator.buildAgentBrief(created.def)
+        });
+      }).catch((err) => {
+        sendJson(err.statusCode || 400, { error: err.message });
+      });
+      return;
+    }
+
+    // DELETE /api/projects/<id> (stop watching and unlist; mailbox, board and state files are kept)
+    if (req.method === 'DELETE' && /^\/api\/projects\/[^/]+$/.test(url.pathname)) {
+      if (!verifyAuth()) {
+        this.metrics.authFailures++;
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Unauthorized' }));
+      }
+      const id = decodeURIComponent(url.pathname.split('/').pop()).toLowerCase();
+      try {
+        this.getProject(id);
+        const local = readJsonFile(this.localConfigPath);
+        if (!local.projects || !Object.prototype.hasOwnProperty.call(local.projects, id)) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: `Project '${id}' is defined outside config/local.json (e.g. in config/default.json) and cannot be removed from the dashboard.` }));
+        }
+        ProjectCreator.removeProjectFromLocalConfig(id, { localPath: this.localConfigPath });
+        this.removeProject(id);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ success: true, removed: id, defaultProject: this.defaultProjectId, projects: this.listProjects() }));
+      } catch (err) {
+        res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: err.message }));
+      }
+    }
+
+    // GET /api/projects/brief (text an owner can paste into an agent chat for the scoped project)
+    if (req.method === 'GET' && url.pathname === '/api/projects/brief') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ project: ctx.id, brief: ProjectCreator.buildAgentBrief(ctx.def) }));
+    }
+
+    // GET /api/setup/agents (where each agent keeps its MCP config + the exact snippet; read-only)
+    if (req.method === 'GET' && url.pathname === '/api/setup/agents') {
+      const detected = AgentConfigInstaller.detectAgentConfigs().map(a => ({
+        ...a,
+        snippet: AgentConfigInstaller.manualSnippet(a.key)
+      }));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        projectRoot: AgentConfigInstaller.PROJECT_ROOT,
+        setupCommand: 'npm run setup:agents',
+        claudeCodeCommand: AgentConfigInstaller.claudeCodeCommand(),
+        agents: detected
+      }));
     }
 
     // UI bootstrap configuration. The auth token is only disclosed to a

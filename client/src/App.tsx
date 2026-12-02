@@ -14,6 +14,7 @@ import { SettingsView } from './views/SettingsView';
 import { KanbanBoardView } from './views/KanbanBoardView';
 import { SystemSnapshot } from './types';
 import { client, promptNewAuthToken, getProject, setProject, onProjectChange } from './api';
+import { NewProjectModal } from './components/ProjectDialogs';
 
 export const App: React.FC = () => {
   const getInitialTab = (): NavTab => {
@@ -34,6 +35,7 @@ export const App: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   // Selected project ('' = broker default); persisted in localStorage by api.ts
   const [project, setProjectState] = useState<string>(getProject);
+  const [showNewProject, setShowNewProject] = useState(false);
 
   const handleProjectChange = useCallback((projectId: string) => {
     setSnapshot(null); // never show one project's data under another project's name
@@ -85,6 +87,8 @@ export const App: React.FC = () => {
   }, [refreshSnapshot]);
 
   const activeProjectId = project || snapshot?.project?.id || snapshot?.defaultProject || '';
+  // First run: only the broker's stand-in project exists
+  const needsFirstProject = !!snapshot?.projects && snapshot.projects.length > 0 && snapshot.projects.every(p => p.placeholder);
 
   const renderActiveView = () => {
     switch (activeTab) {
@@ -109,7 +113,7 @@ export const App: React.FC = () => {
       case 'add-agent':
         return <AddAgentWizard onAgentAdded={refreshSnapshot} />;
       case 'settings':
-        return <SettingsView snapshot={snapshot} />;
+        return <SettingsView snapshot={snapshot} onNewProject={() => setShowNewProject(true)} onRefresh={refreshSnapshot} />;
       default:
         return <ProgressView />;
     }
@@ -125,6 +129,7 @@ export const App: React.FC = () => {
           onRefresh={refreshSnapshot}
           activeProjectId={activeProjectId}
           onProjectChange={handleProjectChange}
+          onNewProject={() => setShowNewProject(true)}
         />
         {error && !snapshot && (
           <div style={{ padding: '12px 24px', background: 'var(--color-danger-bg)', color: 'var(--color-danger)', fontSize: '13px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
@@ -140,9 +145,27 @@ export const App: React.FC = () => {
         )}
         {/* key remounts views that fetch their own data (Progress, Board) on project switch */}
         <React.Fragment key={activeProjectId || 'default'}>
-          {renderActiveView()}
+          {needsFirstProject && activeTab !== 'settings' ? (
+            <div className="content-view">
+              <div className="metric-card empty-state">
+                <h2>Welcome to MailSocket</h2>
+                <p>
+                  A project is one team mailbox for your agents. Create your first one: MailSocket sets up the mailbox,
+                  board and task tracking, and tells you how to bring the agents in. No files to edit.
+                </p>
+                <button className="btn btn-primary" onClick={() => setShowNewProject(true)}>Create your first project</button>
+              </div>
+            </div>
+          ) : renderActiveView()}
         </React.Fragment>
       </div>
+      {showNewProject && (
+        <NewProjectModal
+          firstRun={needsFirstProject}
+          onClose={() => { setShowNewProject(false); refreshSnapshot(); }}
+          onCreated={(p) => handleProjectChange(p.id)}
+        />
+      )}
     </div>
   );
 };

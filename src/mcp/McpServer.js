@@ -19,6 +19,7 @@ const AgentRegistry = require('../broker/AgentRegistry');
 const ActivityLogger = require('../broker/ActivityLogger');
 const { normalizeAgentId, EVENT_TYPES } = require('../protocol/MessageProtocol');
 const { normalizeProjects, readConfigFile, findProjectByMailboxPath, LEGACY_PROJECT_ID } = require('../config/ProjectConfig');
+const { loadMergedConfig } = require('../config/ConfigLoader');
 
 /** Project selector that means "every configured project" (read-only tools only) */
 const ALL_PROJECTS = new Set(['*', 'all']);
@@ -37,6 +38,8 @@ class McpServer {
   constructor(options = {}) {
     this.agentId = options.agentId || process.env.MCP_AGENT_ID || this._parseAgentArg() || 'Claude';
     this.projectRoot = options.projectRoot || path.resolve(__dirname, '../..');
+    // An explicit configPath (tests) is read on its own; otherwise config/default.json + config/local.json
+    this.explicitConfigPath = options.configPath || null;
     this.configPath = options.configPath || path.resolve(this.projectRoot, 'config/default.json');
     // Unique per process: lets the broker replace this process's own stale socket on reconnect
     // without evicting other sessions of the same agent.
@@ -48,7 +51,7 @@ class McpServer {
     this.projectDefs = new Map();
     let cfgDefault = null;
     try {
-      const normalized = normalizeProjects(readConfigFile(this.configPath), { root: this.projectRoot });
+      const normalized = normalizeProjects(this._readProjectConfig(), { root: this.projectRoot });
       for (const def of normalized.projects) this.projectDefs.set(def.id, def);
       cfgDefault = normalized.defaultProject;
     } catch (err) {
@@ -71,8 +74,11 @@ class McpServer {
     } else if (cfgDefault) {
       this.defaultProjectId = cfgDefault;
     } else {
-      // No config at all: legacy OneBossFight location
-      this.defaultProjectId = this._registerAdHocProject(path.resolve(this.projectRoot, '../OneBossFight/Documentation/TEAM_MAILBOX.md'), options);
+      // Fresh machine: no project exists yet. Start with a stand-in so the server still answers
+      // (list_projects, identity); project tools explain how to create one. Created projects are
+      // picked up without a restart (see _reloadProjectDefs).
+      this._noProject = true;
+      this.defaultProjectId = this._registerNoProjectPlaceholder();
     }
 
     const defaultDef = this.projectDefs.get(this.defaultProjectId);
@@ -86,7 +92,7 @@ class McpServer {
 
     this.agentRegistry = options.agentRegistry || new AgentRegistry({
       registryPath: options.registryPath || path.resolve(this.projectRoot, 'data/agent_registry.json'),
-      configPath: options.configPath || path.resolve(this.projectRoot, 'config/default.json')
+      configPath: options.configPath || undefined
     });
 
     this.logger = options.logger || new ActivityLogger({
@@ -131,6 +137,68 @@ class McpServer {
     }
   }
 
+  /** Config object holding "projects"/"defaultProject": explicit file (tests) or default.json + local.json */
+  _readProjectConfig() {
+    return this.explicitConfigPath ? readConfigFile(this.explicitConfigPath) : loadMergedConfig();
+  }
+
+  /** Stand-in used before any project exists; never shown by list_projects */
+  _registerNoProjectPlaceholder() {
+    const dir = path.resolve(this.projectRoot, 'data/projects/_none');
+    this.projectDefs.set('_none', {
+      id: '_none',
+      name: '(no project yet)',
+      mailboxPath: path.join(dir, 'MAILBOX.md'),
+      configuredMailboxPath: path.join(dir, 'MAILBOX.md'),
+      mutexName: 'Global' + String.fromCharCode(92) + 'MailSocket-none',
+      headerFormat: 'tel',
+      statePath: path.join(dir, 'mailbox_state.json'),
+      boardPath: path.join(dir, 'board.json'),
+      docsDir: null,
+      placeholder: true
+    });
+    return '_none';
+  }
+
+  /**
+   * Re-reads the project list so projects created after this server started (dashboard, CLI) are
+   * usable without restarting the desktop app. Returns true when something changed.
+   */
+  _reloadProjectDefs() {
+    let normalized;
+    try {
+      normalized = normalizeProjects(this._readProjectConfig(), { root: this.projectRoot });
+    } catch (err) {
+      process.stderr.write(`[McpServer] Could not reload project config: ${err.message}\n`);
+      return false;
+    }
+    let changed = false;
+    const configured = new Set(normalized.projects.map(p => p.id));
+    for (const def of normalized.projects) {
+      if (!this.projectDefs.has(def.id)) {
+        this.projectDefs.set(def.id, def);
+        changed = true;
+      }
+    }
+    // Projects removed from the config disappear (ad-hoc and placeholder entries are not config-backed)
+    for (const [id, def] of [...this.projectDefs.entries()]) {
+      if (!def.adHoc && !def.placeholder && !configured.has(id) && id !== this.defaultProjectId) {
+        this.projectDefs.delete(id);
+        this._projectCtx.delete(id);
+        changed = true;
+      }
+    }
+    if (this._noProject && normalized.projects.length > 0) {
+      this._noProject = false;
+      this.defaultProjectId = normalized.defaultProject || normalized.projects[0].id;
+      this.projectDefs.delete('_none');
+      this._projectCtx.delete('_none');
+      this.mailboxPath = this.projectDefs.get(this.defaultProjectId).mailboxPath;
+      changed = true;
+    }
+    return changed;
+  }
+
   /**
    * Registers a project for a mailbox path that is not in config (MAILBOX_PATH / tests).
    * Keeps the legacy behaviour: falls back to Documentation/TEAM_MAILBOX.md when missing,
@@ -163,12 +231,18 @@ class McpServer {
    * @throws {Error} for unknown projects
    */
   _getProject(projectId) {
+    if (!projectId && this._noProject) this._reloadProjectDefs();
+    if (!projectId && this._noProject) {
+      throw new Error('No MailSocket project exists yet. Create one in the dashboard (New project) or run `npm run project:add -- --name <name>` in the MailSocket folder, then retry.');
+    }
     const id = projectId ? String(projectId).trim().toLowerCase() : this.defaultProjectId;
     if (this._projectCtx.has(id)) return this._projectCtx.get(id);
 
-    const def = this.projectDefs.get(id);
+    let def = this.projectDefs.get(id);
+    if (!def && this._reloadProjectDefs()) def = this.projectDefs.get(id); // created since this server started?
     if (!def) {
-      throw new Error(`Unknown project '${projectId}'. Known projects: ${[...this.projectDefs.keys()].join(', ')}`);
+      const known = [...this.projectDefs.values()].filter(d => !d.placeholder).map(d => d.id);
+      throw new Error(`Unknown project '${projectId}'. Known projects: ${known.join(', ') || 'none (create one in the dashboard)'}`);
     }
     const stateStore = new StateStore({ statePath: def.statePath, projectId: def.id });
     const services = createProjectServices({
@@ -189,7 +263,8 @@ class McpServer {
   /** Project contexts for a read-only tool: every project for "all"/"*", else one */
   _getProjects(projectId) {
     if (projectId && ALL_PROJECTS.has(String(projectId).trim().toLowerCase())) {
-      return [...this.projectDefs.keys()].map(id => this._getProject(id));
+      this._reloadProjectDefs();
+      return [...this.projectDefs.values()].filter(d => !d.placeholder).map(d => this._getProject(d.id));
     }
     return [this._getProject(projectId)];
   }
@@ -218,21 +293,22 @@ class McpServer {
       } catch (_) {}
     }
 
-    // 2. Try config/default.json fallback
-    const configPath = path.resolve(this.projectRoot, 'config/default.json');
-    if (fs.existsSync(configPath)) {
-      try {
-        const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-        if (cfg.broker) {
-          if (!token && cfg.broker.authToken) token = cfg.broker.authToken;
-          if (!wsPort && cfg.broker.port) wsPort = cfg.broker.port;
-          if (cfg.broker.host) host = cfg.broker.host;
-        }
-      } catch (_) {}
+    // 2. Ports/host from config (default.json + local.json). The token is a secret and comes only
+    //    from the environment or config/.env; there is no built-in fallback token.
+    try {
+      const cfg = this._readProjectConfig();
+      if (cfg.broker) {
+        if (!wsPort && cfg.broker.port) wsPort = cfg.broker.port;
+        if (cfg.broker.host) host = cfg.broker.host;
+      }
+    } catch (_) {}
+
+    if (!token) {
+      process.stderr.write('[McpServer] MAILBOX_AUTH_TOKEN is not set (config/.env). Run "npm run setup" in the MailSocket folder; the live broker connection stays off until then.\n');
     }
 
     return {
-      authToken: token || 'ManchesterUnited',
+      authToken: token || '',
       wsPort: wsPort || 8765,
       host: host || '127.0.0.1'
     };
@@ -670,9 +746,10 @@ class McpServer {
 
     switch (name) {
       case 'list_projects': {
+        this._reloadProjectDefs(); // include projects created after this server started
         return {
-          defaultProject: this.defaultProjectId,
-          projects: [...this.projectDefs.values()].map(d => ({
+          defaultProject: this._noProject ? null : this.defaultProjectId,
+          projects: [...this.projectDefs.values()].filter(d => !d.placeholder).map(d => ({
             id: d.id,
             name: d.name,
             isDefault: d.id === this.defaultProjectId,

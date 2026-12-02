@@ -90,12 +90,58 @@ export interface ProjectSummary {
   id: string;
   name: string;
   isDefault: boolean;
+  /** True for the stand-in shown before any real project exists (first run) */
+  placeholder?: boolean;
   mailboxPath: string | null;
   exists: boolean;
   headerFormat: 'broker' | 'tel' | string;
   watcherRunning: boolean;
   watcherError?: string | null;
   taskCounts: { pending: number; running: number; completed: number; deadLetters: number };
+}
+
+export interface CreateProjectInput {
+  name: string;
+  id?: string;
+  headerFormat?: 'tel' | 'broker';
+  /** Advanced: custom locations on the machine running MailSocket */
+  mailboxPath?: string;
+  docsDir?: string;
+  workingDir?: string;
+  welcome?: boolean;
+}
+
+export interface CreateProjectResponse {
+  success: boolean;
+  project: ProjectSummary;
+  createdMailbox: boolean;
+  welcomePosted: boolean;
+  welcomeError?: string | null;
+  /** Text to paste into an agent chat to bring it into the project */
+  brief: string;
+}
+
+export interface AgentConfigFile {
+  path: string;
+  exists: boolean;
+  installed: boolean;
+  invalid: boolean;
+}
+
+export interface AgentSetupInfo {
+  key: string;
+  agent: string;
+  label: string;
+  format: 'json' | 'toml';
+  files: AgentConfigFile[];
+  snippet: string;
+}
+
+export interface AgentSetupResponse {
+  projectRoot: string;
+  setupCommand: string;
+  claudeCodeCommand: string;
+  agents: AgentSetupInfo[];
 }
 
 export interface ProjectsResponse {

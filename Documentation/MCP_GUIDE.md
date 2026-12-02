@@ -101,6 +101,8 @@ Every mailbox, task and board tool also accepts an optional **`project`** argume
 
 ## 6. Desktop Application Configuration
 
+**Easiest way:** run `npm run setup:agents` in the MailSocket folder. It finds the MCP config of Claude Desktop, Codex and Antigravity, shows what it would add, and with `-- --apply` writes the entry (backup first, other servers kept, working entries left alone). Restart the agent apps afterwards. One entry covers every project, and projects created later (dashboard *New project*) are picked up without touching any config, so no `MAILBOX_PATH` is needed. The manual entries below are only for reference or for an app the script does not know. `--file <path>` targets a config in an unusual place.
+
 ### Claude Desktop
 Config file: `%APPDATA%\Claude\claude_desktop_config.json`
 
@@ -147,12 +149,12 @@ Tool schemas located in:
 
 ## 6b. Multi-project: one MCP server, several mailboxes
 
-Projects are declared once in `config/default.json` (see README §1b). Each has its own mailbox, mutex, header format, task state and board. A single MCP server process can reach **all** of them:
+Projects are created in the dashboard (or `npm run project:add`) and saved in `config/local.json` (see README §1b). Each has its own mailbox, mutex, header format, task state and board. A single MCP server process can reach **all** of them:
 
 1. **Default project.** This is what tools use when `project` is omitted. It is chosen in this order:
    1. `MAILBOX_PROJECT` env var (a project id, e.g. `musical-tambola`). Unknown ids stop the server at start-up.
    2. `MAILBOX_PATH` env var. If it matches a configured project's mailbox (case-insensitive), that project is the default. Otherwise it becomes an ad-hoc project with id `default`, which is the old single-mailbox behaviour.
-   3. `defaultProject` in `config/default.json`.
+   3. `defaultProject` in the config (`config/local.json`).
 2. **Other projects.** Pass `project` on any mailbox, task or board tool, e.g. `send_message { "project": "musical-tambola", "to": "A", "body": "...", "status": "OPEN" }`.
 3. **All projects at once.** `get_pending_messages`, `wait_for_message`, `get_message_history` and `get_team_status` accept `"project": "all"`. Each returned message carries its `project`.
 4. Call `list_projects` to discover ids.
