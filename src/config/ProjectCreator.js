@@ -98,7 +98,7 @@ function buildAgentBrief(def, { agents = ['Claude', 'Codex', 'Antigravity'] } = 
     `New MailSocket project: "${def.name}" (project id: ${def.id}).`,
     '',
     `1. Use the MailSocket MCP tools with the argument project: "${def.id}" (call list_projects if unsure).`,
-    `2. Read tasks with get_pending_messages / wait_for_message { project: "${def.id}" }.`,
+    `2. Each cycle call get_my_work { project: "${def.id}" } first; if it lists any card, work the first one. Only call wait_for_message when work is empty (never wait while a card of yours is in in-progress or todo). Read new messages with get_pending_messages { project: "${def.id}" }.`,
     `3. Claim a task (claim_message), do the work, then post the result with send_message { project: "${def.id}", to, body${def.headerFormat === 'tel' ? ', status' : ''} }.`,
     '4. Never edit the mailbox file by hand and never end a turn saying you will continue later: finish the work or post a BLOCKED message.',
     `5. Mailbox file: ${def.mailboxPath}`,

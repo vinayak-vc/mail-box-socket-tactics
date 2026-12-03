@@ -122,12 +122,29 @@ function defaultEntryKey(agentKey) {
   return agentKey === 'codex' ? 'mailsocket' : `mailsocket-${agentKey}`;
 }
 
-function buildServerEntry({ agent, project = null, projectRoot = PROJECT_ROOT, nodeCommand = 'node' }) {
+function readAgentTokenFromEnvFile(projectRoot, tokenKey) {
+  try {
+    const envPath = path.join(projectRoot, 'config', '.env');
+    if (!fs.existsSync(envPath)) return null;
+    const text = fs.readFileSync(envPath, 'utf8');
+    const m = new RegExp(`^\\s*${tokenKey}\\s*=\\s*(.+)$`, 'm').exec(text);
+    const val = m ? m[1].trim() : null;
+    return val && !val.startsWith('CHANGE_ME') ? val : null;
+  } catch (_) { return null; }
+}
+
+function buildServerEntry({ agent, project = null, projectRoot = PROJECT_ROOT, nodeCommand = 'node', agentToken = null }) {
   const entry = {
     command: nodeCommand,
     args: [path.join(projectRoot, 'src', 'mcp', 'McpServer.js'), '--agent', agent]
   };
-  if (project) entry.env = { MAILBOX_PROJECT: project };
+  const tokenKey = `MAILBOX_TOKEN_${String(agent || '').toUpperCase()}`;
+  const tok = agentToken || readAgentTokenFromEnvFile(projectRoot, tokenKey);
+  if (project || tok) {
+    entry.env = {};
+    if (project) entry.env.MAILBOX_PROJECT = project;
+    if (tok) entry.env[tokenKey] = tok;
+  }
   return entry;
 }
 

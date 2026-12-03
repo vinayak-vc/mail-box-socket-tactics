@@ -24,14 +24,27 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# Resolve the broker auth token: explicit -AuthToken, then $env:MAILBOX_AUTH_TOKEN, then config\.env.
+# Resolve the broker auth token: explicit -AuthToken, then per-agent $env:MAILBOX_TOKEN_<AGENT>, then $env:MAILBOX_AUTH_TOKEN, then config\.env.
 # No built-in default token: the token is a secret and must never be hardcoded.
+$agentTokenName = switch -Regex ($Party) {
+    '^(?i)(C|Claude)$' { 'MAILBOX_TOKEN_CLAUDE' }
+    '^(?i)(X|Codex)$' { 'MAILBOX_TOKEN_CODEX' }
+    '^(?i)(A|Antigravity)$' { 'MAILBOX_TOKEN_ANTIGRAVITY' }
+    default { $null }
+}
+if (-not $AuthToken -and $agentTokenName) { $AuthToken = [Environment]::GetEnvironmentVariable($agentTokenName) }
 if (-not $AuthToken) { $AuthToken = $env:MAILBOX_AUTH_TOKEN }
 if (-not $AuthToken) {
     $envFile = Join-Path (Split-Path -Parent $PSScriptRoot) 'config\.env'
     if (Test-Path $envFile) {
-        $line = Select-String -Path $envFile -Pattern '^\s*MAILBOX_AUTH_TOKEN\s*=\s*(.+)$' | Select-Object -First 1
-        if ($line) { $AuthToken = $line.Matches[0].Groups[1].Value.Trim() }
+        if ($agentTokenName) {
+            $agentLine = Select-String -Path $envFile -Pattern "^\s*$agentTokenName\s*=\s*(.+)$" | Select-Object -First 1
+            if ($agentLine) { $AuthToken = $agentLine.Matches[0].Groups[1].Value.Trim() }
+        }
+        if (-not $AuthToken) {
+            $line = Select-String -Path $envFile -Pattern '^\s*MAILBOX_AUTH_TOKEN\s*=\s*(.+)$' | Select-Object -First 1
+            if ($line) { $AuthToken = $line.Matches[0].Groups[1].Value.Trim() }
+        }
     }
 }
 

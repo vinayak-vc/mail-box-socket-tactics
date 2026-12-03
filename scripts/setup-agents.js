@@ -21,6 +21,7 @@
 const path = require('path');
 const { spawnSync } = require('child_process');
 const installer = require('../src/setup/AgentConfigInstaller');
+const { runAutoSetup } = require('../src/setup/AutoSetup');
 
 function parseArgs(argv) {
   const out = { apply: false, auto: false, claudeCode: true, agent: 'all', file: null, project: null, help: false };
@@ -65,7 +66,7 @@ function configureClaudeCode(apply) {
   return added.status === 0 ? { state: 'added' } : { state: 'failed', detail: added.output.split('\n')[0] };
 }
 
-function main() {
+async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     console.log('Usage: npm run setup:agents -- [--auto] [--apply] [--agent claude|codex|antigravity|all] [--file <path>] [--project <id>] [--no-claude-code]');
@@ -86,11 +87,64 @@ function main() {
   console.log(`MailSocket MCP server: ${installer.MCP_SERVER_PATH}`);
   console.log(args.apply ? 'Mode: APPLY (a backup copy is made before each change)\n' : 'Mode: preview only. Add --apply to write the changes.\n');
 
-  const detected = installer.detectAgentConfigs();
-  const installed = installer.detectInstalledApps();
   const summary = [];
   let problems = 0;
   let changed = 0;
+
+  if (args.auto && !args.file) {
+    const auto = await runAutoSetup({
+      apply: args.apply,
+      claudeCode: args.claudeCode,
+      project: args.project,
+      agents: keys
+    });
+    changed = auto.changed;
+    problems = auto.problems;
+    for (const entry of auto.agents) {
+      console.log(`== ${entry.label} ==`);
+      if (entry.state === 'not-installed') {
+        console.log('  not installed\n');
+        summary.push([entry.label, 'not installed']);
+        continue;
+      }
+      if (entry.state === 'needs-file') {
+        console.log('  installed, but its config file is not at a known location.');
+        console.log(`  Pass --file <path> (e.g. npm run setup:agents -- --apply --agent ${entry.key} --file <path>).\n`);
+        summary.push([entry.label, 'installed, config file not found']);
+        continue;
+      }
+      for (const f of entry.files) {
+        if (f.action === 'error') {
+          console.error(`  ${f.path} -> PROBLEM: ${f.error}`);
+        } else {
+          const note = f.created ? ' (created)' : '';
+          const bak = f.backup ? ` (backup: ${path.basename(f.backup)})` : '';
+          console.log(`  ${f.path}${note} -> ${f.action}${bak}`);
+        }
+      }
+      console.log('');
+      const stateLabel = {
+        configured: 'configured',
+        already: 'already set up',
+        problem: 'problem (see above)'
+      }[entry.state] || entry.state;
+      summary.push([entry.label, stateLabel]);
+    }
+    if (auto.claudeCode) {
+      console.log('== Claude Code (CLI) ==');
+      const text = {
+        'not-installed': 'not installed',
+        already: 'already set up',
+        configured: 'added mailsocket-claude (user scope)',
+        'would-add': 'would run: ' + installer.claudeCodeCommand(),
+        problem: `could not add automatically (${auto.claudeCode.detail || 'see above'}). Run manually: ${installer.claudeCodeCommand()}`
+      }[auto.claudeCode.state];
+      console.log(`  ${text}\n`);
+      summary.push(['Claude Code (CLI)', { 'not-installed': 'not installed', already: 'already set up', configured: 'configured', problem: 'problem (see above)' }[auto.claudeCode.state]]);
+    }
+  } else {
+  const detected = installer.detectAgentConfigs();
+  const installed = installer.detectInstalledApps();
 
   for (const key of keys) {
     const info = detected.find(d => d.key === key);
@@ -166,6 +220,7 @@ function main() {
     console.log('Claude Code (CLI) keeps its servers in its own store. To add MailSocket there, run:');
     console.log(`  ${installer.claudeCodeCommand()}\n`);
   }
+  }
 
   if (summary.length > 0) {
     console.log('Summary');
@@ -187,4 +242,4 @@ function main() {
   process.exit(problems > 0 ? 2 : 0);
 }
 
-main();
+main().catch((err) => { console.error(err); process.exit(1); });

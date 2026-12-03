@@ -25,26 +25,54 @@ function tokenLine(text) {
   return m ? m[1].trim() : null;
 }
 
+const AGENT_TOKEN_KEYS = ['MAILBOX_TOKEN_CLAUDE', 'MAILBOX_TOKEN_CODEX', 'MAILBOX_TOKEN_ANTIGRAVITY'];
+
+function ensureAgentTokens(text) {
+  let out = text;
+  let added = 0;
+  for (const key of AGENT_TOKEN_KEYS) {
+    const m = new RegExp(`^\\s*${key}\\s*=\\s*(.*)$`, 'm').exec(out);
+    const val = m ? m[1].trim() : null;
+    if (val === null || PLACEHOLDERS.has(val) || !val) {
+      const tok = crypto.randomBytes(32).toString('base64url');
+      out = m === null
+        ? `${out.endsWith('\n') ? out : out + '\n'}${key}=${tok}\n`
+        : out.replace(new RegExp(`^\\s*${key}\\s*=.*$`, 'm'), `${key}=${tok}`);
+      added++;
+    }
+  }
+  return { text: out, added };
+}
+
 function ensureEnv() {
   const token = crypto.randomBytes(32).toString('base64url');
   if (!fs.existsSync(ENV_PATH)) {
     let base = fs.existsSync(ENV_EXAMPLE) ? fs.readFileSync(ENV_EXAMPLE, 'utf8') : '';
     // The example must not pin this machine's paths
     base = base.split(/\r?\n/).filter(l => !/^\s*MAILBOX_PATH\s*=/.test(l)).join('\n');
-    const body = /^\s*MAILBOX_AUTH_TOKEN\s*=/m.test(base)
+    let body = /^\s*MAILBOX_AUTH_TOKEN\s*=/m.test(base)
       ? base.replace(/^\s*MAILBOX_AUTH_TOKEN\s*=.*$/m, `MAILBOX_AUTH_TOKEN=${token}`)
       : `MAILBOX_AUTH_TOKEN=${token}\n${base}`;
+    body = ensureAgentTokens(body).text;
     fs.writeFileSync(ENV_PATH, body.endsWith('\n') ? body : body + '\n', { encoding: 'utf8', mode: 0o600 });
-    return 'created config/.env with a new random MAILBOX_AUTH_TOKEN';
+    return 'created config/.env with a new random MAILBOX_AUTH_TOKEN and per-agent tokens';
   }
   const text = fs.readFileSync(ENV_PATH, 'utf8');
   const current = tokenLine(text);
-  if (current !== null && !PLACEHOLDERS.has(current)) return 'config/.env already has a MAILBOX_AUTH_TOKEN (kept)';
-  const next = current === null
-    ? `MAILBOX_AUTH_TOKEN=${token}\n${text}`
-    : text.replace(/^\s*MAILBOX_AUTH_TOKEN\s*=.*$/m, `MAILBOX_AUTH_TOKEN=${token}`);
-  fs.writeFileSync(ENV_PATH, next, 'utf8');
-  return 'replaced the placeholder MAILBOX_AUTH_TOKEN in config/.env with a random one';
+  let next = text;
+  let msg = 'config/.env already has a MAILBOX_AUTH_TOKEN (kept)';
+  if (current === null || PLACEHOLDERS.has(current)) {
+    next = current === null
+      ? `MAILBOX_AUTH_TOKEN=${token}\n${text}`
+      : text.replace(/^\s*MAILBOX_AUTH_TOKEN\s*=.*$/m, `MAILBOX_AUTH_TOKEN=${token}`);
+    msg = 'replaced the placeholder MAILBOX_AUTH_TOKEN in config/.env with a random one';
+  }
+  const agentRes = ensureAgentTokens(next);
+  if (agentRes.text !== text) {
+    fs.writeFileSync(ENV_PATH, agentRes.text, { encoding: 'utf8', mode: 0o600 });
+    if (agentRes.added > 0) msg += ` (+${agentRes.added} per-agent token(s))`;
+  }
+  return msg;
 }
 
 function run(cmd, args, cwd) {
