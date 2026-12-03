@@ -7,7 +7,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
-const { parseMailboxMessages, isRecipientMatch, normalizeAgentId } = require('../protocol/MessageProtocol');
+const { parseMailboxMessages, isRecipientMatch, normalizeAgentId, isReplyTo } = require('../protocol/MessageProtocol');
 
 class MailboxDomainService {
   constructor(options = {}) {
@@ -17,6 +17,7 @@ class MailboxDomainService {
     this.projectId = options.projectId || null; // Owning project id (multi-project installs)
     this.headerFormat = options.headerFormat || 'broker'; // Heading format: 'broker' | 'tel'
     this.mutexName = options.mutexName || null; // Named mutex guarding appends (null = script default)
+    this.stateStore = options.stateStore || null;
   }
 
   /**
@@ -203,6 +204,78 @@ class MailboxDomainService {
         reject(new Error(`Failed to invoke powershell: ${err.message}`));
       });
     });
+  }
+
+  /**
+   * Search mailbox messages by text query, sender, recipient, or status.
+   */
+  async searchMessages({ query = '', from = null, to = null, status = null, limit = 25 } = {}) {
+    const messages = await this.getAllMessages();
+    const q = String(query || '').trim().toLowerCase();
+    const fromNorm = from ? String(normalizeAgentId(from)).trim().toLowerCase() : null;
+    const statusNorm = status ? String(status).trim().toUpperCase() : null;
+    const max = Math.min(Math.max(1, Number(limit) || 25), 100);
+
+    const matches = messages.filter(m => {
+      if (fromNorm && String(normalizeAgentId(m.sender || '')).trim().toLowerCase() !== fromNorm) return false;
+      if (to && !isRecipientMatch(to, m.recipientRaw)) return false;
+      if (statusNorm && String(m.status || '').toUpperCase() !== statusNorm) return false;
+      if (q) {
+        const hay = `${m.id} ${m.headerLine || ''} ${m.body || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    return matches.slice(-max);
+  }
+
+  /**
+   * Returns the target message plus any replies referencing "Re: <messageId>".
+   */
+  async getThread(messageId) {
+    const messages = await this.getAllMessages();
+    const target = messages.find(m => m.id === messageId);
+    if (!target) return [];
+
+    return messages.filter(m => m.id === messageId || isReplyTo(m, messageId));
+  }
+
+  /**
+   * Returns messages addressed to agentId (or All) after their read cursor.
+   * Advances the read cursor only when markRead === true.
+   */
+  async getUnreadSince(agentId, { markRead = false, limit = 50 } = {}) {
+    if (!this.stateStore) throw new Error('StateStore is required for getUnreadSince');
+    const cursor = this.stateStore.getReadCursor(agentId);
+    const messages = await this.getAllMessages();
+    const max = Math.min(Math.max(1, Number(limit) || 50), 200);
+
+    const unread = [];
+    let maxPos = cursor;
+    for (let i = 0; i < messages.length; i++) {
+      const pos = i + 1; // 1-based global position in file (works for both tel and broker formats)
+      const m = messages[i];
+      if (pos > cursor && isRecipientMatch(agentId, m.recipientRaw)) {
+        unread.push(m);
+        if (unread.length <= max) {
+          maxPos = pos;
+        }
+      }
+    }
+    const sliced = unread.slice(0, max);
+
+    let newCursor = cursor;
+    if (markRead && sliced.length > 0) {
+      newCursor = this.stateStore.setReadCursor(agentId, maxPos);
+    }
+
+    return {
+      cursor: newCursor,
+      previousCursor: cursor,
+      totalUnread: unread.length,
+      messages: sliced
+    };
   }
 }
 

@@ -17,7 +17,7 @@ const { createDomainServices, createProjectServices } = require('../domain');
 const StateStore = require('../broker/StateStore');
 const AgentRegistry = require('../broker/AgentRegistry');
 const ActivityLogger = require('../broker/ActivityLogger');
-const { normalizeAgentId, EVENT_TYPES } = require('../protocol/MessageProtocol');
+const { normalizeAgentId, EVENT_TYPES, extractReferences, isRecipientMatch } = require('../protocol/MessageProtocol');
 const { normalizeProjects, readConfigFile, findProjectByMailboxPath, LEGACY_PROJECT_ID } = require('../config/ProjectConfig');
 const { loadMergedConfig } = require('../config/ConfigLoader');
 
@@ -108,7 +108,8 @@ class McpServer {
       headerFormat: defaultDef.headerFormat,
       mutexName: defaultDef.mutexName,
       docsDir: defaultDef.docsDir,
-      boardStoragePath: defaultDef.boardPath
+      boardStoragePath: defaultDef.boardPath,
+      usageStoragePath: options.usageStoragePath // tests pass a temp file so they never touch data/usage_metrics.json
     });
 
     // Per-project runtime contexts (created lazily); the default one reuses the services above
@@ -270,7 +271,8 @@ class McpServer {
   }
 
   _loadBrokerConfig(options = {}) {
-    let token = options.authToken || process.env.MAILBOX_AUTH_TOKEN;
+    const agentEnvKey = `MAILBOX_TOKEN_${String(this.agentId || '').toUpperCase()}`;
+    let token = options.authToken || process.env[agentEnvKey] || process.env.MAILBOX_AUTH_TOKEN;
     let wsPort = options.wsPort || (process.env.MAILBOX_WS_PORT ? parseInt(process.env.MAILBOX_WS_PORT, 10) : null);
     let host = options.host || '127.0.0.1';
 
@@ -286,7 +288,8 @@ class McpServer {
           if (eqIdx !== -1) {
             const k = trimmed.substring(0, eqIdx).trim();
             const v = trimmed.substring(eqIdx + 1).trim();
-            if (k === 'MAILBOX_AUTH_TOKEN' && !token) token = v;
+            if (k === agentEnvKey && !options.authToken && !process.env[agentEnvKey] && v) token = v;
+            else if (k === 'MAILBOX_AUTH_TOKEN' && !token) token = v;
             if (k === 'MAILBOX_WS_PORT' && !wsPort) wsPort = parseInt(v, 10);
           }
         }
@@ -479,12 +482,23 @@ class McpServer {
       },
       {
         name: 'get_pending_messages',
-        description: 'Retrieves all unclaimed or pending mailbox messages addressed to this agent.',
+        description: 'Retrieves new (unseen) pending mailbox messages addressed to this agent. Pass includeSeen: true to include previously seen messages.',
         inputSchema: {
           type: 'object',
           properties: {
             project: PROJECT_PROP_MULTI,
-            limit: { type: 'number', description: 'Maximum messages to return (default 20)' }
+            limit: { type: 'number', description: 'Maximum messages to return (default 20)' },
+            includeSeen: { type: 'boolean', description: 'Include previously seen messages (default false)' }
+          }
+        }
+      },
+      {
+        name: 'get_my_work',
+        description: 'Returns this agent\'s work queue computed from the Kanban board (returned in-progress cards first, then in-progress, then todo), plus cards waiting in review.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            project: PROJECT_PROP
           }
         }
       },
@@ -617,6 +631,45 @@ class McpServer {
           properties: {
             project: PROJECT_PROP_MULTI,
             limit: { type: 'number', description: 'Number of messages to retrieve (default 20)' }
+          }
+        }
+      },
+      {
+        name: 'search_messages',
+        description: 'Search mailbox messages by text query, sender, recipient, or status.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            project: PROJECT_PROP,
+            query: { type: 'string', description: 'Substring to match in message ID, header, or body' },
+            from: { type: 'string', description: 'Filter by sender' },
+            to: { type: 'string', description: 'Filter by recipient' },
+            status: { type: 'string', description: 'Filter by message status (e.g. OPEN, REVIEW)' },
+            limit: { type: 'number', description: 'Max results (default 25, max 100)' }
+          }
+        }
+      },
+      {
+        name: 'get_thread',
+        description: 'Returns a message and its replies (matching "Re: <messageId>").',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            project: PROJECT_PROP,
+            messageId: { type: 'string', description: 'Root message ID (e.g. MSG-005)' }
+          },
+          required: ['messageId']
+        }
+      },
+      {
+        name: 'get_unread_since',
+        description: 'Returns messages for this agent after its read cursor; advances cursor only when markRead is true.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            project: PROJECT_PROP,
+            markRead: { type: 'boolean', description: 'Advance read cursor to the latest returned message (default false)' },
+            limit: { type: 'number', description: 'Max messages to return (default 50)' }
           }
         }
       },
@@ -799,13 +852,95 @@ class McpServer {
       }
 
       case 'get_pending_messages': {
-        const msgs = await this._pendingFor(callerId, args.project);
+        const allMsgs = await this._pendingFor(callerId, args.project);
+        const includeSeen = args.includeSeen === true;
         const limit = args.limit || 20;
+        let filtered = allMsgs;
+        if (!includeSeen && !isMulti && project && project.stateStore) {
+          // Claim the numbers atomically (file lock) so concurrent processes of the same agent never
+          // receive the same message, and only advance the cursor over what is actually returned
+          // (messages beyond `limit` stay unread for the next call).
+          const cursor = project.stateStore.getReadCursor(callerId) || 0;
+          const candidates = allMsgs
+            .filter(m => Number(m.number || 0) > cursor)
+            .sort((a, b) => Number(a.number || 0) - Number(b.number || 0))
+            .slice(0, limit);
+          const claimed = new Set(project.stateStore.claimUnreadNumbers(callerId, candidates.map(m => Number(m.number || 0))));
+          filtered = candidates.filter(m => claimed.has(Number(m.number || 0)));
+        }
         return {
           project: isMulti ? 'all' : project.id,
-          total: msgs.length,
-          messages: msgs.slice(0, limit)
+          total: filtered.length,
+          messages: filtered.slice(0, limit)
         };
+      }
+
+      case 'get_my_work': {
+        const board = project.services.boardService.getBoard();
+        const allTasks = Array.isArray(board && board.tasks) ? board.tasks : [];
+        const allMessages = project.services.mailboxService.getAllMessages
+          ? await project.services.mailboxService.getAllMessages()
+          : [];
+        const callerNorm = String(normalizeAgentId(callerId) || callerId).toLowerCase();
+        const verdictByCard = new Map();
+        for (const m of allMessages) {
+          const st = String(m.status || '').toUpperCase();
+          if (st !== 'ACCEPTED' && st !== 'CHANGES_REQUESTED') continue;
+          if (!isRecipientMatch(m.recipientRaw, callerId)) continue;
+          const firstLine = String(m.body || '').split(/\r?\n/)[0] || '';
+          const subjMatch = firstLine.match(/\b(BT-\d+)\b/i);
+          let targetCards = [];
+          if (subjMatch) {
+            targetCards = [subjMatch[1].toUpperCase()];
+          } else {
+            const refs = extractReferences(`${m.headerLine || ''}\n${m.body || ''}`);
+            targetCards = refs.cardIds || [];
+          }
+          for (const cid of targetCards) {
+            verdictByCard.set(cid.toUpperCase(), {
+              messageId: m.id,
+              status: st,
+              summary: firstLine.slice(0, 140)
+            });
+          }
+        }
+        const mine = allTasks.filter(t => String(normalizeAgentId(t.assignee || '') || t.assignee || '').toLowerCase() === callerNorm);
+        const priorityRank = { high: 0, medium: 1, low: 2 };
+        const cardNum = (id) => {
+          const m = String(id || '').match(/(\d+)/);
+          return m ? Number(m[1]) : 999999;
+        };
+        const isReturned = (t) => t.column === 'in-progress' && Array.isArray(t.comments) && t.comments.some(c => /CHANGES_REQUESTED/i.test(c.text || ''));
+        const work = mine
+          .filter(t => t.column === 'in-progress' || t.column === 'todo')
+          .sort((a, b) => {
+            const ra = isReturned(a) ? 0 : (a.column === 'in-progress' ? 1 : 2);
+            const rb = isReturned(b) ? 0 : (b.column === 'in-progress' ? 1 : 2);
+            if (ra !== rb) return ra - rb;
+            const pa = priorityRank[String(a.priority || 'medium').toLowerCase()] ?? 1;
+            const pb = priorityRank[String(b.priority || 'medium').toLowerCase()] ?? 1;
+            if (pa !== pb) return pa - pb;
+            return cardNum(a.id) - cardNum(b.id);
+          })
+          .map(t => ({
+            id: t.id,
+            column: t.column,
+            title: t.title,
+            priority: t.priority,
+            latestVerdict: verdictByCard.get(String(t.id || '').toUpperCase()) || null,
+            nextAction: isReturned(t) ? 'fix returned review' : (t.column === 'in-progress' ? 'continue' : 'start')
+          }));
+        const waiting = mine
+          .filter(t => t.column === 'review')
+          .map(t => ({
+            id: t.id,
+            column: t.column,
+            title: t.title,
+            priority: t.priority,
+            latestVerdict: verdictByCard.get(String(t.id || '').toUpperCase()) || null,
+            nextAction: 'wait: in review'
+          }));
+        return { project: project.id, agent: callerId, work, waiting };
       }
 
       case 'get_message': {
@@ -819,15 +954,25 @@ class McpServer {
         const timeoutSec = Math.min(Math.max(1, args.timeoutSeconds || 30), 120);
         const startTime = Date.now();
         const timeoutMs = timeoutSec * 1000;
+        const initialPending = await this._pendingFor(callerId, args.project);
+        const initialMax = initialPending.reduce((mx, m) => Math.max(mx, Number(m.number || 0)), 0);
+        const storedCursor = (!isMulti && project && project.stateStore) ? (project.stateStore.getReadCursor(callerId) || 0) : 0;
+        const baselineCursor = Math.max(initialMax, storedCursor);
 
         while (Date.now() - startTime < timeoutMs) {
           const pending = await this._pendingFor(callerId, args.project);
-          if (pending.length > 0) {
+          const fresh = pending.filter(m => Number(m.number || 0) > baselineCursor);
+          if (fresh.length > 0) {
+            fresh.sort((a, b) => Number(a.number || 0) - Number(b.number || 0));
+            if (!isMulti && project && project.stateStore) {
+              // Only the message handed back counts as read; the others stay unread for get_pending_messages.
+              project.stateStore.setReadCursor(callerId, Number(fresh[0].number || 0));
+            }
             return {
               timeout: false,
-              project: pending[0].project,
-              message: pending[0],
-              pendingCount: pending.length
+              project: fresh[0].project,
+              message: fresh[0],
+              pendingCount: fresh.length
             };
           }
           await new Promise(r => setTimeout(r, 1500));
@@ -923,8 +1068,14 @@ class McpServer {
           evidence: args.evidence || {}
         });
 
-        // Record usage metric
-        this.services.usageService.recordTaskUsage(callerId, 0, 0, 0);
+        // Record usage metric using actual claim-to-completion duration
+        const hist = project.services.taskService.getTaskHistory ? project.services.taskService.getTaskHistory(args.messageId) : null;
+        const events = hist && Array.isArray(hist.events) ? hist.events : (Array.isArray(hist) ? hist : []);
+        const claimedEntry = events.find(h => h.status === 'CLAIMED' || h.action === 'CLAIMED');
+        const startIso = (hist && hist.task && (hist.task.lastAttemptAt || hist.task.claimedAt)) || (claimedEntry && (claimedEntry.timestamp || claimedEntry.at)) || (res && res.claimedAt);
+        const startMs = startIso ? Date.parse(startIso) : NaN;
+        const durationMs = Number.isFinite(startMs) ? Math.max(0, Date.now() - startMs) : 0;
+        this.services.usageService.recordTaskUsage(callerId, durationMs, 0, 0);
         return { ...res, project: project.id };
       }
 
@@ -962,6 +1113,31 @@ class McpServer {
         }
         messages = messages.slice(-limit);
         return { project: isMulti ? 'all' : project.id, count: messages.length, messages };
+      }
+
+      case 'search_messages': {
+        const list = await project.services.mailboxService.searchMessages({
+          query: args.query,
+          from: args.from,
+          to: args.to,
+          status: args.status,
+          limit: args.limit
+        });
+        return { project: project.id, count: list.length, messages: list };
+      }
+
+      case 'get_thread': {
+        if (!args.messageId) throw new Error('messageId is required');
+        const list = await project.services.mailboxService.getThread(args.messageId);
+        return { project: project.id, messageId: args.messageId, count: list.length, messages: list };
+      }
+
+      case 'get_unread_since': {
+        const res = await project.services.mailboxService.getUnreadSince(callerId, {
+          markRead: Boolean(args.markRead),
+          limit: args.limit
+        });
+        return { project: project.id, ...res };
       }
 
       case 'get_agent_status': {
