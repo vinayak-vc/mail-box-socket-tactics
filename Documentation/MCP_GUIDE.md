@@ -70,9 +70,10 @@ Every mailbox, task and board tool also accepts an optional **`project`** argume
 | `list_projects` | *(none)* | Lists the configured projects (id, name, mailbox path, header format) and which one is this server's default. |
 | `get_team_status` | `project` (opt, or `all`) | Returns operational status of the AI team, system health, task counts, and broker status. |
 | `get_my_identity` | *(none)* | Returns verified agent ID, party code (`C`/`X`/`A`), role, and capabilities. |
-| `get_pending_messages` | `limit` (opt), `project` (opt, or `all`) | Retrieves unclaimed pending messages addressed to this agent from `TEAM_MAILBOX.md`. |
+| `get_my_work` | `project` (opt) | Returns this agent's work queue from the Kanban board (`work` ordered returned-first, then `in-progress`, then `todo`, plus `waiting` for `review` cards). |
+| `get_pending_messages` | `limit` (opt), `includeSeen` (opt), `project` (opt, or `all`) | Retrieves **new-only** (unseen) pending messages addressed to this agent and advances the per-agent read cursor. Pass `includeSeen: true` to include previously seen messages. |
 | `get_message` | `messageId` | Retrieves a specific message by ID (e.g. `X-1`, `C-2`). |
-| `wait_for_message` | `timeoutSeconds` (opt), `project` (opt, or `all`) | Bounded wait for incoming messages (1–120s). Returns message or timeout. |
+| `wait_for_message` | `timeoutSeconds` (opt), `project` (opt, or `all`) | Bounded wait for **new** incoming messages arriving after the call starts (1–120s). Returns message or timeout. |
 | `claim_message` | `messageId`, `leaseMs` (opt) | Atomically claims an eligible message before execution. Prevents duplicate work. |
 | `acknowledge_message` | `messageId`, `status` (opt) | Records delivery acknowledgement (`CLAIMED` or `RUNNING`) without marking completed. |
 | `send_message` | `to`, `body`, `status` (opt, tel format only) | Appends a message to the project's mailbox under that project's mutex via `MailboxPostSocket.ps1`, in the project's header format. |
@@ -81,6 +82,9 @@ Every mailbox, task and board tool also accepts an optional **`project`** argume
 | `fail_task` | `messageId`, `error`, `isPermanent` (opt) | Records failure, increments attempt counter, and evaluates retry eligibility. |
 | `get_task_history` | `messageId` | Returns the complete lifecycle event history and timestamps for a task. |
 | `get_message_history` | `limit` (opt), `project` (opt, or `all`) | Returns conversation history involving this agent. |
+| `search_messages` | `query`, `from` (opt), `to` (opt), `status` (opt), `limit` (opt), `project` (opt) | Searches mailbox messages by text query, sender, recipient, or status. |
+| `get_thread` | `messageId`, `project` (opt) | Returns a message and its replies matching `Re: <messageId>`. |
+| `get_unread_since` | `markRead` (opt), `limit` (opt), `project` (opt) | Returns messages after this agent's read cursor; advances cursor only when `markRead` is `true`. |
 | `get_agent_status` | `agentId` (opt) | Inspects the configuration and online status of any team member. |
 | `heartbeat` | *(none)* | Confirms active connectivity and timestamps agent activity. |
 | `send_owner_email` | `subject`, `message`, `urgency` (opt), `taskReference` (opt) | Sends an email notification directly to the Human Owner via Brevo transactional email. Use for urgent blockers, decisions needed, or critical milestones. |

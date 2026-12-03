@@ -20,7 +20,6 @@ From then on, every new project is just *New project*: the MCP server reads the 
 
 Command line equivalents (agents can run these too): `npm run project:add -- --name "My Project"` creates a project, and uses the running broker when there is one.
 
-
 ### One-Click Launch (Complete System + Dashboard)
 Double click:
 - `scripts\StartDashboard.bat`
@@ -92,7 +91,11 @@ One MailSocket install can watch several projects' mailboxes. Create them from t
 | Antigravity | `~/.gemini/antigravity/mcp_config.json` and the other `mcp_config.json` files under `~/.gemini` (the exact file depends on the Antigravity version, so every existing one is listed; backup folders are skipped) |
 | Claude Code (CLI) | prints the `claude mcp add ...` command (it keeps its own store) |
 
-Without `--apply` it only previews; `--auto` is `--apply` plus: create the config file for an installed app that has none yet (Claude Desktop and Codex, whose locations are fixed), and run `claude mcp add` for Claude Code when the `claude` command exists. Antigravity's config location differs between versions, so if it is installed but its file is not found, it says so and you pass `--file`. Options: `--agent claude|codex|antigravity|all`, `--file <path>` for a config in an unusual place, `--project <id>` to pin an agent's default project. A backup copy (`<file>.mailsocket-backup-<time>`) is made before any change, other servers in the file are kept, a working entry is left alone, and a file that is not valid JSON is never overwritten. One entry covers every project (tools take a `project` argument and the server re-reads the project list), so adding a project never needs a config edit. The dashboard (*Settings > Connect agents*) shows the same paths and snippets read-only: it never writes agent config files, because the HTTP API may be reachable through a tunnel.
+Without `--apply` it only previews; `--auto` is `--apply` plus: create the config file for an installed app that has none yet (Claude Desktop and Codex, whose locations are fixed), and run `claude mcp add` for Claude Code when the `claude` command exists. Antigravity's config location differs between versions, so if it is installed but its file is not found, it says so and you pass `--file`. Options: `--agent claude|codex|antigravity|all`, `--file <path>` for a config in an unusual place, `--project <id>` to pin an agent's default project. A backup copy (`<file>.mailsocket-backup-<time>`) is made before any change, other servers in the file are kept, a working entry is left alone, and a file that is not valid JSON is never overwritten. One entry covers every project (tools take a `project` argument and the server re-reads the project list), so adding a project never needs a config edit. The dashboard (*Settings > Connect agents*) shows the same paths and snippets and, when opened from a local browser on the machine running MailSocket, offers a **Set up automatically** button (plus a first-open prompt when installed apps are not yet configured) that runs the same setup and backs up existing files; tunnelled browsers are blocked from writing config files.
+
+### 1d. Per-agent tokens & rotation
+
+`npm run setup` generates per-agent tokens (`MAILBOX_TOKEN_CLAUDE`, `MAILBOX_TOKEN_CODEX`, `MAILBOX_TOKEN_ANTIGRAVITY`) in `config/.env` alongside the shared/owner `MAILBOX_AUTH_TOKEN`, without printing any token. `npm run setup:agents -- --auto` writes each agent's own token into that agent's MCP entry `env` only. Clients (`McpServer`, `MailboxPostSocket.ps1`) read `MAILBOX_TOKEN_<AGENT>` first and fall back to `MAILBOX_AUTH_TOKEN`. This stops protocol-level spoofing and accidental cross-agent posts; it does not isolate a hostile local process running as the same OS user. To rotate a token, replace its value in `config/.env`, re-run `npm run setup:agents -- --auto`, and restart the broker and agent app.
 
 ---
 
@@ -208,6 +211,8 @@ Run all automated test suites:
 npm run test:all
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_powershell_integration.ps1
 ```
+
+**Running the suites in parallel:** two `npm run test:all` runs at the same time (two agents, two terminals) are safe. Every suite that listens on a port asks the OS for free ports (`tests/free_port.js`) and every suite that writes files uses its own `fs.mkdtempSync` folder under the system temp directory, never a fixed folder in the repo, the real `data/` folder or the live usage file. The one thing a test run does read from the real machine is `config/.env` (the zrok suite looks for a `ZROK_TOKEN`), and it only reads. Exception: `test_powershell_integration.ps1` uses a fixed folder and fixed ports, run it on its own.
 
 - **Broker / Adapter Suite (`tests/test_suite.js`):** 20/20 Passed
 - **Control Center Suite (`tests/test_dashboard_suite.js`):** 20/20 Passed
