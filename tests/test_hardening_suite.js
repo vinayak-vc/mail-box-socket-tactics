@@ -10,8 +10,9 @@ const http = require('http');
 const EventBroker = require('../src/broker/EventBroker');
 const ClaudeAdapter = require('../src/adapters/ClaudeAdapter');
 
-const WS_PORT = 9970;
-const HTTP_PORT = 9971;
+const { getFreePorts } = require('./free_port');
+let WS_PORT = 0;
+let HTTP_PORT = 0;
 const TOKEN = 'test-only-token-not-a-secret';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'mst-hardening-'));
 const MAILBOX = path.join(TMP, 'TEAM_MAILBOX.md');
@@ -37,6 +38,7 @@ function heading(n, to) {
 }
 
 async function main() {
+  [WS_PORT, HTTP_PORT] = await getFreePorts(2);
   fs.writeFileSync(MAILBOX, '# mailbox\n' + heading(1, 'Claude') + heading(2, 'Claude') + heading(3, 'Claude'));
 
   fs.writeFileSync(path.join(TMP, 'TASKS.md'), [

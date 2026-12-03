@@ -16,14 +16,16 @@ const AgentRegistry = require('../src/broker/AgentRegistry');
 const ActivityLogger = require('../src/broker/ActivityLogger');
 const { PROCESSING_STATUS } = require('../src/protocol/MessageProtocol');
 
-const TEST_DIR = path.resolve(__dirname, 'temp_dashboard_suite');
+const os = require('os');
+const { getFreePorts } = require('./free_port');
+const TEST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'mst-dash-'));
 const TEST_MAILBOX = path.resolve(TEST_DIR, 'TEAM_MAILBOX.md');
 const TEST_STATE = path.resolve(TEST_DIR, 'mailbox_state.json');
 const TEST_REGISTRY = path.resolve(TEST_DIR, 'agent_registry.json');
 const TEST_LOG = path.resolve(TEST_DIR, 'activity_log.jsonl');
 
-const TEST_WS_PORT = 9974;
-const TEST_HTTP_PORT = 9975;
+let TEST_WS_PORT = 0;
+let TEST_HTTP_PORT = 0;
 const AUTH_TOKEN = 'mailbox-socket-secret-token';
 
 function httpRequest(method, urlPath, body = null, headers = {}) {
@@ -84,6 +86,7 @@ function connectWsClient(agentId = 'Dashboard') {
 }
 
 async function runDashboardTestSuite() {
+  [TEST_WS_PORT, TEST_HTTP_PORT] = await getFreePorts(2);
   console.log('===================================================================');
   console.log('   MAILBOX SOCKET TACTICS CONTROL CENTER - 20-SCENARIO SUITE       ');
   console.log('===================================================================\n');

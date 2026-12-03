@@ -60,8 +60,8 @@ async function runTests() {
   }
 
   // Test 3: Dual WebSocket upgrade on HTTP port AND direct WS port simultaneously
-  const testWsPort = 9988;
-  const testHttpPort = 9989;
+  const { getFreePorts } = require('./free_port');
+  const [testWsPort, testHttpPort] = await getFreePorts(2);
   let broker = null;
 
   try {
@@ -141,7 +141,7 @@ async function runTests() {
         status: 'CONNECTED',
         publicUrl: 'https://test.shares.zrok.io',
         shareToken: 'test1234',
-        target: 'http://127.0.0.1:9989',
+        target: `http://127.0.0.1:${testHttpPort}`,
         tokenConfigured: true,
         tokenMasked: 'mk46...nlc',
         lastError: null

@@ -15,8 +15,9 @@ const McpServer = require('../src/mcp/McpServer');
 const { normalizeProjects } = require('../src/config/ProjectConfig');
 const { parseMailboxMessages } = require('../src/protocol/MessageProtocol');
 
-const WS_PORT = 9980;
-const HTTP_PORT = 9981;
+const { getFreePorts } = require('./free_port');
+let WS_PORT = 0;
+let HTTP_PORT = 0;
 const TOKEN = 'test-only-token-not-a-secret';
 const REPO_ROOT = path.resolve(__dirname, '..');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'mst-projects-'));
@@ -101,6 +102,7 @@ const projectsConfig = {
 };
 
 async function run() {
+  [WS_PORT, HTTP_PORT] = await getFreePorts(2);
   console.log('===================================================================');
   console.log('   MAILSOCKETTACTICS MULTI-PROJECT TEST SUITE                      ');
   console.log('===================================================================\n');
@@ -564,6 +566,908 @@ async function run() {
       else process.env[k] = v;
     }
   }
+
+  await test('BT-4: publishing one message with 2 sockets for the same agent logs exactly one NOTIFICATION_DISPATCHED', async () => {
+    const bt4Dir = path.join(TMP, 'bt4');
+    const bt4Mb = path.join(bt4Dir, 'MAILBOX.md');
+    fs.mkdirSync(bt4Dir, { recursive: true });
+    fs.writeFileSync(bt4Mb, '# BT-4\n');
+    const [portWs10, portHttp10] = await getFreePorts(2); // allocated right before use and reserved across test runs
+    const broker = new EventBroker({
+      port: portWs10,
+      httpPort: portHttp10,
+      authToken: TOKEN,
+      projects: {
+        bt4: {
+          name: 'BT4',
+          mailboxPath: bt4Mb,
+          statePath: path.join(bt4Dir, 'state.json'),
+          boardPath: path.join(bt4Dir, 'board.json'),
+          headerFormat: 'tel'
+        }
+      },
+      defaultProject: 'bt4'
+    });
+    await broker.start();
+
+    const connectCodex = () => new Promise((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${portWs10}`);
+      const msgs = [];
+      ws.on('open', () => {
+        ws.send(JSON.stringify({ type: 'AUTH_REQUEST', agentId: 'Codex', token: TOKEN }));
+      });
+      ws.on('message', (raw) => {
+        const data = JSON.parse(raw.toString());
+        if (data.type === 'AUTH_RESPONSE' && data.success) resolve({ ws, msgs });
+        else if (data.type === 'MAILBOX_MESSAGE_NOTIFY') msgs.push(data);
+        else if (data.type === 'REPLAY_RESPONSE' && Array.isArray(data.messages)) msgs.push(...data.messages);
+      });
+      ws.on('error', reject);
+    });
+
+    const s1 = await connectCodex();
+    const s2 = await connectCodex();
+
+    try {
+      const msg = {
+        id: 'MSG-401',
+        messageId: 'MSG-401',
+        sender: 'C',
+        recipientRaw: 'X',
+        project: 'bt4',
+        timestamp: '2026-12-03 10:00'
+      };
+      broker.publishMessage(msg);
+      // Simulate a second publish (e.g. /publish + watcher)
+      broker.publishMessage(msg);
+      await sleep(100);
+
+      assert.strictEqual(s1.msgs.length, 1, `socket 1 expected 1 notification, got ${s1.msgs.length}`);
+      assert.strictEqual(s2.msgs.length, 1, `socket 2 expected 1 notification, got ${s2.msgs.length}`);
+
+      const dispatchLogs = broker.logger.getEvents({ type: 'NOTIFICATION_DISPATCHED', project: 'bt4' })
+        .filter(e => e.messageId === 'MSG-401' && e.agentId === 'Codex');
+      assert.strictEqual(dispatchLogs.length, 1, `expected 1 dispatch log, got ${dispatchLogs.length}`);
+      assert.strictEqual(broker.metrics.notificationsSent, 1, 'notificationsSent should be 1');
+
+      // Explicit redispatch delivers again and logs again
+      broker.publishMessage(msg, null, { redispatch: true });
+      await sleep(100);
+      assert.strictEqual(s1.msgs.length, 2, `socket 1 expected 2 notifications after redispatch, got ${s1.msgs.length}`);
+      assert.strictEqual(s2.msgs.length, 2, `socket 2 expected 2 notifications after redispatch, got ${s2.msgs.length}`);
+      const redispatchLogs = broker.logger.getEvents({ type: 'NOTIFICATION_DISPATCHED', project: 'bt4' })
+        .filter(e => e.messageId === 'MSG-401' && e.agentId === 'Codex');
+      assert.strictEqual(redispatchLogs.length, 2, `expected 2 dispatch logs after redispatch, got ${redispatchLogs.length}`);
+
+      // A socket connecting after first publish still receives the message via catch-up (REPLAY_REQUEST)
+      fs.appendFileSync(bt4Mb, '\n## [MSG-401] C -> X | 2026-12-03 10:00 | OPEN\nTest body\n');
+      const s3 = await connectCodex();
+      try {
+        s3.ws.send(JSON.stringify({ type: 'REPLAY_REQUEST', project: 'bt4' }));
+        await sleep(150);
+        assert.ok(s3.msgs.some(m => m.messageId === 'MSG-401'), 'late-connecting socket should receive MSG-401 via catch-up');
+      } finally {
+        s3.ws.close();
+      }
+    } finally {
+      s1.ws.close();
+      s2.ws.close();
+      await broker.stop();
+    }
+  });
+
+  await test('BT-1: unclaimed message becomes stalled after N minutes, is not flagged again, and clears on ACK', async () => {
+    let fakeNow = 1700000000000;
+    const bt1Dir = path.join(TMP, 'bt1');
+    const bt1Mb = path.join(bt1Dir, 'MAILBOX.md');
+    fs.mkdirSync(bt1Dir, { recursive: true });
+    fs.writeFileSync(bt1Mb, '# BT-1\n');
+    const [portWs11, portHttp11] = await getFreePorts(2); // allocated right before use and reserved across test runs
+    const broker = new EventBroker({
+      port: portWs11,
+      httpPort: portHttp11,
+      authToken: TOKEN,
+      now: () => fakeNow,
+      stalledThresholdMinutes: 15,
+      stalledCheckIntervalMs: 50,
+      projects: {
+        bt1: {
+          name: 'BT1',
+          mailboxPath: bt1Mb,
+          statePath: path.join(bt1Dir, 'state.json'),
+          boardPath: path.join(bt1Dir, 'board.json'),
+          headerFormat: 'tel'
+        }
+      },
+      defaultProject: 'bt1'
+    });
+    await broker.start();
+
+    try {
+      // Offline agent (no socket connected): message still records delivery and stalls after threshold
+      broker.publishMessage({ id: 'MSG-402', messageId: 'MSG-402', sender: 'C', recipientRaw: 'X', project: 'bt1' });
+      // Broadcast & owner messages should be ignored
+      broker.publishMessage({ id: 'MSG-403', messageId: 'MSG-403', sender: 'C', recipientRaw: 'All', project: 'bt1' });
+      broker.publishMessage({ id: 'MSG-404', messageId: 'MSG-404', sender: 'C', recipientRaw: 'Owner', project: 'bt1' });
+
+      await sleep(80);
+      const ctx = broker.getProject('bt1');
+      assert.strictEqual(ctx.stateStore.getStalledTasks().length, 0, 'not stalled before 15m');
+
+      // Advance clock; periodic timer fires automatically without calling checkStalledMessages()
+      fakeNow += 16 * 60 * 1000;
+      await sleep(100);
+      assert.strictEqual(ctx.stateStore.getStalledTasks().length, 1, '1 stalled message for offline agent via periodic timer');
+      assert.strictEqual(ctx.stateStore.getStalledTasks()[0].messageId, 'MSG-402');
+
+      // Not flagged again on subsequent ticks
+      await sleep(80);
+      const stalledLogs = broker.logger.getEvents({ type: 'STALLED_MESSAGE', project: 'bt1' });
+      assert.strictEqual(stalledLogs.length, 1, 'STALLED_MESSAGE logged once');
+
+      // Clears when agent claims via StateStore.claimTask (MCP path)
+      ctx.stateStore.claimTask('MSG-402', 'Codex-mcp-123');
+      assert.strictEqual(ctx.stateStore.getStalledTasks().length, 0, 'stalledTasks clears after StateStore.claimTask');
+
+      // Multi-recipient "A, X" records separate keys, and mailbox REVIEW reply via watcher clears stall
+      fs.appendFileSync(bt1Mb, '\n## [MSG-405] C -> A, X | 2026-12-03 10:00 | OPEN\nPlease handle\n');
+      await ctx.watcher.checkNow();
+      fakeNow += 16 * 60 * 1000;
+      await sleep(100);
+      assert.strictEqual(ctx.stateStore.getStalledTasks().filter(s => s.messageId === 'MSG-405').length, 2, 'A and X both stalled');
+      fs.appendFileSync(bt1Mb, '\n## [MSG-406] A -> C | 2026-12-03 10:16 | REVIEW\nRe: MSG-405 done\n');
+      await ctx.watcher.checkNow();
+      assert.strictEqual(ctx.stateStore.getStalledTasks().filter(s => s.messageId === 'MSG-405').length, 1, 'Antigravity cleared by watcher REVIEW reply');
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  await test('BT-3: searchMessages, getThread, and getUnreadSince with large mailbox & cross-process cursor', async () => {
+    const StateStore = require('../src/broker/StateStore');
+    const MailboxDomainService = require('../src/domain/MailboxDomainService');
+    const bt3Dir = path.join(TMP, 'bt3');
+    const bt3Mb = path.join(bt3Dir, 'MAILBOX.md');
+    const bt3State = path.join(bt3Dir, 'state.json');
+    fs.mkdirSync(bt3Dir, { recursive: true });
+
+    // Generate a large mailbox (250 messages)
+    const lines = ['# BT-3 Large Mailbox\n'];
+    for (let i = 1; i <= 250; i++) {
+      const id = `MSG-${String(i).padStart(3, '0')}`;
+      const body = i === 120 ? 'Needle: special-bt3-keyword' : (i === 180 ? 'Re: MSG-120 follow-up reply' : `Routine body ${i}`);
+      lines.push(`## [${id}] C -> A | 2026-12-03 10:00 | OPEN\n${body}\n`);
+    }
+    fs.writeFileSync(bt3Mb, lines.join('\n'));
+
+    const store1 = new StateStore({ statePath: bt3State, projectId: 'bt3' });
+    const store2 = new StateStore({ statePath: bt3State, projectId: 'bt3' });
+    const svc1 = new MailboxDomainService(store1, { mailboxPath: bt3Mb, projectId: 'bt3', headerFormat: 'tel' });
+    const svc2 = new MailboxDomainService(store2, { mailboxPath: bt3Mb, projectId: 'bt3', headerFormat: 'tel' });
+    svc1.setMailboxPath(bt3Mb);
+    svc2.setMailboxPath(bt3Mb);
+    svc1.headerFormat = 'tel';
+    svc2.headerFormat = 'tel';
+    svc1.stateStore = store1;
+    svc2.stateStore = store2;
+
+    const found = await svc1.searchMessages({ query: 'special-bt3-keyword' });
+    assert.strictEqual(found.length, 1);
+    assert.strictEqual(found[0].id, 'MSG-120');
+
+    const thread = await svc1.getThread('MSG-120');
+    assert.strictEqual(thread.length, 2);
+    assert.strictEqual(thread[0].id, 'MSG-120');
+    assert.strictEqual(thread[1].id, 'MSG-180');
+
+    // Unread without markRead does not advance cursor
+    const u1 = await svc1.getUnreadSince('Antigravity', { markRead: false, limit: 100 });
+    assert.strictEqual(u1.previousCursor, 0);
+    assert.strictEqual(u1.cursor, 0);
+    assert.strictEqual(u1.messages.length, 100);
+
+    // Unread with markRead advances cursor and persists to store2
+    const u2 = await svc1.getUnreadSince('Antigravity', { markRead: true, limit: 100 });
+    assert.strictEqual(u2.cursor, 100);
+    assert.strictEqual(store2.getReadCursor('Antigravity'), 100, 'second process sees updated cursor');
+
+    const u3 = await svc2.getUnreadSince('Antigravity', { markRead: false, limit: 200 });
+    assert.strictEqual(u3.totalUnread, 150);
+    assert.strictEqual(u3.messages[0].number, 101);
+
+    // McpServer.handleRequest (tools/call) + broker format cursor + Re: MSG-1 vs MSG-10
+    const bt3BrokerDir = path.join(TMP, 'bt3-broker');
+    const bt3BrokerMb = path.join(bt3BrokerDir, 'MAILBOX.md');
+    fs.mkdirSync(bt3BrokerDir, { recursive: true });
+    fs.writeFileSync(bt3BrokerMb, [
+      '### [C-12] Claude -> Antigravity, 2026-12-03',
+      'First',
+      '### [X-3] Codex -> Antigravity, 2026-12-03',
+      'Second',
+      '### [C-13] Claude -> Antigravity, 2026-12-03',
+      'Third'
+    ].join('\n') + '\n');
+
+    const bt3LocalCfg = path.join(bt3BrokerDir, 'local.json');
+    fs.writeFileSync(bt3LocalCfg, JSON.stringify({
+      defaultProject: 'b',
+      projects: {
+        b: { name: 'B', mailbox: { path: bt3BrokerMb, headerFormat: 'broker' }, statePath: path.join(bt3BrokerDir, 'state.json') },
+        t: { name: 'T', mailbox: { path: bt3Mb, headerFormat: 'tel' }, statePath: bt3State }
+      }
+    }));
+
+    const mcp = new McpServer({
+      agentId: 'Antigravity',
+      authToken: TOKEN,
+      configPath: bt3LocalCfg,
+      registryPath: path.join(bt3BrokerDir, 'mcp_registry.json'),
+      logFilePath: path.join(bt3BrokerDir, 'mcp_activity.jsonl')
+    });
+    try {
+      const r1 = await mcp.handleRequest({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_unread_since', arguments: { project: 'b', markRead: true } } });
+      assert.ok(r1.result, `r1 error: ${JSON.stringify(r1)}`);
+      const d1 = JSON.parse(r1.result.content[0].text);
+      assert.strictEqual(d1.messages.length, 3, 'broker format: all 3 unread');
+
+      fs.appendFileSync(bt3BrokerMb, '### [X-4] Codex -> Antigravity, 2026-12-03\nFourth\n');
+      const r2 = await mcp.handleRequest({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_unread_since', arguments: { project: 'b', markRead: false } } });
+      const d2 = JSON.parse(r2.result.content[0].text);
+      assert.strictEqual(d2.messages.length, 1, 'broker format: X-4 after C-13 is still visible');
+      assert.strictEqual(d2.messages[0].id, 'X-4');
+
+      const r3 = await mcp.handleRequest({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'search_messages', arguments: { project: 't', from: 'Claude', query: 'special-bt3-keyword' } } });
+      const d3 = JSON.parse(r3.result.content[0].text);
+      assert.strictEqual(d3.messages.length, 1, 'search_messages from: Claude matches tel party C');
+    } finally {
+      mcp.close();
+    }
+  });
+
+  await test('BT-5: NeedsYouService identifies multi-recipient owner, unrelated owner note, resolved BLOCKED, and /api/needs-you', async () => {
+    const { getNeedsYouItems } = require('../src/domain/NeedsYouService');
+    const messages = [
+      { id: 'MSG-1', sender: 'C', recipientRaw: 'Owner', status: 'OPEN', body: '**Please** approve `plan`' },
+      { id: 'MSG-2', sender: 'X', recipientRaw: 'All', status: 'OPEN', body: 'DECISION NEEDED: pick A or B' },
+      { id: 'MSG-3', sender: 'A', recipientRaw: 'C', status: 'BLOCKED', body: 'Blocked on API key' },
+      { id: 'MSG-4', sender: 'C', recipientRaw: 'Owner', status: 'OPEN', body: 'Already answered' },
+      { id: 'MSG-5', sender: 'H', recipientRaw: 'A', status: 'OPEN', body: 'Unrelated note to Antigravity' },
+      { id: 'MSG-6', sender: 'H', recipientRaw: 'C', status: 'OPEN', body: 'Re: MSG-4 Approved' },
+      { id: 'MSG-7', sender: 'C', recipientRaw: 'Claude, Owner', status: 'OPEN', body: 'Multi-recipient owner' },
+      { id: 'MSG-8', sender: 'X', recipientRaw: 'C, H', status: 'OPEN', body: 'Multi-recipient H' },
+      { id: 'MSG-9', sender: 'A', recipientRaw: 'C', status: 'BLOCKED', body: 'Blocked but resolved' },
+      { id: 'MSG-10', sender: 'C', recipientRaw: 'A', status: 'OPEN', body: 'Re: MSG-9 Unblocked now' }
+    ];
+    const boardTasks = [
+      { id: 'BT-99', title: 'Blocked task', column: 'blocked', labels: [], assignee: 'Antigravity' },
+      { id: 'BT-100', title: 'Normal task', column: 'in-progress', labels: [] }
+    ];
+    const stalledMessages = [
+      { messageId: 'MSG-11', agentId: 'Codex', sender: 'C', stalledAt: 1700000000000 }
+    ];
+    const items = getNeedsYouItems({ messages, boardTasks, stalledMessages });
+    const ids = items.map(i => i.id);
+    assert.ok(ids.includes('MSG-1'), 'owner message without reply (unrelated note to A must not clear)');
+    assert.ok(ids.includes('MSG-2'), 'DECISION NEEDED');
+    assert.ok(ids.includes('MSG-3'), 'unanswered BLOCKED message');
+    assert.strictEqual(items.find(i => i.id === 'MSG-3').audience, 'between_agents');
+    assert.ok(!ids.includes('MSG-4'), 'replied owner message excluded');
+    assert.ok(ids.includes('MSG-7'), 'multi-recipient Claude, Owner');
+    assert.ok(ids.includes('MSG-8'), 'multi-recipient C, H');
+    assert.ok(!ids.includes('MSG-9'), 'resolved BLOCKED message excluded');
+    assert.ok(ids.includes('BT-99'), 'blocked board card');
+    assert.ok(!ids.includes('BT-100'), 'normal board card excluded');
+    assert.ok(ids.includes('MSG-11'), 'stalled message');
+    assert.strictEqual(items.find(i => i.id === 'MSG-1').preview, 'Please approve plan', 'markdown stripped');
+
+    // HTTP endpoint test: 401 without token, 200 with token, project-scoped
+    const bt5Dir = path.join(TMP, 'bt5');
+    const bt5Mb = path.join(bt5Dir, 'MAILBOX.md');
+    fs.mkdirSync(bt5Dir, { recursive: true });
+    fs.writeFileSync(bt5Mb, '## [MSG-001] C -> H | 2026-12-03 10:00 | OPEN\nNeed approval\n');
+    const [portWs12, portHttp12] = await getFreePorts(2); // allocated right before use and reserved across test runs
+    const broker = new EventBroker({
+      port: portWs12,
+      httpPort: portHttp12,
+      authToken: TOKEN,
+      projects: {
+        bt5: { name: 'BT5', mailboxPath: bt5Mb, statePath: path.join(bt5Dir, 'state.json'), boardPath: path.join(bt5Dir, 'board.json'), headerFormat: 'tel' }
+      },
+      defaultProject: 'bt5'
+    });
+    await broker.start();
+    try {
+      const unauth = await new Promise((resolve, reject) => {
+        http.get(`http://127.0.0.1:${portHttp12}/api/needs-you?project=bt5`, (res) => {
+          resolve(res.statusCode);
+        }).on('error', reject);
+      });
+      assert.strictEqual(unauth, 401, 'unauthenticated /api/needs-you returns 401');
+
+      const authRes = await new Promise((resolve, reject) => {
+        http.get({
+          hostname: '127.0.0.1',
+          port: portHttp12,
+          path: '/api/needs-you?project=bt5',
+          headers: { Authorization: `Bearer ${TOKEN}` }
+        }, (res) => {
+          let raw = '';
+          res.on('data', c => { raw += c; });
+          res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(raw) }));
+        }).on('error', reject);
+      });
+      assert.strictEqual(authRes.status, 200);
+      assert.strictEqual(authRes.body.project, 'bt5');
+      assert.strictEqual(authRes.body.count, 1);
+      assert.strictEqual(authRes.body.items[0].id, 'MSG-001');
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  await test('BT-6: extractReferences and parseMailboxMessages link Re: MSG-n/X-n and BT-n in both formats', () => {
+    const { extractReferences } = require('../src/protocol/MessageProtocol');
+    const telMsgs = parseMailboxMessages(
+      '## [MSG-010] C -> A | 2026-12-03 10:00 | REVIEW\nRe: MSG-004 and bt-22 ready.\n',
+      { format: 'tel' }
+    );
+    assert.deepStrictEqual(telMsgs[0].references.replyToIds, ['MSG-004']);
+    assert.deepStrictEqual(telMsgs[0].references.cardIds, ['BT-22']);
+
+    const brokerMsgs = parseMailboxMessages(
+      '### [X-5] Codex -> Claude, 2026-12-03\nRe: X-1 for BT-6\n',
+      { format: 'broker' }
+    );
+    assert.deepStrictEqual(brokerMsgs[0].references.replyToIds, ['X-1']);
+    assert.deepStrictEqual(brokerMsgs[0].references.cardIds, ['BT-6']);
+
+    const refs = extractReferences('Re: MSG-1 Re: msg-1 BT-2 bt-2');
+    assert.deepStrictEqual(refs.replyToIds, ['MSG-1']);
+    assert.deepStrictEqual(refs.cardIds, ['BT-2']);
+
+    // False-positive cases & zero-padded numeric comparison
+    const { isReplyTo } = require('../src/protocol/MessageProtocol');
+    assert.deepStrictEqual(extractReferences('Subject: Re: UTF-8 handling').replyToIds, []);
+    assert.deepStrictEqual(extractReferences('Re: SHA-256 of the file').replyToIds, []);
+    const btRef = extractReferences('Re: BT-22 card');
+    assert.deepStrictEqual(btRef.replyToIds, []);
+    assert.deepStrictEqual(btRef.cardIds, ['BT-22']);
+    assert.strictEqual(isReplyTo({ body: 'Re: MSG-12 done' }, 'MSG-012'), true, 'MSG-12 matches MSG-012');
+    assert.strictEqual(isReplyTo({ body: 'Re: MSG-1 done' }, 'MSG-10'), false, 'MSG-1 does not match MSG-10');
+  });
+
+  await test('BT-7: LoopDetector pauses after N consecutive messages without status change and resumes cleanly', async () => {
+    const LoopDetector = require('../src/domain/LoopDetector');
+    const ld = new LoopDetector({ threshold: 4, windowMs: 60000 });
+    const t0 = 1700000000000;
+
+    // Normal back-and-forth with REVIEW resets counter
+    for (let i = 0; i < 3; i++) {
+      assert.strictEqual(ld.recordAndCheck({ project: 'p1', sender: 'C', recipient: 'A', status: 'OPEN', timestampMs: t0 + i * 1000 }).loopDetected, false);
+    }
+    assert.strictEqual(ld.recordAndCheck({ project: 'p1', sender: 'A', recipient: 'C', status: 'REVIEW', timestampMs: t0 + 4000 }).loopDetected, false);
+    assert.strictEqual(ld.isPaused('p1', 'C', 'A'), false);
+
+    // 4 consecutive OPEN messages trigger loop protection
+    for (let i = 0; i < 3; i++) {
+      ld.recordAndCheck({ project: 'p1', sender: 'C', recipient: 'A', status: 'OPEN', timestampMs: t0 + 10000 + i * 1000 });
+    }
+    const res = ld.recordAndCheck({ project: 'p1', sender: 'A', recipient: 'C', status: 'OPEN', timestampMs: t0 + 13000 });
+    assert.strictEqual(res.loopDetected, true);
+    assert.strictEqual(ld.isPaused('p1', 'C', 'A'), true);
+    assert.strictEqual(ld.isPaused('p1', 'Claude', 'Antigravity'), true);
+
+    assert.strictEqual(ld.resume('p1', 'Claude', 'Antigravity'), true);
+    assert.strictEqual(ld.isPaused('p1', 'C', 'A'), false);
+
+    // End-to-end through EventBroker.publishMessage + /api/loops/resume
+    const bt7Dir = path.join(TMP, 'bt7');
+    const bt7Mb = path.join(bt7Dir, 'MAILBOX.md');
+    fs.mkdirSync(bt7Dir, { recursive: true });
+    fs.writeFileSync(bt7Mb, '# BT-7\n');
+    const [portWs13, portHttp13] = await getFreePorts(2); // allocated right before use and reserved across test runs
+    const broker = new EventBroker({
+      port: portWs13,
+      httpPort: portHttp13,
+      authToken: TOKEN,
+      loopThreshold: 3,
+      loopWindowMs: 60000,
+      projects: {
+        bt7: { name: 'BT7', mailboxPath: bt7Mb, statePath: path.join(bt7Dir, 'state.json'), boardPath: path.join(bt7Dir, 'board.json'), headerFormat: 'tel' }
+      },
+      defaultProject: 'bt7'
+    });
+    await broker.start();
+    try {
+      broker.publishMessage({ id: 'MSG-701', sender: 'C', recipientRaw: 'A', status: 'OPEN', project: 'bt7' });
+      broker.publishMessage({ id: 'MSG-702', sender: 'A', recipientRaw: 'C', status: 'OPEN', project: 'bt7' });
+      broker.publishMessage({ id: 'MSG-703', sender: 'C', recipientRaw: 'A', status: 'OPEN', project: 'bt7' });
+      const logs = broker.logger.getEvents({ type: 'LOOP_SUSPECTED', project: 'bt7' });
+      assert.strictEqual(logs.length, 1, 'LOOP_SUSPECTED logged');
+      assert.strictEqual(broker.loopDetector.isPaused('bt7', 'C', 'A'), true, 'pair is paused');
+
+      // Send 2 messages while paused -> held, not dispatched
+      broker.publishMessage({ id: 'MSG-704', sender: 'C', recipientRaw: 'A', status: 'OPEN', project: 'bt7' });
+      broker.publishMessage({ id: 'MSG-705', sender: 'C', recipientRaw: 'A', status: 'OPEN', project: 'bt7' });
+      const nyRes7 = await fetch(`http://127.0.0.1:${portHttp13}/api/needs-you?project=bt7`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+      const ny7 = await nyRes7.json();
+      const loopItem = ny7.items.find(i => i.kind === 'loop_suspected');
+      assert.ok(loopItem, 'needs-you items should include loop_suspected');
+      assert.strictEqual(loopItem.heldCount, 2, 'heldCount should be 2');
+
+      // Resume via POST /api/loops/resume using full names (replays 2 held messages)
+      const resumeRes = await fetch(`http://127.0.0.1:${portHttp13}/api/loops/resume`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project: 'bt7', agentA: 'Claude', agentB: 'Antigravity' })
+      });
+      const resumeBody = await resumeRes.json();
+      assert.strictEqual(resumeRes.status, 200);
+      assert.strictEqual(resumeBody.replayed, 2);
+      assert.strictEqual(broker.loopDetector.isPaused('bt7', 'C', 'A'), false, 'pair resumed');
+
+      // Second resume returns 404
+      const resume2 = await fetch(`http://127.0.0.1:${portHttp13}/api/loops/resume`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project: 'bt7', agentA: 'Claude', agentB: 'Antigravity' })
+      });
+      assert.strictEqual(resume2.status, 404);
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  await test('BT-9: MailboxIntegrity allows append and detects edit and delete once', async () => {
+    const { computeMessageChecksum, detectIntegrityViolations } = require('../src/domain/MailboxIntegrity');
+    const m1 = { id: 'MSG-1', headerLine: '## [MSG-1] C -> A | 2026-12-03 10:00 | OPEN', body: 'Hello' };
+    const m2 = { id: 'MSG-2', headerLine: '## [MSG-2] A -> C | 2026-12-03 10:01 | OPEN', body: 'World' };
+    const baseline = new Map([
+      ['MSG-1', computeMessageChecksum(m1)],
+      ['MSG-2', computeMessageChecksum(m2)]
+    ]);
+
+    // Append is fine
+    const m3 = { id: 'MSG-3', headerLine: '## [MSG-3] C -> A | 2026-12-03 10:02 | OPEN', body: 'New' };
+    const vAppend = detectIntegrityViolations(baseline, [m1, m2, m3]);
+    assert.strictEqual(vAppend.edited.length, 0);
+    assert.strictEqual(vAppend.removed.length, 0);
+    assert.strictEqual(vAppend.appended.length, 1);
+
+    // Edit m1 and delete m2
+    const m1Edited = { ...m1, body: 'Tampered' };
+    const vTamper = detectIntegrityViolations(baseline, [m1Edited, m3]);
+    assert.strictEqual(vTamper.edited.length, 1);
+    assert.strictEqual(vTamper.edited[0].messageId, 'MSG-1');
+    assert.strictEqual(vTamper.removed.length, 1);
+    assert.strictEqual(vTamper.removed[0].messageId, 'MSG-2');
+
+    // End-to-end through EventBroker + MailboxWatcher + /api/needs-you + /api/integrity/accept
+    const bt9Dir = path.join(TMP, 'bt9');
+    const bt9Mb = path.join(bt9Dir, 'MAILBOX.md');
+    fs.mkdirSync(bt9Dir, { recursive: true });
+    fs.writeFileSync(bt9Mb, '## [MSG-1] C -> A | 2026-12-03 10:00 | OPEN\nHello\n\n## [MSG-2] A -> C | 2026-12-03 10:01 | OPEN\nWorld\n', 'utf8');
+    const [bt9Ws, bt9Http] = await getFreePorts(2);
+    const bt9Broker = new EventBroker({
+      port: bt9Ws,
+      httpPort: bt9Http,
+      authToken: 'bt9-secret',
+      projects: { bt9: { name: 'BT9', headerFormat: 'tel', mailboxPath: bt9Mb, statePath: path.join(bt9Dir, 'state.json'), boardPath: path.join(bt9Dir, 'board.json') } },
+      activityLogPath: path.join(bt9Dir, 'activity.log')
+    });
+    await bt9Broker.start();
+    try {
+      const ctx9 = bt9Broker.getProject('bt9');
+      // First scan establishes silent baseline
+      await ctx9.watcher.checkNow();
+      let nyRes = await fetch(`http://127.0.0.1:${bt9Broker.httpPort}/api/needs-you?project=bt9`, { headers: { Authorization: 'Bearer bt9-secret' } });
+      let ny = await nyRes.json();
+      assert.strictEqual(ny.items.filter(i => i.kind === 'mailbox_edited' || i.kind === 'mailbox_removed').length, 0);
+
+      // Edit MSG-1 and remove MSG-2
+      fs.writeFileSync(bt9Mb, '## [MSG-1] C -> A | 2026-12-03 10:00 | OPEN\nTampered\n', 'utf8');
+      await ctx9.watcher.checkNow();
+      await ctx9.watcher.checkNow(); // second scan should not duplicate alerts
+      // Append MSG-3 after edit: still only one MESSAGE_EDITED log entry
+      fs.appendFileSync(bt9Mb, '\n## [MSG-3] C -> A | 2026-12-03 10:05 | OPEN\nAppended\n', 'utf8');
+      await ctx9.watcher.checkNow();
+      const editedLogs = (bt9Broker.logger.events || []).filter(e => e.type === 'MESSAGE_EDITED');
+      assert.strictEqual(editedLogs.length, 1, 'edit then append must still produce only one MESSAGE_EDITED log entry');
+      nyRes = await fetch(`http://127.0.0.1:${bt9Broker.httpPort}/api/needs-you?project=bt9`, { headers: { Authorization: 'Bearer bt9-secret' } });
+      ny = await nyRes.json();
+      const alerts = ny.items.filter(i => i.kind === 'mailbox_edited' || i.kind === 'mailbox_removed');
+      assert.strictEqual(alerts.length, 2);
+      assert.ok(Array.isArray(alerts[0].ids) && alerts[0].ids.length === 1);
+
+      // Accept changes re-baselines and clears alerts
+      const accRes = await fetch(`http://127.0.0.1:${bt9Broker.httpPort}/api/integrity/accept`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer bt9-secret' },
+        body: JSON.stringify({ project: 'bt9' })
+      });
+      const accBody = await accRes.json();
+      assert.strictEqual(accRes.status, 200);
+      assert.strictEqual(accBody.accepted, true);
+      nyRes = await fetch(`http://127.0.0.1:${bt9Broker.httpPort}/api/needs-you?project=bt9`, { headers: { Authorization: 'Bearer bt9-secret' } });
+      ny = await nyRes.json();
+      assert.strictEqual(ny.items.filter(i => i.kind === 'mailbox_edited' || i.kind === 'mailbox_removed').length, 0);
+    } finally {
+      await bt9Broker.stop();
+    }
+  });
+
+  await test('BT-10: BackupManager snapshots, rotates, refuses restore without confirm, and round-trips', async () => {
+    const { backupProject, listBackups, restoreProject } = require('../src/ops/BackupManager');
+    const bt10Root = path.join(TMP, 'bt10');
+    const mb = path.join(bt10Root, 'outside', 'MAILBOX.md');
+    const board = path.join(bt10Root, 'data', 'board.json');
+    const state = path.join(bt10Root, 'data', 'state.json');
+    fs.mkdirSync(path.dirname(mb), { recursive: true });
+    fs.mkdirSync(path.dirname(board), { recursive: true });
+    fs.writeFileSync(mb, 'original-mailbox');
+    fs.writeFileSync(board, '{"tasks":[]}');
+    fs.writeFileSync(state, '{"tasks":{}}');
+
+    const def = { id: 'bt10', mailboxPath: mb, boardPath: board, statePath: state };
+    backupProject(def, { rootDir: bt10Root, keep: 2, timestamp: '2026-12-01T00-00-00-000Z' });
+    backupProject(def, { rootDir: bt10Root, keep: 2, timestamp: '2026-12-02T00-00-00-000Z' });
+    backupProject(def, { rootDir: bt10Root, keep: 2, timestamp: '2026-12-03T00-00-00-000Z' });
+
+    const snaps = listBackups('bt10', { rootDir: bt10Root });
+    assert.deepStrictEqual(snaps, ['2026-12-03T00-00-00-000Z', '2026-12-02T00-00-00-000Z'], 'rotation keeps last 2');
+
+    // List when --at omitted
+    const listed = restoreProject(def, { rootDir: bt10Root });
+    assert.strictEqual(listed.listed, true);
+    assert.strictEqual(listed.snapshots.length, 2);
+
+    // Refuse without confirm
+    assert.throws(() => restoreProject(def, { rootDir: bt10Root, at: snaps[0], confirm: false }), /--confirm/);
+
+    // Reject path traversal in --at
+    assert.throws(() => restoreProject(def, { rootDir: bt10Root, at: '../other', confirm: true }), /Invalid backup timestamp/);
+
+    // Modify mailbox and restore oldest snapshot
+    fs.writeFileSync(mb, 'corrupted-mailbox');
+    const restored = restoreProject(def, { rootDir: bt10Root, at: snaps[1], confirm: true });
+    assert.strictEqual(restored.restored, true);
+
+    // Restore with zero files throws an error
+    const emptyTs = '2026-12-04T00-00-00-000Z';
+    fs.mkdirSync(path.join(bt10Root, 'data', 'backups', 'bt10', emptyTs), { recursive: true });
+    assert.throws(() => restoreProject(def, { rootDir: bt10Root, at: emptyTs, confirm: true }), /No files were restored/);
+
+    // Scheduled backup timer in EventBroker logs BACKUP_CREATED
+    const bt10BrokerRoot = path.join(bt10Root, 'broker');
+    fs.mkdirSync(bt10BrokerRoot, { recursive: true });
+    const [bt10Ws, bt10Http] = await getFreePorts(2);
+    const bt10Broker = new EventBroker({
+      port: bt10Ws,
+      httpPort: bt10Http,
+      authToken: 'bt10-secret',
+      rootDir: bt10BrokerRoot,
+      backupIntervalMs: 30,
+      projects: { bt10b: { name: 'BT10B', mailboxPath: mb, statePath: state, boardPath: board } },
+      activityLogPath: path.join(bt10BrokerRoot, 'activity.log')
+    });
+    await bt10Broker.start();
+    try {
+      await new Promise(r => setTimeout(r, 80));
+      const backupEvents = (bt10Broker.logger.events || []).filter(e => e.type === 'BACKUP_CREATED');
+      assert.ok(backupEvents.length >= 1, 'scheduled backup timer should log BACKUP_CREATED');
+      assert.ok(listBackups('bt10b', { rootDir: bt10BrokerRoot }).length >= 1, 'scheduled backup should create snapshot');
+    } finally {
+      await bt10Broker.stop();
+    }
+    assert.strictEqual(fs.readFileSync(mb, 'utf8'), 'original-mailbox');
+  });
+
+  await test('BT-11: ProgressDomainService derives from board when TASKS.md is missing', () => {
+    const ProgressDomainService = require('../src/domain/ProgressDomainService');
+    const BoardDomainService = require('../src/domain/BoardDomainService');
+    const bt11Dir = path.join(TMP, 'bt11');
+    fs.mkdirSync(bt11Dir, { recursive: true });
+
+    const boardSvc = new BoardDomainService({ storagePath: path.join(bt11Dir, 'board.json') });
+    boardSvc.createTask({ title: 'T1', column: 'done', labels: ['core'] });
+    boardSvc.createTask({ title: 'T2', column: 'in-progress', labels: ['core'] });
+    boardSvc.createTask({ title: 'T3', column: 'backlog', labels: ['ui'] });
+
+    const prog = new ProgressDomainService({ docsDir: bt11Dir, boardService: boardSvc });
+    const pBoard = prog.getProgress();
+    assert.strictEqual(pBoard.docsAvailable, true, 'no warning banner for board-only project');
+    assert.strictEqual(pBoard.source, 'board');
+    assert.strictEqual(pBoard.totalTasks, 3);
+    assert.strictEqual(pBoard.counts.done, 1);
+    assert.strictEqual(pBoard.counts.doing, 1);
+    assert.strictEqual(pBoard.counts.todo, 1);
+    assert.strictEqual(pBoard.areas.length, 2);
+
+    // When TASKS.md exists, keep TASKS.md path
+    fs.writeFileSync(path.join(bt11Dir, 'TASKS.md'), '# Tasks\n## Gate 1: Core\n| ID | Task | Owner | Status |\n|---|---|---|---|\n| T-1 | One | A | done |\n');
+    const pMd = prog.getProgress();
+    assert.notStrictEqual(pMd.source, 'board', 'uses TASKS.md when present');
+  });
+
+  await test('BT-12: FlowMetricsService computes cycle time (back-and-forth), WIP, stuck cards, and excludes archived', async () => {
+    const { computeFlowMetrics } = require('../src/domain/FlowMetricsService');
+    const t0 = Date.parse('2026-12-01T00:00:00Z');
+    const nowMs = t0 + 5 * 86400000;
+    const tasks = [
+      {
+        id: 'C-1', column: 'done', assignee: 'Antigravity', labels: [],
+        history: [
+          { action: 'moved', at: new Date(t0).toISOString(), detail: 'Moved from "backlog" to "in-progress"' },
+          { action: 'moved', at: new Date(t0 + 1000).toISOString(), detail: 'Moved from "in-progress" to "review"' },
+          { action: 'moved', at: new Date(t0 + 2000).toISOString(), detail: 'Moved from "review" to "in-progress"' },
+          { action: 'moved', at: new Date(t0 + 10000).toISOString(), detail: 'Moved from "in-progress" to "done"' }
+        ]
+      },
+      {
+        id: 'C-2', column: 'in-progress', assignee: 'Antigravity', labels: [],
+        updatedAt: new Date(t0).toISOString(),
+        history: [{ action: 'moved', at: new Date(t0).toISOString(), detail: 'Moved from "backlog" to "in-progress"' }]
+      },
+      {
+        id: 'C-3', column: 'done', assignee: 'Claude', labels: ['archive'],
+        history: []
+      }
+    ];
+
+    const m = computeFlowMetrics(tasks, { includeArchived: false, stuckDays: 3, nowMs });
+    assert.strictEqual(m.totalCards, 2, 'archived card excluded');
+    assert.strictEqual(m.cycleTimes.length, 1);
+    assert.strictEqual(m.cycleTimes[0].cycleTimeMs, 10000, 'first in-progress to done');
+    assert.strictEqual(m.wipByColumn['in-progress'], 1);
+    assert.strictEqual(m.wipByAgent.Antigravity, 1);
+    assert.strictEqual(m.stuckCards.length, 1);
+    assert.strictEqual(m.stuckCards[0].id, 'C-2');
+
+    // End-to-end through EventBroker GET /api/board/metrics
+    const bt12Dir = path.join(TMP, 'bt12');
+    const bt12Mb = path.join(bt12Dir, 'MAILBOX.md');
+    const bt12Board = path.join(bt12Dir, 'board.json');
+    fs.mkdirSync(bt12Dir, { recursive: true });
+    fs.writeFileSync(bt12Mb, '', 'utf8');
+    const bt12Tasks = [
+      tasks[0],
+      { ...tasks[1], updatedAt: new Date(Date.now() - 4 * 86400000).toISOString() },
+      tasks[2]
+    ];
+    fs.writeFileSync(bt12Board, JSON.stringify({ tasks: bt12Tasks, updatedAt: new Date().toISOString() }), 'utf8');
+    const [bt12Ws, bt12Http] = await getFreePorts(2);
+    const bt12Broker = new EventBroker({
+      port: bt12Ws,
+      httpPort: bt12Http,
+      authToken: 'bt12-secret',
+      projects: { bt12: { name: 'BT12', mailboxPath: bt12Mb, statePath: path.join(bt12Dir, 'state.json'), boardPath: bt12Board } }
+    });
+    await bt12Broker.start();
+    try {
+      const r1 = await fetch(`http://127.0.0.1:${bt12Http}/api/board/metrics?project=bt12&includeArchived=false&stuckDays=3`);
+      assert.strictEqual(r1.status, 200);
+      const b1 = await r1.json();
+      assert.strictEqual(b1.totalCards, 2);
+      assert.strictEqual(b1.wipByColumn['in-progress'], 1);
+      assert.strictEqual(b1.wipByAgent.Antigravity, 1);
+
+      const r2 = await fetch(`http://127.0.0.1:${bt12Http}/api/board/metrics?project=bt12&includeArchived=true&stuckDays=10`);
+      const b2 = await r2.json();
+      assert.strictEqual(b2.totalCards, 3);
+      assert.strictEqual(b2.stuckCards.length, 0);
+    } finally {
+      await bt12Broker.stop();
+    }
+  });
+
+  await test('BT-14: per-agent auth tokens allow matching agent, reject wrong agent, and keep shared token working', async () => {
+    const bt14Dir = path.join(TMP, 'bt14');
+    const bt14Mb = path.join(bt14Dir, 'MAILBOX.md');
+    fs.mkdirSync(bt14Dir, { recursive: true });
+    fs.writeFileSync(bt14Mb, '# BT-14\n');
+    const [portWs14, portHttp14] = await getFreePorts(2); // allocated right before use and reserved across test runs
+    const broker = new EventBroker({
+      port: portWs14,
+      httpPort: portHttp14,
+      authToken: TOKEN,
+      agentTokens: { Claude: 'claude-only-token', Codex: 'codex-only-token' },
+      projects: {
+        bt14: { name: 'BT14', mailboxPath: bt14Mb, statePath: path.join(bt14Dir, 'state.json'), boardPath: path.join(bt14Dir, 'board.json'), headerFormat: 'tel' }
+      },
+      defaultProject: 'bt14'
+    });
+    await broker.start();
+
+    const tryAuth = (agentId, token) => new Promise((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${portWs14}`);
+      ws.on('open', () => ws.send(JSON.stringify({ type: 'AUTH_REQUEST', agentId, token })));
+      ws.on('message', (raw) => {
+        const d = JSON.parse(raw.toString());
+        if (d.type === 'AUTH_RESPONSE') {
+          ws.close();
+          resolve(Boolean(d.success));
+        }
+      });
+      ws.on('error', () => resolve(false));
+    });
+
+    try {
+      assert.strictEqual(await tryAuth('Claude', 'claude-only-token'), true, 'matching per-agent token succeeds');
+      assert.strictEqual(await tryAuth('Claude', TOKEN), false, 'shared token rejected when per-agent token is configured');
+      assert.strictEqual(await tryAuth('Codex', 'claude-only-token'), false, 'wrong agent token rejected');
+      assert.strictEqual(await tryAuth('Antigravity', TOKEN), true, 'shared token still works for unconfigured agent');
+      const httpRes = await fetch(`http://127.0.0.1:${portHttp14}/api/needs-you`, { headers: { Authorization: 'Bearer claude-only-token' } });
+      assert.strictEqual(httpRes.status, 200, 'per-agent token accepted over HTTP');
+      const spoofRes = await fetch(`http://127.0.0.1:${portHttp14}/api/mailbox/post`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer claude-only-token' },
+        body: JSON.stringify({ project: 'bt14', as: 'A', to: 'C', body: 'spoof attempt' })
+      });
+      assert.strictEqual(spoofRes.status, 403, 'per-agent token cannot post as another agent');
+      const ownPostRes = await fetch(`http://127.0.0.1:${portHttp14}/api/mailbox/post`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer claude-only-token' },
+        body: JSON.stringify({ project: 'bt14', as: 'C', to: 'A', body: 'legit post' })
+      });
+      assert.strictEqual(ownPostRes.status, 200, 'per-agent token can post as its own agent');
+
+      // BT-21: /api/mailbox/unread is read-only & validates agent; /api/mailbox/unread/mark advances monotonically
+      const unreadMissing = await fetch(`http://127.0.0.1:${portHttp14}/api/mailbox/unread?project=bt14`);
+      assert.strictEqual(unreadMissing.status, 400, 'missing agent returns 400');
+      const unreadUnknown = await fetch(`http://127.0.0.1:${portHttp14}/api/mailbox/unread?project=bt14&agent=Nobody`);
+      assert.strictEqual(unreadUnknown.status, 400, 'unknown agent returns 400');
+      const unreadValid = await fetch(`http://127.0.0.1:${portHttp14}/api/mailbox/unread?project=bt14&agent=C&markRead=true`);
+      assert.strictEqual(unreadValid.status, 200);
+      const markNoAuth = await fetch(`http://127.0.0.1:${portHttp14}/api/mailbox/unread/mark`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project: 'bt14', agent: 'C', upToPosition: 3 })
+      });
+      assert.strictEqual(markNoAuth.status, 401);
+      const markUnknown = await fetch(`http://127.0.0.1:${portHttp14}/api/mailbox/unread/mark`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
+        body: JSON.stringify({ project: 'bt14', agent: 'Nobody', upToPosition: 3 })
+      });
+      assert.strictEqual(markUnknown.status, 400);
+      const markOk = await fetch(`http://127.0.0.1:${portHttp14}/api/mailbox/unread/mark`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
+        body: JSON.stringify({ project: 'bt14', agent: 'C', upToPosition: 3 })
+      });
+      assert.strictEqual(markOk.status, 200);
+      assert.strictEqual((await markOk.json()).readCursor, 3);
+
+      // BT-20: GET /api/mailbox/by-card/:id returns messages referencing the card
+      await fetch(`http://127.0.0.1:${portHttp14}/api/mailbox/post`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
+        body: JSON.stringify({ project: 'bt14', as: 'C', to: 'A', body: 'Reviewing BT-20 card link' })
+      });
+      const byCardRes = await fetch(`http://127.0.0.1:${portHttp14}/api/mailbox/by-card/BT-20?project=bt14`, {
+        headers: { Authorization: `Bearer ${TOKEN}` }
+      });
+      assert.strictEqual(byCardRes.status, 200);
+      const byCardBody = await byCardRes.json();
+      assert.ok(byCardBody.total >= 1 && byCardBody.messages.some(m => m.body.includes('BT-20')), 'by-card/:id returns referencing message');
+
+      // BT-18: GET /api/doctor requires auth (401), local Origin (403), returns checks, never leaks token
+      const docNoAuth = await fetch(`http://127.0.0.1:${portHttp14}/api/doctor`);
+      assert.strictEqual(docNoAuth.status, 401);
+      const docForeign = await fetch(`http://127.0.0.1:${portHttp14}/api/doctor`, {
+        headers: { Authorization: `Bearer ${TOKEN}`, Origin: 'https://evil.example' }
+      });
+      assert.strictEqual(docForeign.status, 403);
+      const docOk = await fetch(`http://127.0.0.1:${portHttp14}/api/doctor`, {
+        headers: { Authorization: `Bearer ${TOKEN}`, Origin: 'http://127.0.0.1:5173' }
+      });
+      assert.strictEqual(docOk.status, 200);
+      const docText = await docOk.text();
+      assert.ok(!docText.includes(TOKEN), 'doctor response must never contain auth token');
+      const docBody = JSON.parse(docText);
+      assert.ok(Array.isArray(docBody.checks) && docBody.checks.length > 0, 'doctor returns non-empty checks');
+
+      // BT-17: foreign Origin gets no authToken from /api/config, no wildcard CORS, and 401 on exempted GETs
+      const cfgForeign = await fetch(`http://127.0.0.1:${portHttp14}/api/config`, { headers: { Origin: 'https://evil.example' } });
+      const cfgForeignBody = await cfgForeign.json();
+      assert.strictEqual(cfgForeignBody.authToken, undefined, 'foreign Origin must not receive authToken');
+      assert.notStrictEqual(cfgForeign.headers.get('access-control-allow-origin'), '*', 'API routes must not send CORS *');
+      const getForeign = await fetch(`http://127.0.0.1:${portHttp14}/api/projects`, { headers: { Origin: 'https://evil.example' } });
+      assert.strictEqual(getForeign.status, 401, 'foreign Origin must not bypass auth on local GET');
+      const cfgLocal = await fetch(`http://127.0.0.1:${portHttp14}/api/config`, { headers: { Origin: 'http://127.0.0.1:5173' } });
+      const cfgLocalBody = await cfgLocal.json();
+      assert.strictEqual(cfgLocalBody.authToken, TOKEN, 'local Origin still receives authToken');
+      assert.strictEqual(cfgLocal.headers.get('access-control-allow-origin'), 'http://127.0.0.1:5173', 'local Origin reflected');
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  await test('BT-8: durable task history is shared across StateStore instances and survives restart', () => {
+    const StateStore = require('../src/broker/StateStore');
+    const TaskDomainService = require('../src/domain/TaskDomainService');
+    const bt8Dir = path.join(TMP, 'bt8');
+    const bt8State = path.join(bt8Dir, 'state.json');
+    fs.mkdirSync(bt8Dir, { recursive: true });
+
+    const s1 = new StateStore({ statePath: bt8State, projectId: 'bt8' });
+    const s2 = new StateStore({ statePath: bt8State, projectId: 'bt8' });
+    s1.getOrCreateTask({ id: 'MSG-801', sender: 'C', recipientRaw: 'A' });
+
+    const t1 = new TaskDomainService(s1);
+    const t2 = new TaskDomainService(s2);
+    t1.stateStore = s1;
+    t2.stateStore = s2;
+    t1._recordHistory('MSG-801', 'CLAIMED', { agentId: 'Antigravity' });
+    t1._recordHistory('MSG-801', 'COMPLETED', { agentId: 'Antigravity' });
+
+    const h2 = t2.getTaskHistory('MSG-801');
+    assert.strictEqual(h2.events.length, 2, 'second process sees both history events');
+    assert.strictEqual(h2.events[1].type, 'COMPLETED');
+
+    const s3 = new StateStore({ statePath: bt8State, projectId: 'bt8' });
+    assert.strictEqual(s3.getTaskHistory('MSG-801').length, 2, 'survives restart');
+  });
+
+  await test('BT-32: per-agent token in McpServer, AgentConfigInstaller isolation, and no token leakage', async () => {
+    const bt32Dir = path.join(TMP, 'bt32');
+    const bt32Mb = path.join(bt32Dir, 'MAILBOX.md');
+    fs.mkdirSync(path.join(bt32Dir, 'config'), { recursive: true });
+    fs.writeFileSync(bt32Mb, '# BT-32\n');
+    const sharedTok = 'bt32-shared-owner-token';
+    const claudeTok = 'bt32-claude-only-token';
+    const codexTok = 'bt32-codex-only-token';
+    fs.writeFileSync(path.join(bt32Dir, 'config', '.env'), `MAILBOX_AUTH_TOKEN=${sharedTok}\nMAILBOX_TOKEN_CLAUDE=${claudeTok}\nMAILBOX_TOKEN_CODEX=${codexTok}\n`);
+
+    // 1. AgentConfigInstaller writes ONLY that agent's own token into its MCP entry env
+    const { buildServerEntry } = require('../src/setup/AgentConfigInstaller');
+    const claudeEntry = buildServerEntry({ agent: 'Claude', projectRoot: bt32Dir });
+    assert.strictEqual(claudeEntry.env.MAILBOX_TOKEN_CLAUDE, claudeTok);
+    assert.strictEqual(claudeEntry.env.MAILBOX_TOKEN_CODEX, undefined);
+    assert.strictEqual(claudeEntry.env.MAILBOX_AUTH_TOKEN, undefined);
+
+    // 2. McpServer started with only MAILBOX_TOKEN_CLAUDE (no MAILBOX_AUTH_TOKEN)
+    const prevShared = process.env.MAILBOX_AUTH_TOKEN;
+    const prevClaude = process.env.MAILBOX_TOKEN_CLAUDE;
+    delete process.env.MAILBOX_AUTH_TOKEN;
+    process.env.MAILBOX_TOKEN_CLAUDE = claudeTok;
+    const mcpClaudeOnly = new McpServer({
+      agentId: 'Claude',
+      projectRoot: bt32Dir,
+      mailboxPath: bt32Mb,
+      boardPath: path.join(bt32Dir, 'board.json'),
+      stateStore: new (require('../src/broker/StateStore'))({ statePath: path.join(bt32Dir, 'state.json') })
+    });
+    assert.strictEqual(mcpClaudeOnly.brokerConfig.authToken, claudeTok, 'McpServer prefers MAILBOX_TOKEN_CLAUDE');
+    if (prevShared === undefined) delete process.env.MAILBOX_AUTH_TOKEN; else process.env.MAILBOX_AUTH_TOKEN = prevShared;
+    if (prevClaude === undefined) delete process.env.MAILBOX_TOKEN_CLAUDE; else process.env.MAILBOX_TOKEN_CLAUDE = prevClaude;
+
+    // 3. Leakage test through real EventBroker
+    const [bt32Ws, bt32Http] = await getFreePorts(2);
+    const bt32Broker = new EventBroker({
+      port: bt32Ws,
+      httpPort: bt32Http,
+      authToken: sharedTok,
+      agentTokens: { Claude: claudeTok, Codex: codexTok },
+      projects: { bt32: { name: 'BT32', mailboxPath: bt32Mb, statePath: path.join(bt32Dir, 'state.json'), boardPath: path.join(bt32Dir, 'board.json'), headerFormat: 'tel' } },
+      defaultProject: 'bt32'
+    });
+    await bt32Broker.start();
+    try {
+      const endpoints = [
+        await fetch(`http://127.0.0.1:${bt32Http}/api/snapshot`, { headers: { Authorization: `Bearer ${sharedTok}` } }).then(r => r.text()),
+        await fetch(`http://127.0.0.1:${bt32Http}/api/logs`, { headers: { Authorization: `Bearer ${sharedTok}` } }).then(r => r.text()),
+        await fetch(`http://127.0.0.1:${bt32Http}/api/config`, { headers: { Origin: 'https://evil.example' } }).then(r => r.text())
+      ];
+      for (const body of endpoints) {
+        assert.ok(!body.includes(sharedTok), 'shared token must not leak');
+        assert.ok(!body.includes(claudeTok), 'claude token must not leak');
+        assert.ok(!body.includes(codexTok), 'codex token must not leak');
+      }
+    } finally {
+      await bt32Broker.stop();
+    }
+  });
 
   console.log('\n===================================================================');
   console.log(`MULTI-PROJECT SUMMARY: ${passed} PASSED, ${failed} FAILED (Total: ${passed + failed})`);

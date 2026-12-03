@@ -9,8 +9,8 @@ const fs = require('fs');
 const McpServer = require('../src/mcp/McpServer');
 const StateStore = require('../src/broker/StateStore');
 
-const TEST_DIR = path.resolve(__dirname, 'temp_mcp');
-if (!fs.existsSync(TEST_DIR)) fs.mkdirSync(TEST_DIR, { recursive: true });
+// Private folder per run, so overlapping test runs (two agents, two terminals) never share state.
+const TEST_DIR = fs.mkdtempSync(path.join(require('os').tmpdir(), 'mst-mcp-'));
 
 const TEST_MAILBOX = path.resolve(TEST_DIR, 'TEAM_MAILBOX.md');
 const TEST_STATE = path.resolve(TEST_DIR, 'test_state.json');
@@ -50,10 +50,12 @@ TASK: Verify hit collision math on Greystone sword sweep
 
   const sharedStateStore = new StateStore({ statePath: TEST_STATE });
 
+  const TEST_USAGE = path.join(TEST_DIR, 'usage.json'); // never the live data/usage_metrics.json
   const mcpClaude = new McpServer({
     agentId: 'Claude',
     projectRoot: path.resolve(__dirname, '..'),
     mailboxPath: TEST_MAILBOX,
+    usageStoragePath: TEST_USAGE,
     stateStore: sharedStateStore
   });
 
@@ -61,6 +63,7 @@ TASK: Verify hit collision math on Greystone sword sweep
     agentId: 'Codex',
     projectRoot: path.resolve(__dirname, '..'),
     mailboxPath: TEST_MAILBOX,
+    usageStoragePath: TEST_USAGE,
     stateStore: sharedStateStore
   });
 
@@ -84,7 +87,7 @@ TASK: Verify hit collision math on Greystone sword sweep
   try {
     const listRes = await mcpClaude.handleRequest({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     const tools = listRes.result.tools;
-    assert.strictEqual(tools.length, 22, 'Must expose all 22 domain tools (16 core + 5 board + list_projects)');
+    assert.strictEqual(tools.length, 26, 'Must expose all 26 domain tools (16 core + 5 board + list_projects + 3 search/thread/unread + get_my_work)');
 
     const requiredTools = [
       'list_projects', 'get_team_status', 'get_my_identity', 'get_pending_messages',
@@ -207,6 +210,8 @@ TASK: Verify hit collision math on Greystone sword sweep
     assert.strictEqual(parsedRun.status, 'RUNNING');
 
     // 7d. Complete task
+    await new Promise(r => setTimeout(r, 60));
+
     const compRes = await mcpClaude.handleRequest({
       jsonrpc: '2.0', id: 12, method: 'tools/call', params: {
         name: 'complete_task',
@@ -219,6 +224,8 @@ TASK: Verify hit collision math on Greystone sword sweep
     });
     const parsedComp = JSON.parse(compRes.result.content[0].text);
     assert.strictEqual(parsedComp.status, 'COMPLETED');
+    const usageSummary = await mcpClaude.services.usageService.getUsageSummary();
+    assert.ok(usageSummary.aggregated && usageSummary.aggregated.totalComputeDurationMs >= 40, 'complete_task must record real claim-to-completion duration');
 
     report('Test 7: Full task lifecycle (claim -> ack -> running -> complete) via MCP', true);
   } catch (e) {
@@ -348,7 +355,8 @@ TASK: Verify hit collision math on Greystone sword sweep
   // Test 15: McpServer live broker bridge: auth, heartbeat, and telemetry forwarding
   try {
     const WebSocket = require('ws');
-    const mockBrokerPort = 9965;
+    const { getFreePort } = require('./free_port');
+    const mockBrokerPort = await getFreePort();
     const receivedEvents = [];
 
     const mockWss = new WebSocket.Server({ port: mockBrokerPort });
@@ -401,6 +409,129 @@ TASK: Verify hit collision math on Greystone sword sweep
     report('Test 15: McpServer live broker bridge: auth, heartbeat, and telemetry forwarding', true);
   } catch (e) {
     report('Test 15: McpServer live broker bridge: auth, heartbeat, and telemetry forwarding', false, e);
+  }
+
+  // Test 16: BT-30 verdict attribution only matches Subject card, not body mentions
+  try {
+    const bt30Dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'mst-bt30-'));
+    fs.mkdirSync(path.join(bt30Dir, 'data'), { recursive: true });
+    const bt30Mb = path.join(bt30Dir, 'MAILBOX.md');
+    const bt30Board = path.join(bt30Dir, 'data', 'board.json');
+    const bt30State = path.join(bt30Dir, 'state.json');
+    fs.writeFileSync(bt30Mb, '## [MSG-001] Claude -> Antigravity | 2026-12-03 10:00 | ACCEPTED\nSubject: Re: MSG-000, BT-21 ACCEPTED\n\nNext up: BT-31.\n', 'utf8');
+    fs.writeFileSync(bt30Board, JSON.stringify({
+      tasks: [
+        { id: 'BT-21', title: 'Card 21', column: 'in-progress', priority: 'medium', assignee: 'Antigravity', comments: [] },
+        { id: 'BT-31', title: 'Card 31', column: 'todo', priority: 'medium', assignee: 'Antigravity', comments: [] }
+      ]
+    }), 'utf8');
+    const prevHeaderFmt = process.env.MAILBOX_HEADER_FORMAT;
+    process.env.MAILBOX_HEADER_FORMAT = 'tel';
+    const mcpWork = new McpServer({
+      agentId: 'Antigravity',
+      projectRoot: bt30Dir,
+      mailboxPath: bt30Mb,
+      boardPath: bt30Board,
+      stateStore: new StateStore({ statePath: bt30State })
+    });
+    if (prevHeaderFmt === undefined) delete process.env.MAILBOX_HEADER_FORMAT;
+    else process.env.MAILBOX_HEADER_FORMAT = prevHeaderFmt;
+    const workRes = await mcpWork.handleRequest({
+      jsonrpc: '2.0', id: 160, method: 'tools/call', params: { name: 'get_my_work', arguments: {} }
+    });
+    const workData = JSON.parse(workRes.result.content[0].text);
+    const c21 = workData.work.find(c => c.id === 'BT-21');
+    const c31 = workData.work.find(c => c.id === 'BT-31');
+    assert.ok(c21 && c21.latestVerdict && c21.latestVerdict.messageId === 'MSG-001', 'BT-21 gets MSG-001 verdict');
+    assert.ok(c31 && c31.latestVerdict === null, 'BT-31 must NOT get BT-21 verdict just because body mentions BT-31');
+    fs.rmSync(bt30Dir, { recursive: true, force: true });
+    report('Test 16: BT-30 get_my_work verdict attribution uses Subject card only', true);
+  } catch (e) {
+    report('Test 16: BT-30 get_my_work verdict attribution uses Subject card only', false, e);
+  }
+
+  // Test 17: BT-30 two-process cursor test (two separate node processes sharing statePath)
+  try {
+    const { execFileSync } = require('child_process');
+    const bt30pDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'mst-bt30p-'));
+    const bt30pMb = path.join(bt30pDir, 'MAILBOX.md');
+    const bt30pState = path.join(bt30pDir, 'state.json');
+    const bt30pBoard = path.join(bt30pDir, 'board.json');
+    fs.writeFileSync(bt30pMb, '### [MSG-001] C -> A, 2026-12-03 10:00\nFirst\n\n### [MSG-002] C -> A, 2026-12-03 10:01\nSecond\n', 'utf8');
+    fs.writeFileSync(bt30pBoard, JSON.stringify({ tasks: [] }), 'utf8');
+    const script = `
+      const McpServer = require('./src/mcp/McpServer');
+      const StateStore = require('./src/broker/StateStore');
+      const s = new McpServer({
+        agentId: 'Antigravity',
+        projectRoot: ${JSON.stringify(bt30pDir)},
+        mailboxPath: ${JSON.stringify(bt30pMb)},
+        boardPath: ${JSON.stringify(bt30pBoard)},
+        stateStore: new StateStore({ statePath: ${JSON.stringify(bt30pState)} })
+      });
+      s.handleRequest({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_pending_messages', arguments: {} } })
+        .then(r => { console.log(r.result.content[0].text); process.exit(0); });
+    `;
+    const out1 = JSON.parse(execFileSync(process.execPath, ['-e', script], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' }));
+    const out2 = JSON.parse(execFileSync(process.execPath, ['-e', script], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' }));
+    assert.strictEqual(out1.messages.length, 2, 'first process sees 2 new messages');
+    assert.strictEqual(out2.messages.length, 0, 'second process sees 0 (cursor persisted across processes)');
+    fs.rmSync(bt30pDir, { recursive: true, force: true });
+    report('Test 17: BT-30 two-process read cursor prevents duplicate delivery', true);
+  } catch (e) {
+    report('Test 17: BT-30 two-process read cursor prevents duplicate delivery', false, e);
+  }
+
+  // Test 18: BT-30 concurrent processes (same agent, same state file) get each new message exactly once
+  try {
+    const { spawn } = require('child_process');
+    const raceDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'mst-bt30r-'));
+    const raceMb = path.join(raceDir, 'MAILBOX.md');
+    const raceState = path.join(raceDir, 'state.json');
+    const raceBoard = path.join(raceDir, 'board.json');
+    const TOTAL = 20;
+    let raceText = '';
+    for (let i = 1; i <= TOTAL; i++) {
+      raceText += `### [MSG-${String(i).padStart(3, '0')}] C -> A, 2026-12-03 10:${String(i).padStart(2, '0')}\nm${i}\n\n`;
+    }
+    fs.writeFileSync(raceMb, raceText, 'utf8');
+    fs.writeFileSync(raceBoard, JSON.stringify({ tasks: [] }), 'utf8');
+    const startAt = Date.now() + 1500; // every process waits for the same instant, then reads at once
+    const childScript = `
+      const McpServer = require('./src/mcp/McpServer');
+      const StateStore = require('./src/broker/StateStore');
+      const s = new McpServer({
+        agentId: 'Antigravity',
+        projectRoot: ${JSON.stringify(raceDir)},
+        mailboxPath: ${JSON.stringify(raceMb)},
+        boardPath: ${JSON.stringify(raceBoard)},
+        stateStore: new StateStore({ statePath: ${JSON.stringify(raceState)} })
+      });
+      setTimeout(() => {
+        s.handleRequest({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_pending_messages', arguments: {} } })
+          .then(r => { console.log(JSON.stringify(JSON.parse(r.result.content[0].text).messages.map(m => m.messageId || m.id))); process.exit(0); });
+      }, Math.max(0, ${startAt} - Date.now()));
+    `;
+    const runChild = () => new Promise((resolve, reject) => {
+      const p = spawn(process.execPath, ['-e', childScript], { cwd: path.resolve(__dirname, '..') });
+      let out = '';
+      let errOut = '';
+      p.stdout.on('data', c => { out += c; });
+      p.stderr.on('data', c => { errOut += c; });
+      p.on('close', (code) => {
+        if (code !== 0) return reject(new Error(`child exited ${code}: ${errOut.slice(0, 600)}`));
+        const lastLine = out.trim().split('\n').pop();
+        try { resolve(JSON.parse(lastLine)); } catch (e) { reject(new Error(`bad child output: ${out.slice(0, 200)}`)); }
+      });
+    });
+    const lists = await Promise.all([runChild(), runChild(), runChild(), runChild()]);
+    const all = lists.flat();
+    assert.strictEqual(all.length, TOTAL, `each message delivered exactly once across processes (got ${all.length}: ${lists.map(l => l.length).join('/')})`);
+    assert.strictEqual(new Set(all).size, TOTAL, 'no message delivered twice');
+    fs.rmSync(raceDir, { recursive: true, force: true });
+    report('Test 18: BT-30 concurrent processes receive each new message exactly once', true);
+  } catch (e) {
+    report('Test 18: BT-30 concurrent processes receive each new message exactly once', false, e);
   }
 
   // Clean test files

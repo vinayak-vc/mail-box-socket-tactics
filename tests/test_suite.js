@@ -23,11 +23,13 @@ const {
   isRecipientMatch
 } = require('../src/protocol/MessageProtocol');
 
-const TEST_DIR = path.resolve(__dirname, 'temp_suite');
+const os = require('os');
+const TEST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'mst-suite-'));
 const TEST_MAILBOX = path.join(TEST_DIR, 'TEST_MAILBOX.md');
 const TEST_STATE_PATH = path.join(TEST_DIR, 'test_state.json');
-const TEST_PORT = 9980;
-const TEST_HTTP_PORT = 9981;
+const { getFreePorts } = require('./free_port');
+let TEST_PORT = 0;
+let TEST_HTTP_PORT = 0;
 const TEST_AUTH_TOKEN = 'secret-test-token-777';
 
 function appendTestMessage(party, number, sender, to, body) {
@@ -38,6 +40,7 @@ function appendTestMessage(party, number, sender, to, body) {
 }
 
 async function runComprehensiveTests() {
+  [TEST_PORT, TEST_HTTP_PORT] = await getFreePorts(2);
   console.log('===================================================================');
   console.log('   MAILBOX SOCKET TACTICS - COMPREHENSIVE 20-SCENARIO TEST SUITE   ');
   console.log('===================================================================\n');

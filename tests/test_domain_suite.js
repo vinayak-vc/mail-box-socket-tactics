@@ -17,7 +17,8 @@ const {
 const StateStore = require('../src/broker/StateStore');
 const AgentRegistry = require('../src/broker/AgentRegistry');
 
-const TEST_DIR = path.resolve(__dirname, 'temp_domain');
+const os = require('os');
+const TEST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'mst-domain-'));
 if (!fs.existsSync(TEST_DIR)) fs.mkdirSync(TEST_DIR, { recursive: true });
 
 const TEST_MAILBOX = path.resolve(TEST_DIR, 'TEAM_MAILBOX.md');

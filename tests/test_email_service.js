@@ -27,7 +27,9 @@ async function runTests() {
   console.log('   MAILSOCKETTACTICS EMAIL NOTIFICATION SERVICE TEST SUITE        ');
   console.log('===================================================================\n');
 
-  const testEnvPath = path.resolve(__dirname, 'temp_test.env');
+  // Private folder per run so overlapping test runs never overwrite each other's env file.
+  const testEnvDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'mst-email-'));
+  const testEnvPath = path.join(testEnvDir, 'temp_test.env');
 
   // Test 1: Graceful behavior when not configured
   try {
@@ -137,9 +139,7 @@ async function runTests() {
   }
 
   // Cleanup
-  if (fs.existsSync(testEnvPath)) {
-    try { fs.unlinkSync(testEnvPath); } catch (_) {}
-  }
+  try { fs.rmSync(testEnvDir, { recursive: true, force: true }); } catch (_) {}
 
   console.log('\n===================================================================');
   console.log(`EMAIL SERVICE TEST SUMMARY: ${passed} PASSED, ${failed} FAILED (Total: ${passed + failed})`);

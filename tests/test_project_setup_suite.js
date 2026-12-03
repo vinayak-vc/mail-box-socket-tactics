@@ -22,8 +22,9 @@ const { parseMailboxMessages } = require('../src/protocol/MessageProtocol');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'mst-setup-'));
-const WS_PORT = 9990;
-const HTTP_PORT = 9991;
+const { getFreePorts } = require('./free_port');
+let WS_PORT = 0;
+let HTTP_PORT = 0;
 const TOKEN = 'test-only-token-not-a-secret';
 
 let passed = 0;
@@ -63,6 +64,7 @@ function request(method, pathname, body = null, { auth = true, headers = {} } = 
 const readJson = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
 
 async function run() {
+  [WS_PORT, HTTP_PORT] = await getFreePorts(2);
   console.log('===================================================================');
   console.log('RUNNING PROJECT SETUP SUITE');
   console.log('===================================================================\n');
@@ -701,15 +703,16 @@ async function run() {
   });
 
   await test('Broker placeholder page says the dashboard is being built and reloads itself', async () => {
+    const [pWs, pHttp] = await getFreePorts(2);
     const b = new EventBroker({
-      port: 9992, httpPort: 9993, authToken: TOKEN, heartbeatIntervalMs: 60000,
+      port: pWs, httpPort: pHttp, authToken: TOKEN, heartbeatIntervalMs: 60000,
       registryPath: path.join(TMP, 'r2.json'), logFilePath: path.join(TMP, 'a2.jsonl'), usageStoragePath: path.join(TMP, 'u2.json'),
       localConfigPath: path.join(TMP, 'l2.json'), projectsRoot: TMP, projectList: [], configPath: path.join(TMP, 'agents2.json')
     });
     b.distPath = path.join(TMP, 'no-dist-here');
     await b.start();
     try {
-      const get = () => new Promise((resolve) => http.get({ host: '127.0.0.1', port: 9993, path: '/' }, (res) => {
+      const get = () => new Promise((resolve) => http.get({ host: '127.0.0.1', port: pHttp, path: '/' }, (res) => {
         let d = ''; res.on('data', c => { d += c; }); res.on('end', () => resolve(d));
       }));
       b.setClientBuildState('building');
@@ -718,6 +721,108 @@ async function run() {
       b.setClientBuildState('failed', 'tsc error <script>');
       const failed = await get();
       assert.ok(/could not be built/.test(failed) && !/<script>/.test(failed) && !/http-equiv="refresh"/.test(failed));
+    } finally {
+      await b.stop();
+    }
+  });
+
+  await test('BT-16: POST /api/setup/agents/apply & GET /api/setup/agents security, needsSetup, current, and idempotency', async () => {
+    const setupRoot = fs.mkdtempSync(path.join(TMP, 'bt16-broker-'));
+    const setupHome = path.join(setupRoot, 'home');
+    const setupEnv = {
+      APPDATA: path.join(setupHome, 'AppData', 'Roaming'),
+      LOCALAPPDATA: path.join(setupHome, 'AppData', 'Local')
+    };
+    const claudeDir = process.platform === 'win32'
+      ? path.join(setupEnv.APPDATA, 'Claude')
+      : process.platform === 'darwin'
+        ? path.join(setupHome, 'Library', 'Application Support', 'Claude')
+        : path.join(setupHome, '.config', 'Claude');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    const claudeFile = path.join(claudeDir, 'claude_desktop_config.json');
+    // Pre-seed Claude config pointing at ANOTHER install so `current` must be false and `needsSetup` must be true
+    fs.writeFileSync(claudeFile, JSON.stringify({
+      mcpServers: {
+        'mailsocket-claude': { command: 'node', args: [path.join(setupRoot, 'other', 'src', 'mcp', 'McpServer.js'), '--agent', 'Claude'] }
+      }
+    }), 'utf8');
+
+    const [portWs10, portHttp10] = await getFreePorts(2); // allocated right before use and reserved across test runs
+    const pWs = portWs10;
+    const pHttp = portHttp10;
+    const b = new EventBroker({
+      port: pWs,
+      httpPort: pHttp,
+      authToken: 'bt16-secret-token',
+      projectRoot: setupRoot,
+      agentSetup: {
+        home: setupHome,
+        env: setupEnv,
+        platform: process.platform,
+        runClaude: () => ({ found: false, status: 1, output: '' })
+      }
+    });
+    await b.start();
+    try {
+      const basePort = b.httpPort;
+      const reqSetup = (method, urlPath, { token = 'bt16-secret-token', headers = {}, body = null } = {}) => new Promise((resolve, reject) => {
+        const payload = body ? JSON.stringify(body) : null;
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port: basePort,
+          path: urlPath,
+          method,
+          headers: {
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+            ...headers
+          }
+        }, (res) => {
+          let raw = '';
+          res.on('data', c => { raw += c; });
+          res.on('end', () => {
+            try { resolve({ status: res.statusCode, body: raw ? JSON.parse(raw) : {} }); }
+            catch (_) { resolve({ status: res.statusCode, body: raw }); }
+          });
+        });
+        req.on('error', reject);
+        if (payload) req.write(payload);
+        req.end();
+      });
+
+      // 1. GET /api/setup/agents: needsSetup=true, current=false for stale install
+      const g1 = await reqSetup('GET', '/api/setup/agents');
+      assert.strictEqual(g1.status, 200);
+      assert.strictEqual(g1.body.needsSetup, true);
+      const claudeInfo1 = g1.body.agents.find(a => a.key === 'claude');
+      assert.ok(claudeInfo1 && claudeInfo1.files[0].current === false, 'stale install has current=false');
+
+      // 2. Security: no token -> 401; X-Forwarded-For -> 403; foreign Origin -> 403
+      const noTok = await reqSetup('POST', '/api/setup/agents/apply', { token: null, headers: { Origin: `http://127.0.0.1:${basePort}` }, body: {} });
+      assert.strictEqual(noTok.status, 401);
+      const xff = await reqSetup('POST', '/api/setup/agents/apply', { headers: { Origin: `http://127.0.0.1:${basePort}`, 'X-Forwarded-For': '203.0.113.5' }, body: {} });
+      assert.strictEqual(xff.status, 403);
+      const foreign = await reqSetup('POST', '/api/setup/agents/apply', { headers: { Origin: 'https://evil.example' }, body: {} });
+      assert.strictEqual(foreign.status, 403);
+
+      // 3. Apply succeeds and updates temp home config
+      const a1 = await reqSetup('POST', '/api/setup/agents/apply', { headers: { Origin: `http://127.0.0.1:${basePort}` }, body: {} });
+      assert.strictEqual(a1.status, 200);
+      const claudeRes1 = a1.body.agents.find(a => a.key === 'claude');
+      assert.strictEqual(claudeRes1.state, 'configured');
+
+      // 4. Second call reports already set up
+      const a2 = await reqSetup('POST', '/api/setup/agents/apply', { headers: { Origin: `http://127.0.0.1:${basePort}` }, body: {} });
+      assert.strictEqual(a2.status, 200);
+      const claudeRes2 = a2.body.agents.find(a => a.key === 'claude');
+      assert.strictEqual(claudeRes2.state, 'already');
+
+      // 5. GET /api/setup/agents now has claude removed from unconfigured and current=true
+      const g2 = await reqSetup('GET', '/api/setup/agents');
+      assert.strictEqual(g2.status, 200);
+      assert.ok(!g2.body.unconfigured.some(u => u.key === 'claude'), 'claude no longer unconfigured');
+      const claudeInfo2 = g2.body.agents.find(a => a.key === 'claude');
+      assert.strictEqual(claudeInfo2.files[0].current, true);
     } finally {
       await b.stop();
     }
