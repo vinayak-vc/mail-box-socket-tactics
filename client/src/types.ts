@@ -206,10 +206,21 @@ export interface SystemSnapshot {
     completedCount: number;
     failedCount: number;
     deadLetterCount: number;
+    stalledCount?: number;
+    stalledMessages?: Array<{
+      messageId: string;
+      project: string | null;
+      agentId: string;
+      sender: string;
+      recipient: string;
+      deliveredAt: number | null;
+      stalledAt: number | null;
+    }>;
   };
   logs: ActivityEvent[];
   usage?: UsageSummary | null;
   board?: BoardData | null;
+  needsYouCount?: number;
 }
 
 // ─── Kanban Board Types ───────────────────────────────────────────

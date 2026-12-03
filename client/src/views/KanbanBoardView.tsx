@@ -81,7 +81,7 @@ const loadSettings = (): BoardSettings => {
   }
 };
 
-export const KanbanBoardView: React.FC<KanbanBoardViewProps> = ({ snapshot, onRefresh }) => {
+export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardId, onClearFocusCard, onOpenMessage }) => {
   const [settings, setSettings] = useState<BoardSettings>(loadSettings);
   const [showSettings, setShowSettings] = useState(false);
   const [descExpanded, setDescExpanded] = useState(false);
@@ -92,6 +92,8 @@ export const KanbanBoardView: React.FC<KanbanBoardViewProps> = ({ snapshot, onRe
   const [commentAuthor, setCommentAuthor] = useState('Lead');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
+  const [flowMetrics, setFlowMetrics] = useState<any>(null);
+  const [linkedMessages, setLinkedMessages] = useState<any[]>([]);
 
   // Create form state
   const [newTitle, setNewTitle] = useState('');
@@ -102,6 +104,35 @@ export const KanbanBoardView: React.FC<KanbanBoardViewProps> = ({ snapshot, onRe
   const [newCreatedBy, setNewCreatedBy] = useState('Lead');
 
   const board = snapshot?.board;
+
+  useEffect(() => {
+    let cancelled = false;
+    client.fetchBoardMetrics(settings.showArchived)
+      .then((m) => { if (!cancelled) setFlowMetrics(m); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [(board?.tasks || []).length, settings.showArchived]);
+  useEffect(() => {
+    if (!focusCardId) return;
+    const found = (board?.tasks || []).find((t: any) => String(t.id).toUpperCase() === String(focusCardId).toUpperCase());
+    if (found) {
+      setSelectedTask(found);
+      onClearFocusCard?.();
+    }
+  }, [focusCardId, board?.tasks]);
+
+  useEffect(() => {
+    if (!selectedTask) {
+      setLinkedMessages([]);
+      return;
+    }
+    let cancelled = false;
+    client.fetchMailboxByCard(selectedTask.id)
+      .then((res) => { if (!cancelled) setLinkedMessages(res.messages || []); })
+      .catch(() => { if (!cancelled) setLinkedMessages([]); });
+    return () => { cancelled = true; };
+  }, [selectedTask?.id]);
+
   // Descriptions longer than this are collapsed in the detail panel
   const isLongDescription = !!selectedTask && (selectedTask.description.length > 500 || selectedTask.description.split('\n').length > 10);
   const columns = board?.columns || ['backlog', 'todo', 'in-progress', 'review', 'done'];
@@ -383,6 +414,58 @@ export const KanbanBoardView: React.FC<KanbanBoardViewProps> = ({ snapshot, onRe
           )}
         </div>
       </div>
+
+      {flowMetrics && (
+        <div
+          data-testid="flow-metrics-panel"
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: '16px',
+            alignItems: 'center',
+            padding: '8px 14px',
+            marginBottom: '12px',
+            borderRadius: 'var(--radius-md)',
+            background: 'var(--bg-secondary)',
+            border: '1px solid var(--border-subtle)',
+            fontSize: '12px',
+            color: 'var(--text-secondary)',
+          }}
+        >
+          <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>Flow Metrics:</span>
+          <span>
+            WIP:{' '}
+            <strong>
+              {Object.values(flowMetrics.wipByColumn || {}).reduce<number>((a, b) => a + Number(b || 0), 0)}
+            </strong>
+          </span>
+          <span>
+            Avg Cycle Time:{' '}
+            <strong>
+              {flowMetrics.avgCycleTimeMs != null
+                ? `${Math.round(flowMetrics.avgCycleTimeMs / (1000 * 60 * 60) * 10) / 10}h`
+                : '—'}
+            </strong>
+          </span>
+          <span>
+            Stuck (&gt;3d):{' '}
+            <strong style={{ color: (flowMetrics.stuckCards || []).length > 0 ? 'var(--accent-amber, #f59e0b)' : 'inherit' }}>
+              {(flowMetrics.stuckCards || []).length}
+              {(flowMetrics.stuckCards || []).length > 0
+                ? ` (${(flowMetrics.stuckCards || []).map((c: any) => c.id).join(', ')})`
+                : ''}
+            </strong>
+          </span>
+          {Object.keys(flowMetrics.wipByAgent || {}).length > 0 && (
+            <span style={{ flexBasis: '100%', fontSize: '11px', color: 'var(--text-muted)' }}>
+              WIP by agent:{' '}
+              {Object.entries(flowMetrics.wipByAgent || {})
+                .map(([agent, count]) => `${agent}: ${count}`)
+                .join(' · ')}
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Board */}
       <div className="kanban-scroller" style={{
@@ -774,6 +857,28 @@ export const KanbanBoardView: React.FC<KanbanBoardViewProps> = ({ snapshot, onRe
                     }}>
                       {lbl}
                     </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Linked Messages */}
+            {linkedMessages.length > 0 && (
+              <div style={{ padding: '10px 0', borderBottom: '1px solid var(--border-subtle)' }}>
+                <div className="form-label">Linked Messages ({linkedMessages.length})</div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px' }}>
+                  {linkedMessages.map((lm: any) => (
+                    <button
+                      key={lm.id}
+                      className="btn btn-secondary btn-sm"
+                      style={{ justifyContent: 'flex-start', textAlign: 'left', fontWeight: 400 }}
+                      onClick={() => {
+                        setSelectedTask(null);
+                        onOpenMessage?.(lm.id);
+                      }}
+                    >
+                      <strong>[{lm.id}]</strong>&nbsp;{lm.sender} → {lm.recipientRaw} ({lm.status || 'OPEN'})
+                    </button>
                   ))}
                 </div>
               </div>

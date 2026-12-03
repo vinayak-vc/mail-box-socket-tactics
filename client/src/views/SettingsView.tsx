@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
+import { client } from '../api';
 import { Settings, Shield, Server, FileText, Download, Copy, Check, Eye, EyeOff, FolderKanban, Plug } from 'lucide-react';
 import { SystemSnapshot } from '../types';
 import { getAuthToken } from '../api';
 import { AgentSetupPanel, ProjectsCard } from '../components/ProjectDialogs';
+import { SetupResult } from '../components/SetupResult';
 
 interface SettingsViewProps {
   snapshot: SystemSnapshot | null;
@@ -20,6 +22,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
     navigator.clipboard.writeText(JSON.stringify(snapshot, null, 2));
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
+  };
+
+  const [autoSetupBusy, setAutoSetupBusy] = useState(false);
+  const [autoSetupResult, setAutoSetupResult] = useState<any | null>(null);
+  const [autoSetupError, setAutoSetupError] = useState<string | null>(null);
+  const [doctorReport, setDoctorReport] = useState<any | null>(null);
+  const [doctorBusy, setDoctorBusy] = useState(false);
+
+  const runHealthChecks = async () => {
+    setDoctorBusy(true);
+    try {
+      const res = await client.fetchDoctor();
+      setDoctorReport(res);
+    } catch (_) {
+    } finally {
+      setDoctorBusy(false);
+    }
+  };
+
+  React.useEffect(() => {
+    runHealthChecks();
+  }, []);
+
+  const handleAutoSetup = async () => {
+    setAutoSetupBusy(true);
+    setAutoSetupError(null);
+    try {
+      const res = await client.setupAgentsAuto();
+      setAutoSetupResult(res);
+      onRefresh();
+    } catch (err: any) {
+      setAutoSetupError(err.message || 'Setup failed');
+    } finally {
+      setAutoSetupBusy(false);
+    }
   };
 
   return (
@@ -60,7 +97,46 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
             <span>Connect agents (MCP)</span>
             <Plug size={16} color="var(--color-info)" />
           </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px', marginTop: '10px', marginBottom: '10px' }}>
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={handleAutoSetup}
+              disabled={autoSetupBusy}
+            >
+              {autoSetupBusy ? 'Setting up...' : 'Set up automatically'}
+            </button>
+            {autoSetupError && (
+              <span style={{ fontSize: '12px', color: 'var(--color-error)' }}>{autoSetupError}</span>
+            )}
+          </div>
+          <SetupResult result={autoSetupResult} />
           <AgentSetupPanel />
+        </div>
+
+        {/* Health (Doctor) */}
+        <div className="metric-card" style={{ gridColumn: 'span 2' }}>
+          <div className="metric-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span>Health</span>
+            <button className="btn btn-secondary btn-sm" onClick={runHealthChecks} disabled={doctorBusy}>
+              {doctorBusy ? 'Checking...' : 'Re-run'}
+            </button>
+          </div>
+          {doctorReport && Array.isArray(doctorReport.checks) && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '10px', fontSize: '12px' }}>
+              {doctorReport.checks.map((c: any, idx: number) => (
+                <div key={idx} style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '8px', padding: '6px 8px', borderRadius: 'var(--radius-sm)', background: 'var(--bg-secondary)' }}>
+                  <span>
+                    <strong style={{ color: c.status === 'fail' ? 'var(--color-error)' : c.status === 'warn' ? 'var(--color-warning)' : 'var(--color-success)' }}>
+                      [{String(c.status || 'pass').toUpperCase()}]
+                    </strong>{' '}
+                    {c.id && <code style={{ fontSize: '11px', opacity: 0.75, marginRight: '6px' }}>{c.id}</code>}
+                    {c.message || c.name}
+                  </span>
+                  {c.fix && <span style={{ color: 'var(--text-muted)' }}>{c.fix}</span>}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Network & Endpoints */}

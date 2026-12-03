@@ -29,12 +29,17 @@ const loadViewMode = (): ViewMode => {
 interface MailboxViewProps {
   snapshot: SystemSnapshot | null;
   onRefresh: () => void;
+  focusMessageId?: string | null;
+  onClearFocusMessage?: () => void;
+  onOpenCard?: (cardId: string) => void;
 }
 
-export const MailboxView: React.FC<MailboxViewProps> = ({ snapshot, onRefresh }) => {
+export const MailboxView: React.FC<MailboxViewProps> = ({ snapshot, onRefresh, focusMessageId, onClearFocusMessage, onOpenCard }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [senderFilter, setSenderFilter] = useState('all');
   const [selectedMessage, setSelectedMessage] = useState<MailboxMessage | null>(null);
+  const [threadMessages, setThreadMessages] = useState<MailboxMessage[] | null>(null);
+  const [moveNotice, setMoveNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>(loadViewMode);
   
@@ -205,10 +210,75 @@ export const MailboxView: React.FC<MailboxViewProps> = ({ snapshot, onRefresh })
             </div>
 
             <div className="modal-body">
-              <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginBottom: '14px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginBottom: '14px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px' }}>
                 <Clock size={13} />
                 <span>Timestamp: {selectedMessage.timestamp}</span>
+                <button
+                  className="btn btn-secondary btn-sm"
+                  onClick={async () => {
+                    try {
+                      const res = await client.fetchMailboxThread(selectedMessage.id);
+                      setThreadMessages(res.messages || []);
+                    } catch (_) {}
+                  }}
+                >
+                  View thread
+                </button>
               </div>
+
+              {((selectedMessage as any).references?.cardIds || []).length > 0 && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center', marginBottom: '12px' }}>
+                  <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Linked cards:</span>
+                  {((selectedMessage as any).references?.cardIds || []).map((cid: string) => {
+                    const st = String((selectedMessage as any).status || '').toUpperCase();
+                    const suggestedCol = st === 'ACCEPTED' ? 'done' : st === 'REVIEW' ? 'review' : null;
+                    const boardCard = (snapshot?.board?.tasks || []).find((t: any) => String(t.id).toUpperCase() === String(cid).toUpperCase());
+                    const alreadyInSuggested = boardCard && suggestedCol && boardCard.column === suggestedCol;
+                    return (
+                      <span key={cid} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                        <button
+                          className="status-pill status-idle btn-sm"
+                          style={{ cursor: 'pointer', border: '1px solid var(--border-subtle)' }}
+                          onClick={() => {
+                            setSelectedMessage(null);
+                            onOpenCard?.(cid);
+                          }}
+                        >
+                          {cid}
+                        </button>
+                        {suggestedCol && !alreadyInSuggested && (
+                          <button
+                            className="btn btn-secondary btn-sm"
+                            onClick={async () => {
+                              try {
+                                await client.moveBoardTask(cid, suggestedCol, 'Dashboard');
+                                setMoveNotice(`Moved ${cid} to ${suggestedCol}`);
+                                onRefresh();
+                              } catch (err: any) {
+                                setMoveNotice(`Move failed: ${err.message}`);
+                              }
+                            }}
+                          >
+                            Suggest: move {cid} to {suggestedCol}
+                          </button>
+                        )}
+                      </span>
+                    );
+                  })}
+                  {moveNotice && <span style={{ fontSize: '12px', color: 'var(--color-success)' }}>{moveNotice}</span>}
+                </div>
+              )}
+
+              {threadMessages && (
+                <div style={{ marginBottom: '12px', padding: '10px', borderRadius: 'var(--radius-md)', background: 'var(--bg-secondary)', fontSize: '12px' }}>
+                  <div style={{ fontWeight: 600, marginBottom: '6px' }}>Thread ({threadMessages.length} message(s))</div>
+                  {threadMessages.map((tm) => (
+                    <div key={tm.id} style={{ padding: '4px 0', borderBottom: '1px solid var(--border-subtle)' }}>
+                      <strong>[{tm.id}]</strong> {tm.sender} → {tm.recipientRaw} ({tm.timestamp})
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
                 <div className="form-label" style={{ margin: 0 }}>Message Content</div>

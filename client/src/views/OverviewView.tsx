@@ -119,6 +119,20 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ snapshot, onRefresh 
           <div className="metric-sub">{tasks.failedCount} retryable failures</div>
         </div>
 
+        {/* Stalled Work */}
+        <div className="metric-card">
+          <div className="metric-title">
+            <span>Stalled Messages</span>
+            <AlertCircle size={16} color={(tasks.stalledCount ?? 0) > 0 ? 'var(--color-warning)' : 'var(--color-muted)'} />
+          </div>
+          <div className="metric-value">{tasks.stalledCount ?? 0}</div>
+          <div className="metric-sub">
+            {(tasks.stalledMessages && tasks.stalledMessages.length > 0)
+              ? tasks.stalledMessages.map(s => `${s.messageId} (${s.agentId})`).join(', ')
+              : 'No unclaimed stalled work'}
+          </div>
+        </div>
+
         {/* Mailbox Total */}
         <div className="metric-card">
           <div className="metric-title">

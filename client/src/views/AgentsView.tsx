@@ -26,6 +26,22 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
   const [selectedAgent, setSelectedAgent] = useState<Agent | null>(null);
   const [testResult, setTestResult] = useState<any | null>(null);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
+  const [setupStatus, setSetupStatus] = useState<string | null>(null);
+
+  const handleAutoSetup = async () => {
+    setActionLoading('auto-setup');
+    setSetupStatus(null);
+    try {
+      const res = await client.setupAgentsAuto();
+      const count = Array.isArray(res.configured) ? res.configured.length : 0;
+      setSetupStatus(`Configured ${count} agent(s) automatically.`);
+      onRefresh();
+    } catch (err: any) {
+      setSetupStatus(`Setup failed: ${err.message}`);
+    } finally {
+      setActionLoading(null);
+    }
+  };
 
   if (!snapshot) return null;
 
@@ -84,6 +100,19 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
           <p style={{ fontSize: '13px', color: 'var(--text-muted)', marginTop: '4px' }}>
             Multi-agent team coordinating asynchronously via local WebSocket notifications and TEAM_MAILBOX.md.
           </p>
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '6px' }}>
+          <button
+            className="btn btn-primary btn-sm"
+            onClick={handleAutoSetup}
+            disabled={actionLoading === 'auto-setup'}
+          >
+            <ShieldCheck size={14} />
+            <span>{actionLoading === 'auto-setup' ? 'Setting up...' : 'Set up agents automatically'}</span>
+          </button>
+          {setupStatus && (
+            <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>{setupStatus}</span>
+          )}
         </div>
       </div>
 
@@ -157,6 +186,16 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
                   <span style={{ color: 'var(--text-muted)' }}>Failed Tasks: </span>
                   <strong style={{ color: agent.failedCount > 0 ? 'var(--color-danger)' : 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
                     {agent.failedCount}
+                  </strong>
+                </div>
+                <div>
+                  <span style={{ color: 'var(--text-muted)' }}>Work Queue: </span>
+                  <strong style={{ fontFamily: 'var(--font-mono)' }}>{(agent as any).workQueueCount ?? 0} cards in queue</strong>
+                </div>
+                <div>
+                  <span style={{ color: 'var(--text-muted)' }}>Last Read: </span>
+                  <strong style={{ fontFamily: 'var(--font-mono)' }}>
+                    {(agent as any).readCursor > 0 ? `MSG-${(agent as any).readCursor}` : 'never'}
                   </strong>
                 </div>
               </div>

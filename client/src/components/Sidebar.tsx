@@ -4,6 +4,7 @@ import { SystemSnapshot } from '../types';
 
 export type NavTab = 
   | 'progress'
+  | 'needs-you'
   | 'overview' 
   | 'agents' 
   | 'tasks' 
@@ -25,10 +26,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, onTabChange, snapsh
   const connectedAgentsCount = snapshot?.agents.filter(a => a.connected).length || 0;
   const totalMessagesCount = snapshot?.mailbox.totalMessages || 0;
 
+  const needsYouCount = snapshot?.needsYouCount || 0;
+
   // Monitoring-only navigation. The broker task queue, logs, usage and agent wizard views still exist
   // in the codebase but are not offered here.
   const navItems = [
     { id: 'progress', label: 'Progress', icon: TrendingUp },
+    { id: 'needs-you', label: 'Needs You', icon: Mail, badge: needsYouCount > 0 ? `${needsYouCount}` : undefined },
     { id: 'board', label: 'Board', icon: LayoutGrid, badge: (snapshot?.board?.taskCount || 0) > 0 ? `${snapshot?.board?.taskCount}` : undefined },
     { id: 'mailbox', label: 'Mailbox', icon: Mail, badge: totalMessagesCount ? `${totalMessagesCount}` : undefined },
     { id: 'agents', label: 'AI Agents', icon: Bot, badge: connectedAgentsCount ? `${connectedAgentsCount}` : undefined },

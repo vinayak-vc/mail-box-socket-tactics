@@ -395,6 +395,74 @@ class ControlCenterClient {
     return data.output || 'Message posted';
   }
 
+  public async fetchNeedsYou(): Promise<{ project: string; count: number; items: any[] }> {
+    const res = await fetch(apiUrl('/api/needs-you'), {
+      headers: { 'Authorization': `Bearer ${getAuthToken()}` }
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return res.json();
+  }
+
+  public async fetchBoardMetrics(includeArchived = false): Promise<any> {
+    const res = await fetch(apiUrl(`/api/board/metrics?includeArchived=${includeArchived ? 'true' : 'false'}`), {
+      headers: { 'Authorization': `Bearer ${getAuthToken()}` }
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return res.json();
+  }
+
+  public async fetchDoctor(): Promise<any> {
+    const res = await fetch(apiUrl('/api/doctor'), {
+      headers: { 'Authorization': `Bearer ${getAuthToken()}` }
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
+  public async fetchMailboxThread(messageId: string): Promise<any> {
+    const res = await fetch(apiUrl(`/api/mailbox/thread/${encodeURIComponent(messageId)}`), {
+      headers: { 'Authorization': `Bearer ${getAuthToken()}` }
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
+  public async fetchMailboxByCard(cardId: string): Promise<any> {
+    const res = await fetch(apiUrl(`/api/mailbox/by-card/${encodeURIComponent(cardId)}`), {
+      headers: { 'Authorization': `Bearer ${getAuthToken()}` }
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
+  public async fetchSetupAgents(): Promise<any> {
+    const res = await fetch(apiUrl('/api/setup/agents'), {
+      headers: { 'Authorization': `Bearer ${getAuthToken()}` }
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
+  public async setupAgentsAuto(agent?: string): Promise<any> {
+    const res = await fetch(apiUrl('/api/setup/agents/apply'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${getAuthToken()}`
+      },
+      body: JSON.stringify(agent ? { agent } : {})
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: 'Setup failed' }));
+      throw new Error(err.error || `HTTP ${res.status}`);
+    }
+    return res.json();
+  }
+
   public async serviceControl(action: 'start' | 'stop' | 'restart' | 'status', target: 'all' | 'broker' | 'adapters'): Promise<any> {
     const res = await fetch(apiUrl(`/api/service/control`), {
       method: 'POST',

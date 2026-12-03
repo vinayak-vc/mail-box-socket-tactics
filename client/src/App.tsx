@@ -3,12 +3,14 @@ import { Sidebar, NavTab } from './components/Sidebar';
 import { TopNav } from './components/TopNav';
 import { ProgressView } from './views/ProgressView';
 import { OverviewView } from './views/OverviewView';
+import { NeedsYouView } from './views/NeedsYouView';
 import { AgentsView } from './views/AgentsView';
 import { TaskQueueView } from './views/TaskQueueView';
 import { MailboxView } from './views/MailboxView';
 import { MessageLogsView } from './views/MessageLogsView';
 import { ActivityTimelineView } from './views/ActivityTimelineView';
 import { AiUsageView } from './views/AiUsageView';
+import { SetupResult } from './components/SetupResult';
 import { AddAgentWizard } from './views/AddAgentWizard';
 import { SettingsView } from './views/SettingsView';
 import { KanbanBoardView } from './views/KanbanBoardView';
@@ -21,7 +23,7 @@ export const App: React.FC = () => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const tabParam = params.get('tab') as NavTab;
-      const validTabs: NavTab[] = ['progress', 'overview', 'agents', 'tasks', 'board', 'mailbox', 'logs', 'timeline', 'ai-usage', 'add-agent', 'settings'];
+      const validTabs: NavTab[] = ['progress', 'needs-you', 'overview', 'agents', 'tasks', 'board', 'mailbox', 'logs', 'timeline', 'ai-usage', 'add-agent', 'settings'];
       if (tabParam && validTabs.includes(tabParam)) return tabParam;
       const hash = window.location.hash.replace(/^#/, '') as NavTab;
       if (hash && validTabs.includes(hash)) return hash;
@@ -36,6 +38,22 @@ export const App: React.FC = () => {
   // Selected project ('' = broker default); persisted in localStorage by api.ts
   const [project, setProjectState] = useState<string>(getProject);
   const [showNewProject, setShowNewProject] = useState(false);
+  const [focusCardId, setFocusCardId] = useState<string | null>(null);
+  const [focusMessageId, setFocusMessageId] = useState<string | null>(null);
+  const [setupPrompt, setSetupPrompt] = useState<any | null>(null);
+  const [setupApplying, setSetupApplying] = useState(false);
+  const [setupApplyResult, setSetupApplyResult] = useState<any | null>(null);
+
+  useEffect(() => {
+    client.fetchSetupAgents().then((data) => {
+      if (data && data.needsSetup && data.canApply && Array.isArray(data.unconfigured) && data.unconfigured.length > 0) {
+        const key = `mst_setup_dismissed_${data.unconfigured.map((u: any) => u.key).sort().join(',')}`;
+        if (!localStorage.getItem(key)) {
+          setSetupPrompt({ ...data, dismissKey: key });
+        }
+      }
+    }).catch(() => {});
+  }, []);
 
   const handleProjectChange = useCallback((projectId: string) => {
     setSnapshot(null); // never show one project's data under another project's name
@@ -94,6 +112,8 @@ export const App: React.FC = () => {
     switch (activeTab) {
       case 'progress':
         return <ProgressView />;
+      case 'needs-you':
+        return <NeedsYouView projectId={snapshot?.project?.id || 'default'} onRefresh={refreshSnapshot} />;
       case 'overview':
         return <OverviewView snapshot={snapshot} onRefresh={refreshSnapshot} />;
       case 'agents':
@@ -101,9 +121,25 @@ export const App: React.FC = () => {
       case 'tasks':
         return <TaskQueueView snapshot={snapshot} onRefresh={refreshSnapshot} />;
       case 'board':
-        return <KanbanBoardView snapshot={snapshot} onRefresh={refreshSnapshot} />;
+        return (
+          <KanbanBoardView
+            snapshot={snapshot}
+            onRefresh={refreshSnapshot}
+            focusCardId={focusCardId}
+            onClearFocusCard={() => setFocusCardId(null)}
+            onOpenMessage={(msgId) => { setFocusMessageId(msgId); setActiveTab('mailbox'); }}
+          />
+        );
       case 'mailbox':
-        return <MailboxView snapshot={snapshot} onRefresh={refreshSnapshot} />;
+        return (
+          <MailboxView
+            snapshot={snapshot}
+            onRefresh={refreshSnapshot}
+            focusMessageId={focusMessageId}
+            onClearFocusMessage={() => setFocusMessageId(null)}
+            onOpenCard={(cardId) => { setFocusCardId(cardId); setActiveTab('board'); }}
+          />
+        );
       case 'logs':
         return <MessageLogsView snapshot={snapshot} />;
       case 'timeline':
@@ -165,6 +201,46 @@ export const App: React.FC = () => {
           onClose={() => { setShowNewProject(false); refreshSnapshot(); }}
           onCreated={(p) => handleProjectChange(p.id)}
         />
+      )}
+      {setupPrompt && !showNewProject && (
+        <div className="modal-backdrop" style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '16px' }}>
+          <div className="panel" style={{ maxWidth: '460px', width: '100%', padding: '20px' }}>
+            <h3 style={{ marginTop: 0 }}>Set up agents automatically?</h3>
+            <p style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>
+              Unconfigured AI coding apps detected: {(setupPrompt.unconfigured || []).map((u: any) => u.label).join(', ')}.
+            </p>
+            <SetupResult result={setupApplyResult} />
+            <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end' }}>
+              <button
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  localStorage.setItem(setupPrompt.dismissKey, '1');
+                  setSetupPrompt(null);
+                }}
+              >
+                {setupApplyResult ? 'Close' : 'Not now'}
+              </button>
+              {!setupApplyResult && (
+                <button
+                  className="btn btn-primary btn-sm"
+                  disabled={setupApplying}
+                  onClick={async () => {
+                    setSetupApplying(true);
+                    try {
+                      const res = await client.setupAgentsAuto();
+                      setSetupApplyResult(res);
+                      refreshSnapshot();
+                    } finally {
+                      setSetupApplying(false);
+                    }
+                  }}
+                >
+                  {setupApplying ? 'Setting up...' : 'Set up now'}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

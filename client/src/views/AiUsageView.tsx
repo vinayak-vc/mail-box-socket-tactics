@@ -46,6 +46,20 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ snapshot, onRefresh })
     return `${min}m ${remSec}s`;
   };
 
+  if (!usage || usage.aggregated.totalTasks === 0) {
+    return (
+      <div className="panel" style={{ padding: '24px', textAlign: 'center' }}>
+        <h2 style={{ marginTop: 0 }}>AI Usage &amp; Quota Monitor</h2>
+        <p style={{ opacity: 0.75, marginBottom: '12px' }}>
+          No AI usage data has been recorded yet across MailSocket. Metrics appear once tasks are executed through the broker.
+        </p>
+        <button className="btn btn-secondary" onClick={handleManualRefresh} disabled={refreshing}>
+          {refreshing ? 'Refreshing...' : 'Refresh'}
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className="content-view" style={{ paddingBottom: '60px' }}>
       <div className="section-header" style={{ marginBottom: '20px' }}>
@@ -84,17 +98,25 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ snapshot, onRefresh })
             <span>Total Compute Time</span>
             <Clock size={16} color="var(--color-success)" />
           </div>
-          <div className="metric-value">{formatDuration(usage?.aggregated.totalComputeDurationMs ?? 0)}</div>
+          <div className="metric-value">
+            {(usage?.aggregated.totalComputeDurationMs ?? 0) > 0
+              ? formatDuration(usage?.aggregated.totalComputeDurationMs ?? 0)
+              : '—'}
+          </div>
           <div className="metric-sub">Execution duration recorded by broker</div>
         </div>
 
         <div className="metric-card" style={{ height: '115px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
           <div className="metric-title">
-            <span>Estimated Token Volume</span>
+            <span>Token Volume</span>
             <Zap size={16} color="var(--color-warning)" />
           </div>
-          <div className="metric-value">{(usage?.aggregated.totalEstimatedTokens ?? 0).toLocaleString()}</div>
-          <div className="metric-sub">Estimated task payload tokens</div>
+          <div className="metric-value">
+            {(usage?.aggregated.totalEstimatedTokens ?? 0) > 0
+              ? (usage?.aggregated.totalEstimatedTokens ?? 0).toLocaleString()
+              : 'Not measured'}
+          </div>
+          <div className="metric-sub">Only shown when a token source exists</div>
         </div>
 
         <div className="metric-card" style={{ height: '115px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
@@ -257,7 +279,9 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ snapshot, onRefresh })
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid rgba(255,255,255,0.06)', paddingBottom: '6px' }}>
                       <span style={{ color: 'var(--text-muted)' }}>Compute Duration:</span>
-                      <strong style={{ fontFamily: 'var(--font-mono)', color: '#fff' }}>{formatDuration(agentQuota.taskMetrics.totalComputeMs)}</strong>
+                      <strong style={{ fontFamily: 'var(--font-mono)', color: '#fff' }}>
+                        {agentQuota.taskMetrics.totalComputeMs > 0 ? formatDuration(agentQuota.taskMetrics.totalComputeMs) : '—'}
+                      </strong>
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                       <span style={{ color: 'var(--text-muted)' }}>Last Active:</span>
