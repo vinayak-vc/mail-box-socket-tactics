@@ -187,15 +187,54 @@ function parseMailboxMessages(text, options = {}) {
     // Validate minimum required fields
     const isMalformed = !current.party || isNaN(current.number) || !current.sender || !current.recipientRaw;
 
+    const trimmedFull = fullText.trim();
     messages.push({
       ...current,
-      fullText: fullText.trim(),
+      fullText: trimmedFull,
       body: body,
-      isMalformed: Boolean(isMalformed)
+      isMalformed: Boolean(isMalformed),
+      references: extractReferences(`${current.headerLine || ''} ${body}`)
     });
   }
 
   return messages;
+}
+
+function extractReferences(text) {
+  const src = String(text || '');
+  const replyToIds = [];
+  const cardIds = [];
+  const seenReply = new Set();
+  const seenCard = new Set();
+
+  for (const m of src.matchAll(/\bRe:\s*(MSG-\d+|[CXAH]-\d+)\b/gi)) {
+    const id = m[1].toUpperCase();
+    if (!seenReply.has(id)) {
+      seenReply.add(id);
+      replyToIds.push(id);
+    }
+  }
+  for (const m of src.matchAll(/\b(BT-\d+)\b/gi)) {
+    const id = m[1].toUpperCase();
+    if (!seenCard.has(id)) {
+      seenCard.add(id);
+      cardIds.push(id);
+    }
+  }
+  return { replyToIds, cardIds };
+}
+
+function normalizeMessageIdKey(id) {
+  const m = String(id || '').trim().toUpperCase().match(/^(MSG|[CXAH])-0*(\d+)$/);
+  return m ? `${m[1]}-${m[2]}` : String(id || '').trim().toUpperCase();
+}
+
+function isReplyTo(msg, rootId) {
+  const targetKey = normalizeMessageIdKey(rootId);
+  const refs = (msg && msg.references && Array.isArray(msg.references.replyToIds))
+    ? msg.references.replyToIds
+    : extractReferences(`${msg?.headerLine || ''} ${msg?.body || ''}`).replyToIds;
+  return refs.some(r => normalizeMessageIdKey(r) === targetKey);
 }
 
 module.exports = {
@@ -207,5 +246,7 @@ module.exports = {
   isRecipientMatch,
   normalizeAgentId,
   getPartyCode,
-  parseMailboxMessages
+  parseMailboxMessages,
+  extractReferences,
+  isReplyTo
 };

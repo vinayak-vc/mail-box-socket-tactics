@@ -8,6 +8,7 @@
 const fs = require('fs');
 const path = require('path');
 const { loadMergedConfig } = require('../config/ConfigLoader');
+const { writeJsonAtomicSync } = require('../domain/FileLock');
 
 class AgentRegistry {
   constructor(options = {}) {
@@ -142,10 +143,10 @@ class AgentRegistry {
       fs.mkdirSync(dir, { recursive: true });
     }
 
-    const tmpPath = `${this.registryPath}.tmp.${Date.now()}`;
-    const payload = JSON.stringify(Array.from(this.agents.values()), null, 2);
-    fs.writeFileSync(tmpPath, payload, 'utf8');
-    fs.renameSync(tmpPath, this.registryPath);
+    // Several MCP server processes (one per agent app) can start at the same moment and all seed or
+    // save this file. A per-process temp name plus a rename that retries on Windows EPERM/EBUSY
+    // keeps them from failing each other (a plain Date.now() temp name could even collide).
+    writeJsonAtomicSync(this.registryPath, Array.from(this.agents.values()));
   }
 
   getAll() {

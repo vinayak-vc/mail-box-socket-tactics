@@ -104,6 +104,7 @@ class MailboxWatcher extends EventEmitter {
       if (!text) return [];
 
       const messages = parseMailboxMessages(text, { format: this.headerFormat });
+      this.emit('scan', { messages, mailboxPath: this.mailboxPath, project: this.projectId });
       const newMessages = [];
 
       for (const msg of messages) {
@@ -130,6 +131,9 @@ class MailboxWatcher extends EventEmitter {
           mailboxPath: this.mailboxPath,
           project: this.projectId,
           headerLine: msg.headerLine,
+          status: msg.status,
+          references: msg.references,
+          body: msg.body,
           isMalformed: msg.isMalformed
         });
       }

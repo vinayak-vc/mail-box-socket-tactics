@@ -24,6 +24,9 @@ class StateStore {
     this.lockTimeoutMs = options.lockTimeoutMs || 10000;
     this._tasks = new Map(); // messageId -> TaskState (copy of the file; use the `tasks` getter)
     this._deadLetters = new Map(); // messageId -> DeadLetterRecord
+    this._readCursors = new Map(); // normalizedAgentId -> lastReadNumber
+    this._mailboxChecksums = null; // Map<messageId, sha256> or null if uninitialized
+    this._integrityAlerts = new Map(); // alertKey -> IntegrityAlert
     this._fileSig = null; // size:mtime of the file when last read, to detect other processes' writes
 
     const dir = path.dirname(this.statePath);
@@ -74,6 +77,9 @@ class StateStore {
     }
     const tasks = new Map();
     const deadLetters = new Map();
+    const readCursors = new Map();
+    let mailboxChecksums = null;
+    const integrityAlerts = new Map();
     if (raw && raw.trim()) {
       try {
         const data = JSON.parse(raw);
@@ -85,6 +91,17 @@ class StateStore {
           if (this.projectId && !dl.project) dl.project = this.projectId;
           deadLetters.set(id, dl);
         }
+        for (const [agent, num] of Object.entries(data.readCursors || {})) {
+          if (typeof num === 'number' && Number.isFinite(num)) {
+            readCursors.set(String(agent).toLowerCase(), num);
+          }
+        }
+        if (data.mailboxChecksums && typeof data.mailboxChecksums === 'object') {
+          mailboxChecksums = new Map(Object.entries(data.mailboxChecksums));
+        }
+        for (const [k, v] of Object.entries(data.integrityAlerts || {})) {
+          integrityAlerts.set(k, v);
+        }
       } catch (err) {
         const aside = `${this.statePath}.corrupt-${Date.now()}`;
         try { fs.renameSync(this.statePath, aside); } catch (_) {}
@@ -93,6 +110,9 @@ class StateStore {
     }
     this._tasks = tasks;
     this._deadLetters = deadLetters;
+    this._readCursors = readCursors;
+    this._mailboxChecksums = mailboxChecksums;
+    this._integrityAlerts = integrityAlerts;
     this._fileSig = this._signature();
   }
 
@@ -110,7 +130,10 @@ class StateStore {
       version: 1,
       lastUpdated: new Date().toISOString(),
       tasks: Object.fromEntries(this._tasks),
-      deadLetters: Object.fromEntries(this._deadLetters)
+      deadLetters: Object.fromEntries(this._deadLetters),
+      readCursors: Object.fromEntries(this._readCursors),
+      mailboxChecksums: this._mailboxChecksums ? Object.fromEntries(this._mailboxChecksums) : null,
+      integrityAlerts: Object.fromEntries(this._integrityAlerts)
     });
     this._fileSig = this._signature();
   }
@@ -221,6 +244,15 @@ class StateStore {
       t.leaseExpiresAt = now + leaseMs;
       t.lastAttemptAt = new Date().toISOString();
       t.attemptCount++;
+      if (t.recipientStates && typeof t.recipientStates === 'object') {
+        const wLower = String(workerId || '').toLowerCase();
+        for (const [agentKey, rs] of Object.entries(t.recipientStates)) {
+          if (!wLower || wLower === agentKey.toLowerCase() || wLower.startsWith(agentKey.toLowerCase() + '-')) {
+            if (!rs.claimedAt) rs.claimedAt = now;
+            rs.stalledAt = null;
+          }
+        }
+      }
       return true;
     });
   }
@@ -353,6 +385,170 @@ class StateStore {
         }
       }
       return reconciledCount > 0 ? reconciledCount : { __noWrite: true, value: 0 };
+    });
+  }
+
+  _ensureRecipientState(t, agentId) {
+    if (!t.recipientStates || typeof t.recipientStates !== 'object') {
+      t.recipientStates = {};
+    }
+    const key = String(agentId);
+    if (!t.recipientStates[key]) {
+      t.recipientStates[key] = {
+        deliveredAt: null,
+        readAt: null,
+        claimedAt: null,
+        repliedAt: null,
+        stalledAt: null,
+        renotifiedAt: null,
+        emailedOwnerAt: null
+      };
+    }
+    return t.recipientStates[key];
+  }
+
+  recordDelivery(messageId, agentId, nowMs = Date.now()) {
+    return this.updateTask(messageId, (t) => {
+      const rs = this._ensureRecipientState(t, agentId);
+      if (!rs.deliveredAt) rs.deliveredAt = nowMs;
+    });
+  }
+
+  recordRead(messageId, agentId, nowMs = Date.now()) {
+    return this.updateTask(messageId, (t) => {
+      const rs = this._ensureRecipientState(t, agentId);
+      if (!rs.readAt) rs.readAt = nowMs;
+    });
+  }
+
+  recordClaim(messageId, agentId, nowMs = Date.now()) {
+    return this.updateTask(messageId, (t) => {
+      const rs = this._ensureRecipientState(t, agentId);
+      if (!rs.claimedAt) rs.claimedAt = nowMs;
+      rs.stalledAt = null;
+    });
+  }
+
+  recordReply(messageId, agentId, nowMs = Date.now()) {
+    return this.updateTask(messageId, (t) => {
+      const rs = this._ensureRecipientState(t, agentId);
+      if (!rs.repliedAt) rs.repliedAt = nowMs;
+      rs.stalledAt = null;
+    });
+  }
+
+  markStalled(messageId, agentId, nowMs = Date.now()) {
+    return this.updateTask(messageId, (t) => {
+      const rs = this._ensureRecipientState(t, agentId);
+      if (!rs.stalledAt) rs.stalledAt = nowMs;
+    });
+  }
+
+  getReadCursor(agentId) {
+    this._refreshIfChanged();
+    const key = String(agentId || '').toLowerCase();
+    return this._readCursors.get(key) || 0;
+  }
+
+  setReadCursor(agentId, number) {
+    const key = String(agentId || '').toLowerCase();
+    const num = Number(number) || 0;
+    return this._mutate(() => {
+      const prev = this._readCursors.get(key) || 0;
+      if (num <= prev) return { __noWrite: true, value: prev };
+      this._readCursors.set(key, num);
+      return num;
+    });
+  }
+
+  /**
+   * Atomically hands out unread message numbers: under the file lock it re-reads this agent's
+   * cursor, keeps only the candidate numbers above it, advances the cursor to the highest one
+   * handed out and returns those numbers. Two processes calling at the same moment therefore
+   * never receive the same number (a separate get + set would let both read the old cursor).
+   * Pass at most the number of messages you will actually return: everything up to the highest
+   * number handed out counts as read.
+   */
+  claimUnreadNumbers(agentId, candidateNumbers) {
+    const key = String(agentId || '').toLowerCase();
+    const sorted = [...new Set((candidateNumbers || []).map(n => Number(n) || 0).filter(n => n > 0))].sort((a, b) => a - b);
+    return this._mutate(() => {
+      const cursor = this._readCursors.get(key) || 0;
+      const fresh = sorted.filter(n => n > cursor);
+      if (fresh.length === 0) return { __noWrite: true, value: [] };
+      this._readCursors.set(key, fresh[fresh.length - 1]);
+      return fresh;
+    });
+  }
+
+  appendTaskHistory(messageId, entry, maxEntries = 50) {
+    return this.updateTask(messageId, (t) => {
+      if (!Array.isArray(t.history)) t.history = [];
+      t.history.push(entry);
+      if (t.history.length > maxEntries) {
+        t.history = t.history.slice(-maxEntries);
+      }
+    });
+  }
+
+  getTaskHistory(messageId) {
+    const t = this.getTask(messageId);
+    return t && Array.isArray(t.history) ? t.history : [];
+  }
+
+  getStalledTasks() {
+    const stalled = [];
+    for (const [id, t] of this.tasks.entries()) {
+      if (!t.recipientStates) continue;
+      for (const [agentId, rs] of Object.entries(t.recipientStates)) {
+        if (rs.stalledAt && !rs.claimedAt && !rs.repliedAt) {
+          stalled.push({
+            messageId: id,
+            project: t.project || this.projectId || null,
+            agentId,
+            sender: t.sender || '',
+            recipient: t.recipient || '',
+            deliveredAt: rs.deliveredAt,
+            stalledAt: rs.stalledAt
+          });
+        }
+      }
+    }
+    return stalled;
+  }
+
+  getMailboxChecksums() {
+    this._refreshIfChanged();
+    return this._mailboxChecksums ? new Map(this._mailboxChecksums) : null;
+  }
+
+  setMailboxChecksums(checksumMap) {
+    return this._mutate(() => {
+      this._mailboxChecksums = new Map(checksumMap);
+    });
+  }
+
+  getIntegrityAlerts() {
+    this._refreshIfChanged();
+    return Array.from(this._integrityAlerts.values());
+  }
+
+  addIntegrityAlert(key, alert) {
+    let added = false;
+    this._mutate(() => {
+      if (this._integrityAlerts.has(key)) return { write: false };
+      this._integrityAlerts.set(key, alert);
+      added = true;
+      return true;
+    });
+    return added;
+  }
+
+  clearIntegrityAlerts() {
+    return this._mutate(() => {
+      if (this._integrityAlerts.size === 0) return { write: false };
+      this._integrityAlerts.clear();
+      return true;
     });
   }
 }
