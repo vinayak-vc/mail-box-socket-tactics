@@ -24,6 +24,11 @@ const ActivityLogger = require('./ActivityLogger');
 const ServiceController = require('./ServiceController');
 const PromptGenerator = require('./PromptGenerator');
 const ProjectCreator = require('../config/ProjectCreator');
+const LoopDetector = require('../domain/LoopDetector');
+const { computeMessageChecksum, detectIntegrityViolations } = require('../domain/MailboxIntegrity');
+const { computeFlowMetrics } = require('../domain/FlowMetricsService');
+const { backupProject } = require('../ops/BackupManager');
+const { runDoctor } = require('../ops/Doctor');
 const { readJsonFile, LOCAL_CONFIG_PATH } = require('../config/ConfigLoader');
 const AgentConfigInstaller = require('../setup/AgentConfigInstaller');
 const { normalizeProjects, LEGACY_PROJECT_ID, findProjectByMailboxPath } = require('../config/ProjectConfig');
@@ -42,11 +47,32 @@ class EventBroker {
     this.port = config.port || 8765;
     this.httpPort = config.httpPort || 8766;
     this.authToken = config.authToken || 'mailbox-socket-secret-token';
+    this.agentTokens = new Map();
+    const rawAgentTokens = config.agentTokens || {
+      Claude: process.env.MAILBOX_TOKEN_CLAUDE,
+      Codex: process.env.MAILBOX_TOKEN_CODEX,
+      Antigravity: process.env.MAILBOX_TOKEN_ANTIGRAVITY
+    };
+    for (const [agent, tok] of Object.entries(rawAgentTokens)) {
+      if (tok && String(tok).trim()) {
+        this.agentTokens.set(String(agent).toLowerCase(), String(tok).trim());
+      }
+    }
     this.heartbeatIntervalMs = config.heartbeatIntervalMs || 15000;
     this.clientTimeoutMs = config.clientTimeoutMs || 35000;
     this.leaseTimeoutMs = config.leaseTimeoutMs || 120000;
     this.maxRetries = config.maxRetries !== undefined ? config.maxRetries : 3;
     this.backoffInitialMs = config.backoffInitialMs || 2000;
+    this.now = typeof config.now === 'function' ? config.now : () => Date.now();
+    this.stalledThresholdMs = (config.stalledThresholdMinutes !== undefined ? config.stalledThresholdMinutes : 15) * 60 * 1000;
+    this.stalledRenotifyAgent = Boolean(config.stalledRenotifyAgent);
+    this.stalledEmailOwner = Boolean(config.stalledEmailOwner);
+    this.stalledCheckIntervalMs = config.stalledCheckIntervalMs || 60000;
+    this.backupConfig = config.backup || {};
+    this.backupIntervalMs = config.backupIntervalMs || null;
+    this.rootDir = config.rootDir || null;
+    this.stalledTimer = null;
+    this.backupTimer = null;
 
     this.wss = null;
     this.httpServer = null;
@@ -79,6 +105,7 @@ class EventBroker {
     // (overridable so tests never touch this machine's real config/local.json or data/)
     this.localConfigPath = config.localConfigPath || LOCAL_CONFIG_PATH;
     this.projectsRoot = config.projectsRoot || undefined;
+    this.agentSetup = config.agentSetup || null;
 
     // ─── Projects ───────────────────────────────────────────────
     // Each project has its own mailbox watcher, StateStore, board and progress reader.
@@ -151,6 +178,12 @@ class EventBroker {
     this.distPath = path.resolve(__dirname, '../../client/dist');
     // Dashboard build progress, shown on the placeholder page while client/dist is missing (see ClientBuilder)
     this.clientBuild = { state: 'unknown', message: '' };
+    // Tracks which agents have already been logged as dispatched per (project, messageId)
+    this.dispatchedAgents = new Map();
+    this.loopDetector = new LoopDetector({
+      threshold: config.loopThreshold,
+      windowMs: config.loopWindowMs
+    });
   }
 
   /**
@@ -209,6 +242,10 @@ class EventBroker {
     if (ctx.watcher) {
       ctx.watcher.on('new_message', (msg) => {
         this.publishMessage(msg, ctx);
+      });
+
+      ctx.watcher.on('scan', ({ messages }) => {
+        this._handleIntegrityScan(ctx, messages);
       });
 
       // Usually a hand-edited mailbox: the duplicate heading is not dispatched to anyone
@@ -414,6 +451,9 @@ class EventBroker {
         try {
           await ctx.watcher.initBaseline();
           ctx.watcher.start();
+          if (ctx.stateStore && !ctx.stateStore.getMailboxChecksums()) {
+            this._rebaselineIntegrity(ctx);
+          }
           console.log(`[EventBroker] Watching project '${ctx.id}' mailbox: ${ctx.def.mailboxPath}`);
         } catch (err) {
           if (ctx.isDefault) throw err;
@@ -458,6 +498,14 @@ class EventBroker {
 
     // 5. Start Heartbeat Timer
     this.heartbeatTimer = setInterval(() => this.runHeartbeat(), this.heartbeatIntervalMs);
+    this.stalledTimer = setInterval(() => this.checkStalledMessages(), this.stalledCheckIntervalMs);
+    if (this.stalledTimer.unref) this.stalledTimer.unref();
+    const backupEnabled = this.backupConfig.enabled !== false;
+    if (backupEnabled) {
+      const intervalMs = this.backupIntervalMs || ((this.backupConfig.intervalHours || 24) * 60 * 60 * 1000);
+      this.backupTimer = setInterval(() => this.runScheduledBackups(), intervalMs);
+      if (this.backupTimer.unref) this.backupTimer.unref();
+    }
 
     this.logger.log({
       level: 'INFO',
@@ -566,8 +614,12 @@ class EventBroker {
         return ws.terminate();
       }
 
-      // Validate Auth Request
-      if (!msg.token || msg.token !== this.authToken) {
+      // Validate Auth Request (per-agent token when configured, otherwise shared token)
+      const claimedNorm = msg.agentId ? String(normalizeAgentId(msg.agentId) || msg.agentId).toLowerCase() : '';
+      const expectedAgentToken = claimedNorm ? this.agentTokens.get(claimedNorm) : null;
+      const isAgentTokenValid = Boolean(expectedAgentToken && msg.token && this._tokensEqual(msg.token, expectedAgentToken));
+      const isSharedToken = Boolean(!expectedAgentToken && msg.token && this._tokensEqual(msg.token, this.authToken));
+      if (!isSharedToken && !isAgentTokenValid) {
         this.metrics.authFailures++;
         console.warn(`[EventBroker] Authentication failure: invalid token provided for agent '${msg.agentId || 'unknown'}'`);
         ws.send(JSON.stringify({
@@ -839,12 +891,67 @@ class EventBroker {
     }
   }
 
+  _isBroadcastOrOwner(recipientStr) {
+    const r = String(recipientStr || '').trim().toLowerCase();
+    return !r || r === 'all' || r === 'owner' || r === 'h' || r === 'human';
+  }
+
   /**
-   * Publishes message notification strictly to intended recipients
+   * Scans open/pending tasks across projects for unclaimed messages past stalledThresholdMs.
    */
-  publishMessage(msg, projectCtx = null) {
+  checkStalledMessages(projectCtx = null) {
+    const targets = projectCtx ? [projectCtx] : Array.from(this.projects.values());
+    const nowMs = this.now();
+    const newlyStalled = [];
+
+    for (const ctx of targets) {
+      const store = ctx.stateStore;
+      for (const [id, t] of store.tasks.entries()) {
+        if (t.status !== PROCESSING_STATUS.PENDING) continue;
+        if (this._isBroadcastOrOwner(t.recipient)) continue;
+        if (!t.recipientStates) continue;
+
+        for (const [agentId, rs] of Object.entries(t.recipientStates)) {
+          if (rs.deliveredAt && !rs.claimedAt && !rs.repliedAt && !rs.stalledAt) {
+            if (nowMs - rs.deliveredAt >= this.stalledThresholdMs) {
+              store.markStalled(id, agentId, nowMs);
+              newlyStalled.push({ project: ctx.id, messageId: id, agentId });
+              this.logger.log({
+                level: 'WARN',
+                type: 'STALLED_MESSAGE',
+                agentId,
+                messageId: id,
+                project: ctx.id,
+                summary: `Message ${id} delivered to ${agentId} has been unclaimed for ${Math.round((nowMs - rs.deliveredAt) / 60000)}m`
+              });
+              if (this.stalledRenotifyAgent) {
+                this.publishMessage({ messageId: id, sender: t.sender, recipientRaw: agentId }, ctx, { redispatch: true });
+              }
+              if (this.stalledEmailOwner && this.emailService && typeof this.emailService.sendOwnerNotification === 'function') {
+                this.emailService.sendOwnerNotification({
+                  subject: `[MailSocket] Stalled message ${id} (${ctx.name})`,
+                  message: `Message ${id} addressed to ${agentId} in project ${ctx.name} has not been claimed or acknowledged.`,
+                  urgency: 'normal',
+                  taskReference: id
+                }).catch(() => {});
+              }
+            }
+          }
+        }
+      }
+    }
+    return newlyStalled;
+  }
+
+  /**
+   * Publishes message notification strictly to intended recipients.
+   * Deduplicates delivery per (project, messageId, socket) and logging per
+   * (project, messageId, agent) unless `options.redispatch` or `msg._isRetry` is set.
+   */
+  publishMessage(msg, projectCtx = null, options = {}) {
     const messageId = msg.messageId || msg.id;
     if (!messageId) return 0;
+    const redispatch = Boolean(options.redispatch || msg._isRetry);
 
     // Resolve the owning project (explicit context > msg.project > default project)
     let ctx = projectCtx;
@@ -883,6 +990,41 @@ class EventBroker {
 
     const recipientStr = msg.recipientRaw || msg.recipient || '';
 
+    if (!redispatch && !this._isBroadcastOrOwner(recipientStr)) {
+      if (this.loopDetector.isPaused(ctx.id, msg.sender, recipientStr)) {
+        this.loopDetector.holdMessage(ctx.id, msg.sender, recipientStr, msg);
+        this.logger.log({
+          level: 'WARN',
+          type: 'MESSAGE_HELD',
+          project: ctx.id,
+          messageId,
+          agentId: msg.sender,
+          summary: `Message ${messageId} held while ${msg.sender}<->${recipientStr} is paused for loop protection`
+        });
+        return 0;
+      }
+      const loopRes = this.loopDetector.recordAndCheck({
+        project: ctx.id,
+        sender: msg.sender,
+        recipient: recipientStr,
+        status: msg.status,
+        timestampMs: this.now(),
+        threshold: ctx.def && ctx.def.loop && ctx.def.loop.threshold,
+        windowMs: ctx.def && ctx.def.loop && ctx.def.loop.windowMs
+      });
+      if (loopRes.loopDetected) {
+        this.logger.log({
+          level: 'WARN',
+          type: 'LOOP_SUSPECTED',
+          project: ctx.id,
+          messageId,
+          agentId: msg.sender,
+          summary: `Loop suspected between ${msg.sender} and ${recipientStr} (${loopRes.count} consecutive messages); auto-dispatch paused`
+        });
+        return 0;
+      }
+    }
+
     this.logger.log({
       level: 'INFO',
       type: 'MAILBOX_MESSAGE',
@@ -893,8 +1035,50 @@ class EventBroker {
     });
 
     let deliveredCount = 0;
+    const dispatchKey = `${ctx.id}:${messageId}`;
+    const loggedThisCall = new Set();
+    let sentAgents = this.dispatchedAgents.get(dispatchKey);
+    if (!sentAgents) {
+      if (this.dispatchedAgents.size >= 2000) {
+        const oldestKey = this.dispatchedAgents.keys().next().value;
+        this.dispatchedAgents.delete(oldestKey);
+      }
+      sentAgents = new Set();
+      this.dispatchedAgents.set(dispatchKey, sentAgents);
+    }
     // Tel-format senders are party codes ('C'), so compare canonical ids
     const senderNorm = msg.sender ? String(normalizeAgentId(msg.sender)).toLowerCase() : null;
+
+    if (!this._isBroadcastOrOwner(recipientStr)) {
+      for (const part of String(recipientStr).split(/[,/&]+/)) {
+        const trimmed = part.trim();
+        if (!trimmed || this._isBroadcastOrOwner(trimmed)) continue;
+        const targetAgent = normalizeAgentId(trimmed);
+        if (targetAgent && (!senderNorm || targetAgent.toLowerCase() !== senderNorm)) {
+          store.recordDelivery(messageId, targetAgent, this.now());
+        }
+      }
+    }
+
+    // Clear stalls when an agent posts a mailbox reply (Re: <id> or ACK/IN_PROGRESS/REVIEW/DONE/ACCEPTED back to sender)
+    if (msg.sender) {
+      const replyAgent = normalizeAgentId(msg.sender);
+      const replyStatuses = new Set(['ACK', 'IN_PROGRESS', 'REVIEW', 'DONE', 'ACCEPTED']);
+      const isReplyStatus = replyStatuses.has(String(msg.status || '').toUpperCase());
+      const replyIds = (msg.references && Array.isArray(msg.references.replyToIds)) ? msg.references.replyToIds : [];
+      for (const rid of replyIds) {
+        store.recordReply(rid, replyAgent, this.now());
+      }
+      if (isReplyStatus) {
+        for (const [tid, t] of store.tasks.entries()) {
+          if (t.recipientStates && t.recipientStates[replyAgent] && !t.recipientStates[replyAgent].repliedAt) {
+            if (isRecipientMatch(t.sender, recipientStr)) {
+              store.recordReply(tid, replyAgent, this.now());
+            }
+          }
+        }
+      }
+    }
 
     for (const [ws, state] of this.clients.entries()) {
       if (!state.authenticated) continue;
@@ -918,6 +1102,13 @@ class EventBroker {
       const isMatch = isRecipientMatch(state.agentId, recipientStr);
 
       if (isMatch) {
+        if (!state.deliveredMessages) {
+          state.deliveredMessages = new Set();
+        }
+        if (!redispatch && state.deliveredMessages.has(dispatchKey)) {
+          continue;
+        }
+
         const payload = {
           type: EVENT_TYPES.MAILBOX_MESSAGE_NOTIFY,
           messageId: messageId,
@@ -933,18 +1124,31 @@ class EventBroker {
 
         try {
           ws.send(JSON.stringify(payload));
+          if (state.deliveredMessages.size >= 2000) {
+            const oldestDelivered = state.deliveredMessages.keys().next().value;
+            state.deliveredMessages.delete(oldestDelivered);
+          }
+          state.deliveredMessages.add(dispatchKey);
+          if (!this._isBroadcastOrOwner(recipientStr)) {
+            store.recordDelivery(messageId, state.agentId, this.now());
+          }
           deliveredCount++;
-          this.metrics.notificationsSent++;
-          console.log(`[EventBroker] [${ctx.id}] Dispatched notification ${messageId} to ${state.agentId}`);
+          const agentKey = String(state.agentId).toLowerCase();
+          if (!loggedThisCall.has(agentKey) && (redispatch || !sentAgents.has(agentKey))) {
+            loggedThisCall.add(agentKey);
+            sentAgents.add(agentKey);
+            this.metrics.notificationsSent++;
+            console.log(`[EventBroker] [${ctx.id}] Dispatched notification ${messageId} to ${state.agentId}`);
 
-          this.logger.log({
-            level: 'INFO',
-            type: 'NOTIFICATION_DISPATCHED',
-            agentId: state.agentId,
-            messageId,
-            project: ctx.id,
-            summary: `Dispatched notification ${messageId} to ${state.agentId}`
-          });
+            this.logger.log({
+              level: 'INFO',
+              type: 'NOTIFICATION_DISPATCHED',
+              agentId: state.agentId,
+              messageId,
+              project: ctx.id,
+              summary: `Dispatched notification ${messageId} to ${state.agentId}`
+            });
+          }
         } catch (err) {
           console.error(`[EventBroker] Error sending notification to ${state.agentId}: ${err.message}`);
         }
@@ -977,6 +1181,9 @@ class EventBroker {
 
     if (status === PROCESSING_STATUS.COMPLETED) {
       store.markCompleted(messageId, workerId, evidence);
+      store.recordReply(messageId, agentId, this.now());
+      const t = store.getTask(messageId);
+      if (t && this.loopDetector) this.loopDetector.resume(ctx.id, t.sender, agentId);
       if (telem) {
         telem.status = 'idle';
         telem.currentTaskId = null;
@@ -993,6 +1200,7 @@ class EventBroker {
       });
     } else if (status === PROCESSING_STATUS.CLAIMED || status === PROCESSING_STATUS.LEASE_ACQUIRED) {
       store.claimTask(messageId, workerId, this.leaseTimeoutMs);
+      store.recordClaim(messageId, agentId, this.now());
       if (telem) {
         telem.status = 'working';
         telem.currentTaskId = messageId;
@@ -1009,6 +1217,7 @@ class EventBroker {
       });
     } else if (status === PROCESSING_STATUS.RUNNING) {
       store.markRunning(messageId, workerId);
+      store.recordReply(messageId, agentId, this.now());
       if (telem) {
         telem.status = 'working';
       }
@@ -1175,7 +1384,21 @@ class EventBroker {
       return false;
     }
     const host = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
-    return host === '127.0.0.1' || host === 'localhost' || host === '[::1]';
+    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]') {
+      return false;
+    }
+    const origin = req.headers.origin;
+    if (origin !== undefined) {
+      try {
+        const originHost = new URL(origin).hostname.toLowerCase();
+        if (originHost !== '127.0.0.1' && originHost !== 'localhost' && originHost !== '[::1]') {
+          return false;
+        }
+      } catch (_) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /**
@@ -1255,8 +1478,19 @@ class EventBroker {
   handleHttpRequest(req, res) {
     const url = new URL(req.url, `http://${this.host}:${this.httpPort}`);
 
-    // CORS headers for Vite dev server support
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    // CORS headers: open for /health, local-origin reflection for API routes
+    const reqOrigin = req.headers.origin;
+    if (url.pathname === '/health') {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    } else if (reqOrigin) {
+      try {
+        const originHost = new URL(reqOrigin).hostname.toLowerCase();
+        if (originHost === '127.0.0.1' || originHost === 'localhost' || originHost === '[::1]') {
+          res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+          res.setHeader('Vary', 'Origin');
+        }
+      } catch (_) {}
+    }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
@@ -1265,13 +1499,18 @@ class EventBroker {
       return res.end();
     }
 
-    // Helper for auth verification
-    const verifyAuth = () => {
+    // Helper for auth verification (supports shared token and per-agent tokens)
+    const resolveHttpIdentity = () => {
       const authHeader = req.headers['authorization'];
-      if (!authHeader) return false;
+      if (!authHeader) return { ok: false, isShared: false, agent: null };
       const token = authHeader.replace(/^Bearer\s+/i, '').trim();
-      return token === this.authToken;
+      if (token && this._tokensEqual(token, this.authToken)) return { ok: true, isShared: true, agent: null };
+      for (const [agent, tok] of this.agentTokens.entries()) {
+        if (token && this._tokensEqual(token, tok)) return { ok: true, isShared: false, agent };
+      }
+      return { ok: false, isShared: false, agent: null };
     };
+    const verifyAuth = () => resolveHttpIdentity().ok;
 
     // Helper to read JSON request body
     const readJsonBody = () => new Promise((resolve, reject) => {
@@ -1396,6 +1635,7 @@ class EventBroker {
           res.writeHead(409, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify({ error: `Project '${id}' is defined outside config/local.json (e.g. in config/default.json) and cannot be removed from the dashboard.` }));
         }
+        this._backupProjectSafe(this.getProject(id), 'pre_delete_project');
         ProjectCreator.removeProjectFromLocalConfig(id, { localPath: this.localConfigPath });
         this.removeProject(id);
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1414,17 +1654,96 @@ class EventBroker {
 
     // GET /api/setup/agents (where each agent keeps its MCP config + the exact snippet; read-only)
     if (req.method === 'GET' && url.pathname === '/api/setup/agents') {
-      const detected = AgentConfigInstaller.detectAgentConfigs().map(a => ({
-        ...a,
-        snippet: AgentConfigInstaller.manualSnippet(a.key)
-      }));
+      const installed = AgentConfigInstaller.detectInstalledApps(this.agentSetup || {});
+      const detected = AgentConfigInstaller.detectAgentConfigs(this.agentSetup || {}).map(a => {
+        const files = (a.files || []).map(f => {
+          let current = false;
+          if (f.exists && f.installed && !f.invalid) {
+            try {
+              current = AgentConfigInstaller.applyAgentConfig({ agentKey: a.key, file: f.path, dryRun: true }).action === 'unchanged';
+            } catch (_) { current = false; }
+          }
+          return { ...f, current };
+        });
+        return {
+          ...a,
+          installed: Boolean(installed[a.key] || files.some(f => f.exists)),
+          current: files.some(f => f.current),
+          files,
+          snippet: AgentConfigInstaller.manualSnippet(a.key)
+        };
+      });
+      const unconfigured = detected
+        .filter(a => a.installed && !a.current)
+        .map(a => ({ key: a.key, label: a.label }));
+      const needsSetup = unconfigured.length > 0;
+      const canApply = this.isLocalBrowserRequest(req);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({
         projectRoot: AgentConfigInstaller.PROJECT_ROOT,
         setupCommand: 'npm run setup:agents',
         claudeCodeCommand: AgentConfigInstaller.claudeCodeCommand(),
+        needsSetup,
+        unconfigured,
+        canApply,
         agents: detected
       }));
+    }
+
+    // POST /api/setup/agents/apply (and /api/setup/agents) — automatic MCP setup
+    if (req.method === 'POST' && (url.pathname === '/api/setup/agents/apply' || url.pathname === '/api/setup/agents')) {
+      if (!verifyAuth()) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Unauthorized' }));
+      }
+      if (!req.headers.origin || !this.isLocalBrowserRequest(req)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Forbidden: local Origin required' }));
+      }
+      readJsonBody().then(async (parsed) => {
+        const agent = parsed && parsed.agent ? String(parsed.agent).trim() : undefined;
+        if (agent) {
+          const known = AgentConfigInstaller.detectAgentConfigs().map(a => a.key);
+          if (!known.includes(agent)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: `Unknown agent '${agent}'` }));
+          }
+        }
+        const { runAutoSetup } = require('../setup/AutoSetup');
+        const result = await runAutoSetup({
+          apply: true,
+          agents: agent ? [agent] : null,
+          installerOptions: this.agentSetup || {},
+          runClaude: this.agentSetup && this.agentSetup.runClaude
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ success: true, ...result }));
+      }).catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: err.message }));
+      });
+      return;
+    }
+
+    // GET /api/doctor (run Doctor health checks; requires auth + local request)
+    if (req.method === 'GET' && url.pathname === '/api/doctor') {
+      if (!verifyAuth()) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Unauthorized' }));
+      }
+      if (!this.isLocalBrowserRequest(req)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Forbidden' }));
+      }
+      const rootDir = this.rootDir || path.resolve(__dirname, '../..');
+      runDoctor({ rootDir }).then((report) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(report));
+      }).catch((err) => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      });
+      return;
     }
 
     // UI bootstrap configuration. The auth token is only disclosed to a
@@ -1517,6 +1836,82 @@ class EventBroker {
       return;
     }
 
+    // 2b. GET /api/needs-you (Owner inbox: messages/cards/stalled work waiting on owner)
+    if (req.method === 'GET' && url.pathname === '/api/needs-you') {
+      if (!verifyAuth()) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Unauthorized' }));
+      }
+      const { getNeedsYouItems } = require('../domain/NeedsYouService');
+      this.getMailboxMessages(ctx).then((messages) => {
+        const boardTasks = ctx.boardStore ? (ctx.boardStore.getBoard().tasks || []) : [];
+        const stalledMessages = ctx.stateStore ? ctx.stateStore.getStalledTasks() : [];
+        const items = getNeedsYouItems({ messages, boardTasks, stalledMessages });
+        const integrityAlerts = ctx.stateStore ? ctx.stateStore.getIntegrityAlerts() : [];
+        const pausedLoops = this.loopDetector ? this.loopDetector.getPausedPairs(ctx.id) : [];
+        const loopItems = pausedLoops.map(lp => ({
+          kind: 'loop_suspected',
+          pair: lp.pairKey,
+          agentA: lp.agentA,
+          agentB: lp.agentB,
+          heldCount: lp.heldCount || 0,
+          project: ctx.id,
+          summary: `Loop suspected between ${lp.agentA} and ${lp.agentB} (${lp.heldCount || 0} held)`
+        }));
+        const allItems = [...items, ...integrityAlerts, ...loopItems];
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ project: ctx.id, count: allItems.length, items: allItems, pausedLoops }));
+      }).catch((err) => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      });
+      return;
+    }
+
+    // 2c. POST /api/loops/resume (Resume a paused agent pair)
+    if (req.method === 'POST' && url.pathname === '/api/loops/resume') {
+      if (!verifyAuth()) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Unauthorized' }));
+      }
+      readJsonBody().then(async (parsed) => {
+        ctx = this._projectFromBody(parsed, ctx);
+        const { resumed, heldMessages } = this.loopDetector.resumeWithHeld(ctx.id, parsed.agentA, parsed.agentB);
+        if (!resumed) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ success: false, resumed: false, project: ctx.id }));
+        }
+        for (const heldMsg of heldMessages) {
+          this.publishMessage(heldMsg, ctx);
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, resumed: true, replayed: heldMessages.length, project: ctx.id }));
+      }).catch(err => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      });
+      return;
+    }
+
+    // 2d. POST /api/integrity/accept (Re-baseline mailbox integrity checksums and clear alerts)
+    if (req.method === 'POST' && url.pathname === '/api/integrity/accept') {
+      if (!verifyAuth()) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Unauthorized' }));
+      }
+      readJsonBody().then(async (parsed) => {
+        ctx = this._projectFromBody(parsed, ctx);
+        this._backupProjectSafe(ctx, 'pre_integrity_accept');
+        const count = this._rebaselineIntegrity(ctx);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ accepted: true, project: ctx.id, count }));
+      }).catch(err => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      });
+      return;
+    }
+
     // 3. Existing /requeue endpoint
     if (req.method === 'POST' && url.pathname === '/requeue') {
       if (!verifyAuth()) {
@@ -1524,7 +1919,7 @@ class EventBroker {
         return res.end(JSON.stringify({ error: 'Unauthorized' }));
       }
 
-      readJsonBody().then((parsed) => {
+      readJsonBody().then(async (parsed) => {
         ctx = this._projectFromBody(parsed, ctx);
         const requeued = ctx.stateStore.requeue(parsed.messageId);
         if (requeued) {
@@ -1575,9 +1970,19 @@ class EventBroker {
             calculatedStatus = 'degraded';
           }
 
+          const boardTasks = ctx.services && ctx.services.boardService ? (ctx.services.boardService.getBoard().tasks || []) : [];
+          const workQueueCount = boardTasks.filter(t => {
+            if (t.column !== 'in-progress' && t.column !== 'todo') return false;
+            const assigneeNorm = String(normalizeAgentId(t.assignee || '') || t.assignee || '').toLowerCase();
+            return assigneeNorm === norm;
+          }).length;
+          const readCursor = ctx.stateStore ? (ctx.stateStore.getReadCursor(a.id) || 0) : 0;
+
           return {
             ...a,
             connected: !!conn,
+            workQueueCount,
+            readCursor,
             status: calculatedStatus, // 'connected' | 'idle' | 'working' | 'waiting' | 'degraded' | 'offline' | 'disabled' | 'paused'
             lastHeartbeat: telem.lastHeartbeat || null,
             lastSeen: conn ? conn.connectedAt : telem.lastSeen,
@@ -1631,8 +2036,15 @@ class EventBroker {
             runningCount: allTasks.filter(t => t.status === PROCESSING_STATUS.RUNNING || t.status === PROCESSING_STATUS.CLAIMED).length,
             completedCount: allTasks.filter(t => t.status === PROCESSING_STATUS.COMPLETED).length,
             failedCount: allTasks.filter(t => t.status === PROCESSING_STATUS.FAILED).length,
-            deadLetterCount: deadLetters.length
+            deadLetterCount: deadLetters.length,
+            stalledCount: ctx.stateStore.getStalledTasks().length,
+            stalledMessages: ctx.stateStore.getStalledTasks()
           },
+          needsYouCount: require('../domain/NeedsYouService').getNeedsYouItems({
+            messages,
+            boardTasks: ctx.boardStore ? (ctx.boardStore.getBoard().tasks || []) : [],
+            stalledMessages: ctx.stateStore.getStalledTasks()
+          }).length,
           usage: this.domainServices ? this.domainServices.usageService.getUsageSummary() : null,
           board: ctx.services.boardService.getBoard(),
           logs: this.logger.getEvents({ limit: 100, project: ctx.id })
@@ -1915,6 +2327,100 @@ class EventBroker {
     }
 
     // 12. GET /api/mailbox (Get messages parsed from TEAM_MAILBOX.md)
+    if (req.method === 'GET' && url.pathname === '/api/mailbox/search') {
+      ctx.services.mailboxService.searchMessages({
+        query: url.searchParams.get('query') || '',
+        from: url.searchParams.get('from') || null,
+        to: url.searchParams.get('to') || null,
+        status: url.searchParams.get('status') || null,
+        limit: url.searchParams.get('limit') || 25
+      }).then(messages => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ project: ctx.id, count: messages.length, messages }));
+      }).catch(err => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      });
+      return;
+    }
+
+    const mailboxThreadMatch = url.pathname.match(/^\/api\/mailbox\/thread\/([^/]+)$/);
+    if (req.method === 'GET' && mailboxThreadMatch) {
+      const msgId = decodeURIComponent(mailboxThreadMatch[1]);
+      ctx.services.mailboxService.getThread(msgId).then(messages => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ project: ctx.id, messageId: msgId, count: messages.length, messages }));
+      }).catch(err => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/mailbox/unread') {
+      const agent = url.searchParams.get('agent');
+      if (!agent) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: "Missing required query parameter: 'agent'" }));
+      }
+      if (!this._isValidUnreadAgent(agent)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: `Unknown agent '${agent}'` }));
+      }
+      const limit = url.searchParams.get('limit') || 50;
+      ctx.services.mailboxService.getUnreadSince(agent, { markRead: false, limit }).then(result => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ project: ctx.id, ...result }));
+      }).catch(err => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/mailbox/unread/mark') {
+      if (!verifyAuth()) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Unauthorized' }));
+      }
+      readJsonBody().then(async (parsed) => {
+        ctx = this._projectFromBody(parsed, ctx);
+        const agent = parsed && parsed.agent;
+        if (!agent) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: "Missing required field: 'agent'" }));
+        }
+        if (!this._isValidUnreadAgent(agent)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: `Unknown agent '${agent}'` }));
+        }
+        const upTo = Number(parsed.upToPosition || 0);
+        const current = ctx.stateStore.getReadCursor(agent) || 0;
+        if (Number.isFinite(upTo) && upTo > current) {
+          ctx.stateStore.setReadCursor(agent, upTo);
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ project: ctx.id, agent, readCursor: ctx.stateStore.getReadCursor(agent) || 0 }));
+      }).catch(err => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: err.message }));
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname.startsWith('/api/mailbox/by-card/')) {
+      const cardId = decodeURIComponent(url.pathname.slice('/api/mailbox/by-card/'.length)).toUpperCase();
+      this.getMailboxMessages(ctx).then(messages => {
+        const linked = messages.filter(m => m.references && Array.isArray(m.references.cardIds) && m.references.cardIds.map(c => c.toUpperCase()).includes(cardId));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ project: ctx.id, cardId, total: linked.length, messages: linked }));
+      }).catch(err => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      });
+      return;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/mailbox') {
       this.getMailboxMessages(ctx).then(messages => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1951,7 +2457,8 @@ class EventBroker {
 
     // 13. POST /api/mailbox/post (Post new message to TEAM_MAILBOX.md under mutex)
     if (req.method === 'POST' && url.pathname === '/api/mailbox/post') {
-      if (!verifyAuth()) {
+      const identity = resolveHttpIdentity();
+      if (!identity.ok) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ error: 'Unauthorized' }));
       }
@@ -1962,6 +2469,13 @@ class EventBroker {
         if (!as || !to || !body) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify({ error: "Missing required fields: 'as', 'to', 'body'" }));
+        }
+        if (!identity.isShared && identity.agent) {
+          const asNorm = String(normalizeAgentId(as) || as).toLowerCase();
+          if (asNorm !== identity.agent) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: `Forbidden: token for '${identity.agent}' cannot post as '${as}'` }));
+          }
         }
 
         try {
@@ -2048,6 +2562,17 @@ class EventBroker {
       const board = ctx.services.boardService.getBoard();
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify(board));
+    }
+
+    // 16a. GET /api/board/metrics (Flow metrics: cycle time, WIP, stuck cards)
+    if (req.method === 'GET' && url.pathname === '/api/board/metrics') {
+      const board = ctx.services.boardService.getBoard();
+      const includeArchived = url.searchParams.get('includeArchived') === 'true';
+      const stuckDaysParam = Number(url.searchParams.get('stuckDays'));
+      const stuckDays = Number.isFinite(stuckDaysParam) && stuckDaysParam > 0 ? stuckDaysParam : 3;
+      const metrics = computeFlowMetrics(board.tasks || [], { includeArchived, stuckDays });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ project: ctx.id, ...metrics }));
     }
 
     // 16b. GET /api/board/tasks (Filtered task list)
@@ -2222,10 +2747,151 @@ class EventBroker {
   /**
    * Graceful stop
    */
+  _handleIntegrityScan(ctx, messages) {
+    if (!ctx || !ctx.stateStore || !Array.isArray(messages)) return;
+    const baseline = ctx.stateStore.getMailboxChecksums();
+    if (!baseline) {
+      const initial = new Map();
+      for (const m of messages) {
+        if (m && m.id && !initial.has(m.id)) {
+          initial.set(m.id, computeMessageChecksum(m));
+        }
+      }
+      ctx.stateStore.setMailboxChecksums(initial);
+      return;
+    }
+
+    const { edited, removed, appended } = detectIntegrityViolations(baseline, messages);
+    if (appended.length > 0) {
+      for (const a of appended) {
+        baseline.set(a.messageId, a.hash);
+      }
+      ctx.stateStore.setMailboxChecksums(baseline);
+    }
+
+    for (const e of edited) {
+      const key = `edited:${e.messageId}:${e.newHash}`;
+      const added = ctx.stateStore.addIntegrityAlert(key, {
+        kind: 'mailbox_edited',
+        messageId: e.messageId,
+        ids: [e.messageId],
+        project: ctx.id,
+        oldHash: e.oldHash,
+        newHash: e.newHash,
+        detectedAt: new Date().toISOString(),
+        summary: `Message ${e.messageId} was edited in the mailbox (checksum changed).`
+      });
+      if (added) {
+        this.logger.log({
+          level: 'WARN',
+          type: 'MESSAGE_EDITED',
+          project: ctx.id,
+          messageId: e.messageId,
+          details: { oldHash: e.oldHash, newHash: e.newHash },
+          summary: `Message ${e.messageId} was edited in the mailbox`
+        });
+      }
+    }
+
+    for (const r of removed) {
+      const key = `removed:${r.messageId}`;
+      const added = ctx.stateStore.addIntegrityAlert(key, {
+        kind: 'mailbox_removed',
+        messageId: r.messageId,
+        ids: [r.messageId],
+        project: ctx.id,
+        oldHash: r.oldHash,
+        detectedAt: new Date().toISOString(),
+        summary: `Message ${r.messageId} was removed from the mailbox.`
+      });
+      if (added) {
+        this.logger.log({
+          level: 'WARN',
+          type: 'MESSAGE_REMOVED',
+          project: ctx.id,
+          messageId: r.messageId,
+          details: { oldHash: r.oldHash },
+          summary: `Message ${r.messageId} was removed from the mailbox`
+        });
+      }
+    }
+  }
+
+  _rebaselineIntegrity(ctx) {
+    if (!ctx || !ctx.stateStore) return 0;
+    const mailboxPath = ctx.mailboxPath || (ctx.watcher && ctx.watcher.mailboxPath);
+    const baseline = new Map();
+    if (mailboxPath && fs.existsSync(mailboxPath)) {
+      const text = fs.readFileSync(mailboxPath, 'utf8');
+      const messages = parseMailboxMessages(text, { format: ctx.headerFormat || 'bracket' });
+      for (const m of messages) {
+        if (m && m.id && !baseline.has(m.id)) {
+          baseline.set(m.id, computeMessageChecksum(m));
+        }
+      }
+    }
+    ctx.stateStore.setMailboxChecksums(baseline);
+    ctx.stateStore.clearIntegrityAlerts();
+    return baseline.size;
+  }
+
+  _backupProjectSafe(ctx, reason = 'scheduled') {
+    if (!ctx || !ctx.def) return null;
+    try {
+      const rootDir = this.rootDir || path.resolve(__dirname, '../..');
+      const keep = this.backupConfig.keep || 14;
+      const result = backupProject(ctx.def, { rootDir, keep });
+      this.logger.log({
+        level: 'INFO',
+        type: 'BACKUP_CREATED',
+        project: ctx.id,
+        details: { reason, timestamp: result.timestamp, files: result.files },
+        summary: `Backup created for '${ctx.id}' (${reason}): ${result.files.length} file(s)`
+      });
+      return result;
+    } catch (err) {
+      this.logger.log({
+        level: 'ERROR',
+        type: 'BACKUP_FAILED',
+        project: ctx.id,
+        details: { reason, error: err.message },
+        summary: `Backup failed for '${ctx.id}' (${reason}): ${err.message}`
+      });
+      return null;
+    }
+  }
+
+  _isValidUnreadAgent(agent) {
+    const norm = String(normalizeAgentId(agent) || agent || '').trim().toLowerCase();
+    return ['claude', 'codex', 'antigravity', 'owner', 'h', 'dashboard'].includes(norm);
+  }
+
+  _tokensEqual(a, b) {
+    if (!a || !b) return false;
+    const crypto = require('crypto');
+    const ha = crypto.createHash('sha256').update(String(a), 'utf8').digest();
+    const hb = crypto.createHash('sha256').update(String(b), 'utf8').digest();
+    return crypto.timingSafeEqual(ha, hb);
+  }
+
+  runScheduledBackups() {
+    for (const ctx of this.projects.values()) {
+      this._backupProjectSafe(ctx, 'scheduled');
+    }
+  }
+
   async stop() {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+    if (this.stalledTimer) {
+      clearInterval(this.stalledTimer);
+      this.stalledTimer = null;
+    }
+    if (this.backupTimer) {
+      clearInterval(this.backupTimer);
+      this.backupTimer = null;
     }
 
     for (const ctx of this.projects.values()) {

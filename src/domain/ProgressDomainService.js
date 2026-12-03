@@ -55,6 +55,7 @@ class ProgressDomainService {
     this.docsDir = options.docsDir || null;
     this.mailboxPath = options.mailboxPath || null;
     this.headerFormat = options.headerFormat || 'broker'; // Mailbox heading format: 'broker' | 'tel'
+    this.boardService = options.boardService || null;
     this.cache = { key: '', value: null };
   }
 
@@ -251,6 +252,53 @@ class ProgressDomainService {
     }
 
     const tasksText = this._read('TASKS.md');
+    if (!tasksText && this.boardService) {
+      const board = this.boardService.getBoard();
+      const tasks = Array.isArray(board.tasks) ? board.tasks : [];
+      const counts = { done: 0, built: 0, doing: 0, blocked: 0, todo: 0, other: 0 };
+      const labelMap = new Map();
+
+      for (const t of tasks) {
+        const labels = Array.isArray(t.labels) ? t.labels.map(l => String(l).toLowerCase()) : [];
+        let bucket = 'todo';
+        if (t.column === 'done') bucket = 'done';
+        else if (t.column === 'review') bucket = 'built';
+        else if (t.column === 'in-progress') bucket = 'doing';
+        else if (t.column === 'blocked' || labels.includes('blocked')) bucket = 'blocked';
+        counts[bucket]++;
+
+        const areaNames = (Array.isArray(t.labels) && t.labels.length > 0) ? t.labels : ['general'];
+        for (const lbl of areaNames) {
+          if (!labelMap.has(lbl)) labelMap.set(lbl, { area: lbl, done: 0, total: 0 });
+          const a = labelMap.get(lbl);
+          a.total++;
+          if (bucket === 'done') a.done++;
+        }
+      }
+
+      const totalTasks = tasks.length;
+      const whole = totalTasks > 0 ? { done: counts.done, total: totalTasks, percent: Math.round((counts.done / totalTasks) * 100) } : null;
+      const areas = Array.from(labelMap.values()).map(a => ({ ...a, percent: a.total > 0 ? Math.round((a.done / a.total) * 100) : 0 }));
+
+      return {
+        docsAvailable: true,
+        source: 'board',
+        docsFolder: this._resolveDocsDir() ? path.basename(this._resolveDocsDir()) : null,
+        tasksUpdated: board.lastUpdated || null,
+        whole,
+        areas,
+        remaining: [],
+        sections: [],
+        counts,
+        totalTasks,
+        knownIssues: this._parseKnownIssues(this._read('KNOWN_ISSUES.md')),
+        state: this._parseStateBullets(this._read('PROJECT_STATE.md')),
+        conversation: this._parseConversation(messageLimit),
+        docs,
+        generatedAt: new Date().toISOString()
+      };
+    }
+
     const lines = tasksText ? tasksText.split(/\r?\n/) : [];
     const updated = (tasksText || '').match(/^##\s+Dashboard \(updated ([0-9-]+)/m);
 

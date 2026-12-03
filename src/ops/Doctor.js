@@ -1,0 +1,349 @@
+const fs = require('fs');
+const path = require('path');
+const net = require('net');
+const { execFileSync } = require('child_process');
+const { loadMergedConfig } = require('../config/ConfigLoader');
+const { normalizeProjects } = require('../config/ProjectConfig');
+const { parseMailboxMessages } = require('../protocol/MessageProtocol');
+const { detectAgentConfigs, detectInstalledApps } = require('../setup/AgentConfigInstaller');
+
+const PLACEHOLDER_TOKENS = new Set([
+  '',
+  'mailbox-socket-secret-token',
+  'your-secret-token-here',
+  'changeme',
+  'replace-me'
+]);
+
+function isPidAlive(pid) {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+function checkPortFree(port, host = '127.0.0.1') {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.once('error', () => resolve(false));
+    srv.once('listening', () => srv.close(() => resolve(true)));
+    srv.listen(port, host);
+  });
+}
+
+function findLockFiles(dir, results = []) {
+  if (!fs.existsSync(dir)) return results;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      findLockFiles(full, results);
+    } else if (entry.name.endsWith('.lock')) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+function detectMcpProcesses() {
+  try {
+    let out = '';
+    if (process.platform === 'win32') {
+      out = execFileSync('powershell', [
+        '-NoProfile', '-Command',
+        "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*McpServer.js*' } | Select-Object -ExpandProperty CommandLine"
+      ], { encoding: 'utf8', timeout: 5000 });
+    } else {
+      out = execFileSync('ps', ['-eo', 'args'], { encoding: 'utf8', timeout: 5000 });
+    }
+    const agents = [];
+    for (const line of out.split(/\r?\n/)) {
+      if (!/McpServer\.js/i.test(line)) continue;
+      const m = line.match(/--agent\s+([^\s"']+)/i);
+      agents.push(m ? m[1] : 'unknown');
+    }
+    return agents;
+  } catch (_) {
+    return null;
+  }
+}
+
+function dryCheckPostScript(psScript) {
+  try {
+    if (process.platform !== 'win32') return true;
+    const escaped = psScript.replace(/'/g, "''");
+    execFileSync('powershell', [
+      '-NoProfile', '-Command',
+      `$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('${escaped}', [ref]$null, [ref]$e); if ($e.Count -gt 0) { exit 1 }`
+    ], { encoding: 'utf8', timeout: 5000 });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function runDoctor(options = {}) {
+  const rootDir = options.rootDir || path.resolve(__dirname, '../..');
+  let env = options.env;
+  if (!env) {
+    env = { ...process.env };
+    const envPath = path.join(rootDir, 'config', '.env');
+    if (fs.existsSync(envPath)) {
+      for (const line of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const eq = trimmed.indexOf('=');
+        if (eq > 0) {
+          const k = trimmed.slice(0, eq).trim();
+          const v = trimmed.slice(eq + 1).trim().replace(/^["']|["']$/g, '');
+          if (!env[k]) env[k] = v;
+        }
+      }
+    }
+  }
+  const checks = [];
+
+  // 1. MAILBOX_AUTH_TOKEN
+  const token = String(env.MAILBOX_AUTH_TOKEN || '').trim();
+  if (!token || PLACEHOLDER_TOKENS.has(token.toLowerCase())) {
+    checks.push({
+      id: 'auth_token',
+      status: 'fail',
+      message: 'MAILBOX_AUTH_TOKEN is missing or using a placeholder value.',
+      fix: 'Run "npm run setup" or set a strong MAILBOX_AUTH_TOKEN in config/.env.'
+    });
+  } else {
+    checks.push({ id: 'auth_token', status: 'pass', message: 'MAILBOX_AUTH_TOKEN is set (redacted).' });
+  }
+
+  // 2. Node version
+  const nodeMajor = parseInt((options.nodeVersion || process.versions.node).split('.')[0], 10);
+  if (nodeMajor < 18) {
+    checks.push({
+      id: 'node_version',
+      status: 'fail',
+      message: `Node.js ${options.nodeVersion || process.versions.node} is below v18.`,
+      fix: 'Upgrade Node.js to v18 or newer.'
+    });
+  } else {
+    checks.push({ id: 'node_version', status: 'pass', message: `Node.js v${options.nodeVersion || process.versions.node} supported.` });
+  }
+
+  // 3. Ports 8765 / 8766
+  const portCheckFn = options.checkPort || checkPortFree;
+  const wsPort = options.wsPort || 8765;
+  const httpPort = options.httpPort || 8766;
+  const wsFree = await portCheckFn(wsPort);
+  const httpFree = await portCheckFn(httpPort);
+  if (wsFree && httpFree) {
+    checks.push({ id: 'ports', status: 'pass', message: `Ports ${wsPort} and ${httpPort} are free.` });
+  } else {
+    checks.push({
+      id: 'ports',
+      status: 'warn',
+      message: `Port(s) in use: ${[!wsFree && wsPort, !httpFree && httpPort].filter(Boolean).join(', ')} (OK if MailSocket is already running).`,
+      fix: 'Stop any conflicting process or verify MailSocket owns those ports.'
+    });
+  }
+
+  // 4-6. Projects: mailbox exists, unique mutexes, no duplicate message numbers
+  let projectDefs = [];
+  try {
+    if (options.projectConfig) {
+      projectDefs = normalizeProjects(options.projectConfig, rootDir).projects;
+    } else {
+      const merged = loadMergedConfig({
+        defaultPath: path.join(rootDir, 'config', 'default.json'),
+        localPath: path.join(rootDir, 'config', 'local.json')
+      });
+      projectDefs = normalizeProjects(merged, rootDir).projects;
+    }
+  } catch (err) {
+    checks.push({
+      id: 'project_config',
+      status: 'fail',
+      message: `Failed to load project config: ${err.message}`,
+      fix: 'Fix config/local.json or config/default.json.'
+    });
+  }
+
+  const mutexMap = new Map();
+  let missingMailboxes = 0;
+  let duplicateNumbers = 0;
+
+  for (const def of projectDefs) {
+    const id = def.id;
+    if (def.mutexName) {
+      const prev = mutexMap.get(def.mutexName);
+      if (prev) {
+        checks.push({
+          id: `mutex_${id}`,
+          status: 'fail',
+          message: `Projects '${prev}' and '${id}' share mutexName '${def.mutexName}'.`,
+          fix: `Give project '${id}' a unique mutexName in config/local.json.`
+        });
+      } else {
+        mutexMap.set(def.mutexName, id);
+      }
+    }
+
+    if (!def.mailboxPath || !fs.existsSync(def.mailboxPath)) {
+      missingMailboxes++;
+      checks.push({
+        id: `mailbox_${id}`,
+        status: 'fail',
+        message: `Project '${id}' mailbox file missing: ${def.mailboxPath || '(unset)'}`,
+        fix: `Create the mailbox file or update mailbox.path for '${id}'.`
+      });
+    } else {
+      const content = fs.readFileSync(def.mailboxPath, 'utf8');
+      const msgs = parseMailboxMessages(content, { format: def.headerFormat || 'broker' });
+      const seen = new Set();
+      for (const m of msgs) {
+        if (seen.has(m.id)) {
+          duplicateNumbers++;
+          checks.push({
+            id: `dup_${id}_${m.id}`,
+            status: 'warn',
+            message: `Project '${id}' has duplicate message id ${m.id}.`,
+            fix: `Review ${def.mailboxPath} and remove or renumber duplicate ${m.id}.`
+          });
+        }
+        seen.add(m.id);
+      }
+    }
+  }
+
+  if (projectDefs.length > 0 && missingMailboxes === 0) {
+    checks.push({ id: 'projects_mailbox', status: 'pass', message: `All ${projectDefs.length} project mailbox(es) exist.` });
+  }
+  if (duplicateNumbers === 0 && projectDefs.length > 0) {
+    checks.push({ id: 'projects_duplicates', status: 'pass', message: 'No duplicate message IDs in project mailboxes.' });
+  }
+
+  // 7. Agent MCP configs
+  try {
+    const detected = options.agentConfigs || detectAgentConfigs({ rootDir });
+    const installedApps = options.installedApps || (options.agentConfigs ? {} : detectInstalledApps());
+    const missingAgents = [];
+    const invalidFiles = [];
+
+    for (const entry of detected) {
+      const files = Array.isArray(entry.files) ? entry.files : [];
+      for (const f of files) {
+        if (f.invalid) invalidFiles.push(f.path);
+      }
+      const hasInstalled = files.some(f => f.installed);
+      const isAppInstalled = Array.isArray(installedApps)
+        ? installedApps.some(a => a.key === entry.key && a.installed)
+        : Boolean(installedApps[entry.key]);
+      if (isAppInstalled && !hasInstalled) {
+        missingAgents.push(entry.label || entry.key);
+      }
+    }
+
+    if (invalidFiles.length > 0) {
+      checks.push({
+        id: 'agent_configs_invalid',
+        status: 'warn',
+        message: `Invalid agent config file(s): ${invalidFiles.join(', ')}.`,
+        fix: 'Fix the JSON/TOML syntax in the listed config file(s).'
+      });
+    }
+    if (missingAgents.length > 0) {
+      checks.push({
+        id: 'agent_configs',
+        status: 'warn',
+        message: `Installed agent(s) missing MailSocket MCP entry: ${missingAgents.join(', ')}.`,
+        fix: 'Run "npm run setup:agents -- --auto" to configure them.'
+      });
+    } else if (invalidFiles.length === 0) {
+      checks.push({ id: 'agent_configs', status: 'pass', message: 'All installed agent apps have MailSocket MCP configured.' });
+    }
+  } catch (err) {
+    checks.push({ id: 'agent_configs', status: 'warn', message: `Could not inspect agent configs: ${err.message}` });
+  }
+
+  // 8. Stale *.lock files
+  const dataDir = path.join(rootDir, 'data');
+  const locks = findLockFiles(dataDir);
+  const staleLocks = [];
+  for (const lockPath of locks) {
+    try {
+      const raw = fs.readFileSync(lockPath, 'utf8').trim();
+      const pid = parseInt(raw, 10);
+      if (Number.isInteger(pid) && !isPidAlive(pid)) {
+        staleLocks.push(lockPath);
+      }
+    } catch (_) {}
+  }
+  if (staleLocks.length > 0) {
+    checks.push({
+      id: 'stale_locks',
+      status: 'warn',
+      message: `Found ${staleLocks.length} stale lock file(s): ${staleLocks.map(p => path.basename(p)).join(', ')}.`,
+      fix: 'Delete the stale *.lock file(s) if no MailSocket process is running.'
+    });
+  } else {
+    checks.push({ id: 'stale_locks', status: 'pass', message: 'No stale lock files found.' });
+  }
+
+  // 9. Duplicate MCP server processes for the same agent
+  const procs = options.mcpProcesses !== undefined ? options.mcpProcesses : detectMcpProcesses();
+  if (Array.isArray(procs)) {
+    const counts = new Map();
+    for (const agent of procs) {
+      counts.set(agent, (counts.get(agent) || 0) + 1);
+    }
+    const dupes = Array.from(counts.entries()).filter(([, c]) => c > 1).map(([a, c]) => `${a} (${c})`);
+    if (dupes.length > 0) {
+      checks.push({
+        id: 'duplicate_mcp',
+        status: 'warn',
+        message: `Multiple MCP server processes detected for: ${dupes.join(', ')}.`,
+        fix: 'Close duplicate agent sessions to avoid connect/disconnect loops.'
+      });
+    } else {
+      checks.push({ id: 'duplicate_mcp', status: 'pass', message: 'No duplicate MCP server processes detected.' });
+    }
+  } else {
+    checks.push({ id: 'duplicate_mcp', status: 'warn', message: 'MCP process check skipped (could not inspect processes).' });
+  }
+
+  // 10. MailboxPostSocket.ps1 dry check
+  const psScript = path.join(rootDir, 'scripts', 'MailboxPostSocket.ps1');
+  if (!fs.existsSync(psScript)) {
+    checks.push({
+      id: 'post_script',
+      status: 'fail',
+      message: 'scripts/MailboxPostSocket.ps1 is missing.',
+      fix: 'Restore scripts/MailboxPostSocket.ps1 from the repository.'
+    });
+  } else {
+    const ok = options.psCheck ? await options.psCheck(psScript) : dryCheckPostScript(psScript);
+    checks.push(ok
+      ? { id: 'post_script', status: 'pass', message: 'MailboxPostSocket.ps1 is present and runnable.' }
+      : { id: 'post_script', status: 'warn', message: 'MailboxPostSocket.ps1 dry check failed.', fix: 'Verify PowerShell syntax.' }
+    );
+  }
+
+  const ok = !checks.some(c => c.status === 'fail');
+  return { ok, checks };
+}
+
+function formatDoctorReport(result) {
+  const lines = ['MailSocket Doctor Report', '========================'];
+  for (const c of result.checks) {
+    const tag = c.status === 'pass' ? '[PASS]' : c.status === 'warn' ? '[WARN]' : '[FAIL]';
+    lines.push(`${tag} ${c.message}`);
+    if (c.fix && c.status !== 'pass') {
+      lines.push(`       Fix: ${c.fix}`);
+    }
+  }
+  lines.push(result.ok ? 'Result: HEALTHY (exit 0)' : 'Result: UNHEALTHY (exit 1)');
+  return lines.join('\n');
+}
+
+module.exports = { runDoctor, formatDoctorReport };

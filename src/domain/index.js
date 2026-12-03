@@ -24,7 +24,8 @@ function createProjectServices(options = {}) {
     httpPort: options.httpPort,
     projectId: options.projectId,
     headerFormat: options.headerFormat,
-    mutexName: options.mutexName
+    mutexName: options.mutexName,
+    stateStore: options.stateStore
   });
 
   const taskService = new TaskDomainService({
@@ -34,16 +35,17 @@ function createProjectServices(options = {}) {
     mailboxService: mailboxService
   });
 
-  const progressService = new ProgressDomainService({
-    mailboxPath: options.mailboxPath,
-    docsDir: options.docsDir,
-    headerFormat: options.headerFormat
-  });
-
   const boardService = new BoardDomainService({
     storagePath: options.boardStoragePath,
     logger: options.logger,
     onEvent: options.onEvent || (() => {})
+  });
+
+  const progressService = new ProgressDomainService({
+    mailboxPath: options.mailboxPath,
+    docsDir: options.docsDir,
+    headerFormat: options.headerFormat,
+    boardService
   });
 
   return { mailboxService, taskService, progressService, boardService };

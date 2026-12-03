@@ -24,14 +24,18 @@ class TaskDomainService {
   }
 
   _recordHistory(messageId, eventType, data = {}) {
-    if (!this.history.has(messageId)) {
-      this.history.set(messageId, []);
-    }
     const entry = {
       timestamp: new Date().toISOString(),
       type: eventType,
       ...data
     };
+    if (this.stateStore && typeof this.stateStore.appendTaskHistory === 'function') {
+      this.stateStore.appendTaskHistory(messageId, entry);
+      return;
+    }
+    if (!this.history.has(messageId)) {
+      this.history.set(messageId, []);
+    }
     this.history.get(messageId).push(entry);
   }
 
@@ -217,7 +221,9 @@ class TaskDomainService {
    */
   getTaskHistory(messageId) {
     const task = this.stateStore ? this.stateStore.getTask(messageId) : null;
-    const recordedEvents = this.history.get(messageId) || [];
+    const recordedEvents = (this.stateStore && typeof this.stateStore.getTaskHistory === 'function')
+      ? this.stateStore.getTaskHistory(messageId)
+      : (this.history.get(messageId) || []);
 
     return {
       messageId,

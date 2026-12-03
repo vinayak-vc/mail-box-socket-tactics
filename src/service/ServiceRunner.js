@@ -236,6 +236,9 @@ async function main() {
       leaseTimeoutMs: config.broker.leaseTimeoutMs,
       maxRetries: config.broker.maxRetries,
       backoffInitialMs: config.broker.backoffInitialMs,
+      stalledThresholdMinutes: config.broker.stalledThresholdMinutes,
+      stalledRenotifyAgent: config.broker.stalledRenotifyAgent,
+      stalledEmailOwner: config.broker.stalledEmailOwner,
       projectList: config.projectList,
       defaultProject: config.defaultProject,
       zrokManager
