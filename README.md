@@ -99,6 +99,14 @@ Without `--apply` it only previews; `--auto` is `--apply` plus: create the confi
 
 ---
 
+### 1e. Loop protection (what pauses delivery and when it ends)
+
+If two parties exchange 12 messages in a row (per project: `projects.<id>.loop.threshold` and `windowMs`) with no card moved or commented on the board and no status other than `OPEN`, delivery between them is paused so two agents cannot burn tokens answering each other. Anything that looks like progress resets the count: a card moved or commented between the messages, or a `REVIEW`, `ACCEPTED`, `DONE`, `CHANGES_REQUESTED` or `BLOCKED` status. When a pause starts, one note addressed to the owner (H) is written to the mailbox and a *Needs You* item with a Resume button appears; messages sent during the pause are held (they are still in the mailbox file) and are delivered on Resume. A pause nobody resumes ends by itself 15 minutes after the last held message and the held messages are delivered then (`LOOP_PAUSE_EXPIRED` in the activity log).
+
+### 1f. App gateway: let an application ask an AI over the socket
+
+An application connects to the broker socket as `app:<name>` (create it in the dashboard **Apps** tab; the token is shown once), sends a question, and a Claude or Antigravity chat answers it on the same socket, in well under a second of wake-up time and without a cron job (`npm run app-watch` under Claude Code's Monitor tool, or the experimental push channel). No API key is involved. Apps can only chat: they cannot read or write the board or the mailbox. Protocol, security model, the responder options with measured latency, the optional headless fallback (off by default) and sample clients are in `Documentation/APP_GATEWAY.md`.
+
 ## 2. Dashboard Features & Layout
 
 The **MailSocketTactics Control Center** is a desktop-focused web application built with **React**, **TypeScript**, and **Vite**, connecting in real-time to the Event Broker via WebSocket and REST APIs:
@@ -214,6 +222,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_powershell_integr
 
 **Running the suites in parallel:** two `npm run test:all` runs at the same time (two agents, two terminals) are safe. Every suite that listens on a port asks the OS for free ports (`tests/free_port.js`) and every suite that writes files uses its own `fs.mkdtempSync` folder under the system temp directory, never a fixed folder in the repo, the real `data/` folder or the live usage file. The one thing a test run does read from the real machine is `config/.env` (the zrok suite looks for a `ZROK_TOKEN`), and it only reads. Exception: `test_powershell_integration.ps1` uses a fixed folder and fixed ports, run it on its own.
 
+- **App Gateway Suite (`tests/test_gateway_suite.js`, `npm run test:gateway`):** 30/30 Passed. Apps over the socket (auth, round trip, timeouts, limits, claim race with separate processes, restart, rotate/revoke, leak scan), the MCP responder tools, the app-watch watcher, the headless responder (with a stand-in claude executable), the push channel and the sample client.
 - **Broker / Adapter Suite (`tests/test_suite.js`):** 20/20 Passed
 - **Control Center Suite (`tests/test_dashboard_suite.js`):** 20/20 Passed
 - **Zrok Dual-Mode Suite (`tests/test_zrok_suite.js`):** 5/5 Passed

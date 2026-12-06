@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   LayoutGrid,
+  Search,
   Plus,
   MessageSquare,
   ChevronRight,
@@ -84,6 +85,15 @@ const loadSettings = (): BoardSettings => {
 export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardId, onClearFocusCard, onOpenMessage }) => {
   const [settings, setSettings] = useState<BoardSettings>(loadSettings);
   const [showSettings, setShowSettings] = useState(false);
+  // The search text survives switching tabs inside the session (sessionStorage), not across sessions
+  const searchStorageKey = `mst_board_search_${getProject() || 'default'}`;
+  const [searchQuery, setSearchQueryState] = useState<string>(() => {
+    try { return sessionStorage.getItem(searchStorageKey) || ''; } catch (_) { return ''; }
+  });
+  const setSearchQuery = (value: string) => {
+    setSearchQueryState(value);
+    try { sessionStorage.setItem(searchStorageKey, value); } catch (_) { /* storage unavailable: keep in memory only */ }
+  };
   const [descExpanded, setDescExpanded] = useState(false);
   const [selectedTask, setSelectedTask] = useState<BoardTask | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -145,10 +155,26 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
     try { localStorage.setItem(settingsKey(), JSON.stringify(next)); } catch (_) { /* storage unavailable: keep in memory only */ }
   };
 
+  // ── Search (id, title, labels, assignee) ──
+  // "12", "bt-12" and "BT-12" all find BT-12. While a search is active the archive filter and the
+  // "latest N" Done limit are ignored, so an old or archived card is still found.
+  const searchTerm = searchQuery.trim().toLowerCase();
+  const matchesSearch = (t: BoardTask) => {
+    if (!searchTerm) return true;
+    const hay = [t.id, t.title, t.assignee || '', ...(t.labels || [])].join(' ').toLowerCase();
+    return hay.includes(searchTerm);
+  };
+  const searchMatchCount = searchTerm ? tasks.filter(matchesSearch).length : 0;
+  const exactIdMatch = searchTerm ? tasks.find(t => t.id.toLowerCase() === searchTerm || t.id.toLowerCase() === `bt-${searchTerm}`) : undefined;
+
   // Cards shown in a column, after the archive filter and (for Done) the "latest N" limit
   const archivedCount = tasks.filter(isArchived).length;
   const getColumnView = (col: string) => {
     const inColumn = tasks.filter(t => t.column === col);
+    if (searchTerm) {
+      const found = inColumn.filter(matchesSearch);
+      return { visible: found, hiddenByLimit: 0, hiddenArchived: 0, total: inColumn.length };
+    }
     const unarchived = inColumn.filter(t => !isArchived(t));
     const archivedHere = inColumn.length - unarchived.length;
     let visible = settings.showArchived ? inColumn : unarchived;
@@ -334,7 +360,15 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
           </h2>
           <p style={{ fontSize: '13px', color: 'var(--text-muted)', marginTop: '4px' }}>
             Drag-and-drop task board for agent collaboration. {tasks.length} task{tasks.length !== 1 ? 's' : ''} across {columns.length} columns.
-            {hiddenTotal > 0 && (
+            {searchTerm && (
+              <>
+                {' '}<strong style={{ color: 'var(--text-secondary)' }}>
+                  {searchMatchCount === 0 ? 'No card matches' : `${searchMatchCount} match${searchMatchCount === 1 ? '' : 'es'}`} "{searchQuery.trim()}"
+                </strong>
+                {exactIdMatch ? ' (Enter opens it)' : ''}
+              </>
+            )}
+            {hiddenTotal > 0 && !searchTerm && (
               <>
                 {' '}<strong style={{ color: 'var(--text-secondary)' }}>{hiddenTotal} hidden</strong>
                 {' '}(<button
@@ -345,7 +379,42 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
             )}
           </p>
         </div>
-        <div style={{ display: 'flex', gap: '8px', position: 'relative' }}>
+        <div style={{ display: 'flex', gap: '8px', position: 'relative', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+          <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+            <Search size={14} style={{ position: 'absolute', left: '10px', color: 'var(--text-muted)', pointerEvents: 'none' }} />
+            <input
+              type="search"
+              data-testid="board-search"
+              aria-label="Search cards by ID, title, label or assignee"
+              placeholder="Search card (e.g. BT-12)"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') { setSearchQuery(''); }
+                if (e.key === 'Enter' && exactIdMatch) { setSelectedTask(exactIdMatch); }
+              }}
+              style={{
+                padding: '7px 30px 7px 30px',
+                borderRadius: 'var(--radius-md, 8px)',
+                border: '1px solid var(--border-subtle)',
+                background: 'var(--bg-secondary)',
+                color: 'var(--text-primary)',
+                fontSize: '13px',
+                width: '200px',
+                maxWidth: '100%'
+              }}
+            />
+            {searchQuery && (
+              <button
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear search"
+                title="Clear search (Esc)"
+                style={{ position: 'absolute', right: '6px', background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', padding: '2px', display: 'flex' }}
+              >
+                <X size={14} />
+              </button>
+            )}
+          </div>
           <button
             className="btn btn-secondary"
             onClick={() => setShowSettings(v => !v)}
@@ -554,7 +623,7 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
                     fontSize: '12px',
                     opacity: 0.6
                   }}>
-                    {colView.total > 0 ? 'All cards hidden by board settings' : 'No tasks'}
+                    {searchTerm ? 'No match' : colView.total > 0 ? 'All cards hidden by board settings' : 'No tasks'}
                   </div>
                 )}
 

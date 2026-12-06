@@ -615,6 +615,30 @@ class ControlCenterClient {
     return data.comment;
   }
 
+  // ── App gateway (Apps tab) and the owner buttons in Needs You ──
+  private async ownerCall(method: string, path: string, body?: any): Promise<any> {
+    const res = await fetch(apiUrl(path), {
+      method,
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${getAuthToken()}` },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  public async fetchApps(): Promise<{ apps: any[] }> { return this.ownerCall('GET', '/api/apps'); }
+  public async createApp(name: string): Promise<{ app: string; token: string }> { return this.ownerCall('POST', '/api/apps', { name }); }
+  public async rotateApp(name: string): Promise<{ app: string; token: string }> { return this.ownerCall('POST', `/api/apps/${encodeURIComponent(name)}/rotate`, {}); }
+  public async revokeApp(name: string): Promise<any> { return this.ownerCall('POST', `/api/apps/${encodeURIComponent(name)}/revoke`, {}); }
+  public async deleteApp(name: string): Promise<any> { return this.ownerCall('DELETE', `/api/apps/${encodeURIComponent(name)}`); }
+  public async setAppHeadless(name: string, enabled: boolean): Promise<any> { return this.ownerCall('POST', `/api/apps/${encodeURIComponent(name)}/headless`, { enabled }); }
+  public async fetchAppRequestLog(app?: string): Promise<{ requests: any[] }> {
+    return this.ownerCall('GET', `/api/app-requests/log${app ? '?app=' + encodeURIComponent(app) : ''}`);
+  }
+  public async resumeLoop(agentA: string, agentB: string): Promise<any> { return this.ownerCall('POST', '/api/loops/resume', { agentA, agentB }); }
+  public async acceptIntegrity(): Promise<any> { return this.ownerCall('POST', '/api/integrity/accept', {}); }
+
   public async deleteBoardTask(taskId: string): Promise<void> {
     const res = await fetch(apiUrl(`/api/board/tasks/${encodeURIComponent(taskId)}`), {
       method: 'DELETE',

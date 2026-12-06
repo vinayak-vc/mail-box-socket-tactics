@@ -2,14 +2,24 @@ import React, { useEffect, useState } from 'react';
 import { client } from '../api';
 
 export interface NeedsYouItem {
-  kind: 'owner_message' | 'decision_needed' | 'blocked_message' | 'blocked_card' | 'stalled_message';
+  kind: 'owner_message' | 'decision_needed' | 'blocked_message' | 'blocked_card' | 'stalled_message' | 'loop_suspected' | 'mailbox_edited' | 'app_unanswered';
   audience?: 'owner' | 'between_agents';
   id: string;
   sender: string;
   timestamp: string | null;
   preview: string;
   replyTo: string;
+  // owner items that are not messages (loop pauses, mailbox edits, unanswered app requests)
+  summary?: string;
+  agentA?: string;
+  agentB?: string;
+  heldCount?: number;
+  ids?: string[];
+  app?: string;
+  count?: number;
 }
+
+const ACTION_KINDS = new Set(['loop_suspected', 'mailbox_edited', 'app_unanswered']);
 
 interface NeedsYouViewProps {
   projectId: string;
@@ -39,6 +49,23 @@ export const NeedsYouView: React.FC<NeedsYouViewProps> = ({ projectId, onRefresh
   useEffect(() => {
     load();
   }, [projectId]);
+
+  const [acting, setActing] = useState<Record<string, boolean>>({});
+  const actionKey = (item: NeedsYouItem) => `${item.kind}-${item.app || item.ids?.join(',') || `${item.agentA}-${item.agentB}`}`;
+  const handleAction = async (item: NeedsYouItem) => {
+    const key = actionKey(item);
+    setActing(a => ({ ...a, [key]: true }));
+    try {
+      if (item.kind === 'loop_suspected') await client.resumeLoop(item.agentA || '', item.agentB || '');
+      if (item.kind === 'mailbox_edited') await client.acceptIntegrity();
+      await load();
+      if (onRefresh) onRefresh();
+    } catch (err: any) {
+      setError(err.message || 'Action failed');
+    } finally {
+      setActing(a => ({ ...a, [key]: false }));
+    }
+  };
 
   const handleReply = async (item: NeedsYouItem) => {
     const body = (replyText[item.id] || '').trim();
@@ -71,7 +98,40 @@ export const NeedsYouView: React.FC<NeedsYouViewProps> = ({ projectId, onRefresh
         </div>
       )}
       <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-        {items.map((item) => (
+        {items.filter((i) => ACTION_KINDS.has(i.kind)).map((item) => (
+          <div key={actionKey(item)} className="card" data-testid={`needs-you-${item.kind}`} style={{ padding: '12px' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', justifyContent: 'space-between', marginBottom: '6px' }}>
+              <strong>
+                {item.kind === 'loop_suspected' ? 'Agents paused (loop protection)'
+                  : item.kind === 'mailbox_edited' ? 'Mailbox message edited'
+                  : 'App request nobody answered'}
+              </strong>
+              <span style={{ fontSize: '0.8rem', opacity: 0.8 }}>{item.kind.replace(/_/g, ' ')}</span>
+            </div>
+            <p style={{ margin: '0 0 10px 0', wordBreak: 'break-word' }}>{item.summary}</p>
+            {item.kind === 'loop_suspected' && (
+              <p style={{ margin: '0 0 10px 0', fontSize: '0.85rem', opacity: 0.8 }}>
+                {item.heldCount || 0} message(s) are held and are delivered when you resume. A pause also ends by itself after 15 minutes without new held messages.
+              </p>
+            )}
+            {item.kind === 'mailbox_edited' && (
+              <p style={{ margin: '0 0 10px 0', fontSize: '0.85rem', opacity: 0.8 }}>
+                Messages: {(item.ids || []).join(', ')}. The mailbox is meant to be append-only. Accepting makes the current text the new baseline.
+              </p>
+            )}
+            {item.kind === 'app_unanswered' && (
+              <p style={{ margin: '0 0 10px 0', fontSize: '0.85rem', opacity: 0.8 }}>
+                {item.count} request(s). Start a Claude or Antigravity chat and run <code>npm run app-watch</code>, or switch the headless responder on in the Apps tab.
+              </p>
+            )}
+            {item.kind !== 'app_unanswered' && (
+              <button className="btn btn-primary" onClick={() => handleAction(item)} disabled={acting[actionKey(item)]}>
+                {acting[actionKey(item)] ? 'Working...' : item.kind === 'loop_suspected' ? 'Resume' : 'Accept changes'}
+              </button>
+            )}
+          </div>
+        ))}
+        {items.filter((i) => !ACTION_KINDS.has(i.kind)).map((item) => (
           <div key={`${item.kind}-${item.id}`} className="card" style={{ padding: '12px' }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', justifyContent: 'space-between', marginBottom: '6px' }}>
               <strong>{item.id}</strong>

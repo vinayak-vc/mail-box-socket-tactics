@@ -1,5 +1,5 @@
 import React from 'react';
-import { Bot, Mail, Activity, Settings, TrendingUp, LayoutGrid } from 'lucide-react';
+import { Bot, Mail, Activity, Settings, TrendingUp, LayoutGrid, Plug } from 'lucide-react';
 import { SystemSnapshot } from '../types';
 
 export type NavTab = 
@@ -13,6 +13,7 @@ export type NavTab =
   | 'logs' 
   | 'timeline' 
   | 'ai-usage'
+  | 'apps'
   | 'add-agent' 
   | 'settings';
 
@@ -36,6 +37,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, onTabChange, snapsh
     { id: 'board', label: 'Board', icon: LayoutGrid, badge: (snapshot?.board?.taskCount || 0) > 0 ? `${snapshot?.board?.taskCount}` : undefined },
     { id: 'mailbox', label: 'Mailbox', icon: Mail, badge: totalMessagesCount ? `${totalMessagesCount}` : undefined },
     { id: 'agents', label: 'AI Agents', icon: Bot, badge: connectedAgentsCount ? `${connectedAgentsCount}` : undefined },
+    { id: 'apps', label: 'Apps', icon: Plug },
     { id: 'timeline', label: 'Activity', icon: Activity },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];

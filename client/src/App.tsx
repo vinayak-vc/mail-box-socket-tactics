@@ -11,6 +11,7 @@ import { MessageLogsView } from './views/MessageLogsView';
 import { ActivityTimelineView } from './views/ActivityTimelineView';
 import { AiUsageView } from './views/AiUsageView';
 import { SetupResult } from './components/SetupResult';
+import { AppsView } from './views/AppsView';
 import { AddAgentWizard } from './views/AddAgentWizard';
 import { SettingsView } from './views/SettingsView';
 import { KanbanBoardView } from './views/KanbanBoardView';
@@ -23,7 +24,7 @@ export const App: React.FC = () => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const tabParam = params.get('tab') as NavTab;
-      const validTabs: NavTab[] = ['progress', 'needs-you', 'overview', 'agents', 'tasks', 'board', 'mailbox', 'logs', 'timeline', 'ai-usage', 'add-agent', 'settings'];
+      const validTabs: NavTab[] = ['progress', 'needs-you', 'overview', 'agents', 'tasks', 'board', 'mailbox', 'logs', 'timeline', 'ai-usage', 'apps', 'add-agent', 'settings'];
       if (tabParam && validTabs.includes(tabParam)) return tabParam;
       const hash = window.location.hash.replace(/^#/, '') as NavTab;
       if (hash && validTabs.includes(hash)) return hash;
@@ -112,6 +113,8 @@ export const App: React.FC = () => {
     switch (activeTab) {
       case 'progress':
         return <ProgressView />;
+      case 'apps':
+        return <AppsView />;
       case 'needs-you':
         return <NeedsYouView projectId={snapshot?.project?.id || 'default'} onRefresh={refreshSnapshot} />;
       case 'overview':

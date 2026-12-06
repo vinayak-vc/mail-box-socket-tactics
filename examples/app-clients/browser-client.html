@@ -1,0 +1,43 @@
+<!doctype html>
+<!-- Minimal browser client for the MailSocket app gateway.
+     Open this file in a browser on the same PC, paste the app name and token from the dashboard Apps tab, ask a question.
+     A token typed into a web page is only safe for a page you control: do not put an app token into a public web site.
+     The broker only accepts local connections by default (ws://127.0.0.1:8765). -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MailSocket app client</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 640px; margin: 16px auto; padding: 0 16px; }
+    input, textarea, button { width: 100%; box-sizing: border-box; margin: 4px 0; padding: 8px; font: inherit; }
+    pre { white-space: pre-wrap; background: #f3f3f3; padding: 8px; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <h1>Ask the AI</h1>
+  <input id="url" value="ws://127.0.0.1:8765" aria-label="Broker URL">
+  <input id="app" placeholder="app name, e.g. twinarchitect" aria-label="App name">
+  <input id="token" type="password" placeholder="app token" aria-label="App token">
+  <textarea id="q" rows="3" aria-label="Question">Hello, are you there?</textarea>
+  <button id="ask">Ask</button>
+  <pre id="out">(answer appears here)</pre>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    $('ask').onclick = () => {
+      const requestId = 'req-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8); // reuse it when you retry
+      const ws = new WebSocket($('url').value);
+      $('out').textContent = 'connecting...';
+      ws.onopen = () => ws.send(JSON.stringify({ type: 'APP_AUTH', app: $('app').value.trim(), token: $('token').value }));
+      ws.onmessage = (e) => {
+        const f = JSON.parse(e.data);
+        if (f.type === 'APP_AUTH_OK') ws.send(JSON.stringify({ type: 'APP_REQUEST', requestId, requestType: 'chat', payload: $('q').value }));
+        else if (f.type === 'APP_ACK') $('out').textContent = 'queued, waiting for an AI...';
+        else if (f.type === 'APP_RESPONSE' && f.requestId === requestId) { $('out').textContent = typeof f.payload === 'string' ? f.payload : JSON.stringify(f.payload, null, 2); ws.close(); }
+        else if (f.type === 'APP_ERROR') { $('out').textContent = 'error ' + f.code + ': ' + f.message; ws.close(); }
+      };
+      ws.onerror = () => { $('out').textContent = 'cannot connect to ' + $('url').value; };
+    };
+  </script>
+</body>
+</html>

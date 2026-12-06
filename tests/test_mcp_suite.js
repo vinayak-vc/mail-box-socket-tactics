@@ -87,7 +87,7 @@ TASK: Verify hit collision math on Greystone sword sweep
   try {
     const listRes = await mcpClaude.handleRequest({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     const tools = listRes.result.tools;
-    assert.strictEqual(tools.length, 26, 'Must expose all 26 domain tools (16 core + 5 board + list_projects + 3 search/thread/unread + get_my_work)');
+    assert.strictEqual(tools.length, 30, 'Must expose all 30 domain tools (16 core + 5 board + list_projects + 3 search/thread/unread + get_my_work + 4 app-request tools)');
 
     const requiredTools = [
       'list_projects', 'get_team_status', 'get_my_identity', 'get_pending_messages',

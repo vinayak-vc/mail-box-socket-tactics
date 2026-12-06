@@ -29,6 +29,8 @@ const { computeMessageChecksum, detectIntegrityViolations } = require('../domain
 const { computeFlowMetrics } = require('../domain/FlowMetricsService');
 const { backupProject } = require('../ops/BackupManager');
 const { runDoctor } = require('../ops/Doctor');
+const AppGateway = require('../gateway/AppGateway');
+const HeadlessResponder = require('../gateway/HeadlessResponder');
 const { readJsonFile, LOCAL_CONFIG_PATH } = require('../config/ConfigLoader');
 const AgentConfigInstaller = require('../setup/AgentConfigInstaller');
 const { normalizeProjects, LEGACY_PROJECT_ID, findProjectByMailboxPath } = require('../config/ProjectConfig');
@@ -93,6 +95,30 @@ class EventBroker {
     this.logger = new ActivityLogger({
       logFilePath: config.logFilePath
     });
+
+    // App gateway: applications ask an AI a question over the socket (see src/gateway/AppGateway.js)
+    const gatewayDataDir = config.registryPath ? path.dirname(config.registryPath) : path.resolve(__dirname, '../../data');
+    this.appGateway = new AppGateway({
+      now: () => this.now(),
+      appsPath: config.appsPath || path.join(gatewayDataDir, 'apps.json'),
+      requestsPath: config.appRequestsPath || path.join(gatewayDataDir, 'app_requests.json'),
+      limits: config.appGateway || {},
+      apps: config.apps || {}
+    });
+    this.appRequestSockets = new Map(); // "app:requestId" -> socket that sent it
+    this.appSweepIntervalMs = config.appSweepIntervalMs || 1000;
+    this.appSweepTimer = null;
+    this.appGateway.on('queued', (r) => this._onAppRequestQueued(r));
+    this.appGateway.on('picked', (r) => this._onAppRequestPicked(r));
+    this.appGateway.on('settled', (r) => this._onAppRequestSettled(r));
+    this.appGateway.on('revoked', (name) => this._closeAppSockets(name));
+    // Headless fallback answerer: inert unless the owner switches it on for an app (see src/gateway/HeadlessResponder.js)
+    this.headlessResponder = new HeadlessResponder({
+      gateway: this.appGateway,
+      logger: this.logger,
+      dataDir: path.join(gatewayDataDir, 'app-gateway'),
+      ...(config.headless || {})
+    }).attach();
 
     this.serviceController = new ServiceController({
       projectRoot: path.resolve(__dirname, '../..'),
@@ -500,6 +526,8 @@ class EventBroker {
     this.heartbeatTimer = setInterval(() => this.runHeartbeat(), this.heartbeatIntervalMs);
     this.stalledTimer = setInterval(() => this.checkStalledMessages(), this.stalledCheckIntervalMs);
     if (this.stalledTimer.unref) this.stalledTimer.unref();
+    this.appSweepTimer = setInterval(() => this.appGateway.sweep(), this.appSweepIntervalMs);
+    if (this.appSweepTimer.unref) this.appSweepTimer.unref();
     const backupEnabled = this.backupConfig.enabled !== false;
     if (backupEnabled) {
       const intervalMs = this.backupIntervalMs || ((this.backupConfig.intervalHours || 24) * 60 * 60 * 1000);
@@ -561,8 +589,14 @@ class EventBroker {
       }
     });
 
+    ws.on('pong', () => { clientState.isAlive = true; });
+
     ws.on('close', () => {
       clearTimeout(authTimeout);
+      if (clientState.isApp) {
+        this._onAppDisconnected(ws, clientState);
+        return;
+      }
       const agentId = clientState.agentId || 'unauthenticated';
       console.log(`[EventBroker] Client disconnected: ${agentId}`);
       this.clients.delete(ws);
@@ -604,6 +638,9 @@ class EventBroker {
   handleClientMessage(ws, clientState, msg, authTimeout) {
     // 1. Unauthenticated client can ONLY send AUTH_REQUEST
     if (!clientState.authenticated) {
+      if (msg.type === 'APP_AUTH') {
+        return this._handleAppAuth(ws, clientState, msg, authTimeout);
+      }
       if (msg.type !== EVENT_TYPES.AUTH_REQUEST) {
         this.metrics.authFailures++;
         console.warn(`[EventBroker] Rejected unauthenticated event type '${msg.type}'`);
@@ -635,6 +672,7 @@ class EventBroker {
       clientState.agentId = normalizeAgentId(msg.agentId) || 'UnknownAgent';
       clientState.workerId = msg.workerId || null;
       clientState.instanceId = msg.instanceId ? String(msg.instanceId).slice(0, 128) : null;
+      clientState.responder = msg.responder === true; // wants APP_REQUEST_NOTIFY (the app-watch watcher sets this)
 
       // Optional project scope: a client that lists projects only receives their notifications
       if (Array.isArray(msg.projects) && msg.projects.length > 0) {
@@ -714,6 +752,7 @@ class EventBroker {
     }
 
     // 2. Authenticated operations
+    if (clientState.isApp) return this._handleAppMessage(ws, clientState, msg);
     switch (msg.type) {
       case EVENT_TYPES.SUBSCRIBE: {
         const requested = Array.isArray(msg.channels) ? msg.channels : [msg.channel || clientState.agentId];
@@ -832,7 +871,8 @@ class EventBroker {
 
       state.isAlive = false;
       try {
-        ws.send(JSON.stringify({ type: EVENT_TYPES.PING, timestamp: new Date().toISOString() }));
+        if (state.isApp) ws.ping();
+        else ws.send(JSON.stringify({ type: EVENT_TYPES.PING, timestamp: new Date().toISOString() }));
       } catch (err) {
         ws.terminate();
         this.clients.delete(ws);
@@ -899,10 +939,320 @@ class EventBroker {
   /**
    * Scans open/pending tasks across projects for unclaimed messages past stalledThresholdMs.
    */
+  // ─── App gateway ────────────────────────────────────────────
+
+  /**
+   * HTTP side of the gateway.
+   *  Responders (any valid token; with the shared token the body/query must name the agent):
+   *    GET  /api/app-requests?state=queued&app=   list requests (payload included)
+   *    POST /api/app-requests/claim  { requestId, app? }
+   *    POST /api/app-requests/reply  { requestId, app?, payload }
+   *    POST /api/app-requests/fail   { requestId, app?, code?, message? }
+   *  Owner only (shared token + local request, never a per-agent token):
+   *    GET /api/apps, POST /api/apps {name}, POST /api/apps/:name/rotate|revoke|headless, DELETE /api/apps/:name,
+   *    GET /api/app-requests/log
+   * Tokens are only ever returned by create and rotate, once.
+   */
+  async _handleGatewayHttp(req, res, url, identity, readJsonBody) {
+    const send = (status, obj) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(obj));
+    };
+    if (!identity.ok) {
+      this.metrics.authFailures++;
+      return send(401, { error: 'Unauthorized' });
+    }
+    const p = url.pathname;
+    const isOwner = identity.isShared && this.isLocalBrowserRequest(req);
+    const ownerOnly = () => {
+      if (isOwner) return true;
+      send(403, { error: 'Forbidden: app management needs the owner token from a local request' });
+      return false;
+    };
+    const agentFor = (body) => {
+      if (identity.agent) return normalizeAgentId(identity.agent) || identity.agent;
+      const named = body && body.agent ? body.agent : url.searchParams.get('agent');
+      return named ? (normalizeAgentId(named) || String(named)) : null;
+    };
+    const gw = this.appGateway;
+    try {
+      // ── responders
+      if (req.method === 'GET' && p === '/api/app-requests') {
+        const list = gw.list({ state: url.searchParams.get('state') || undefined, app: url.searchParams.get('app') || undefined, limit: url.searchParams.get('limit') || undefined });
+        return send(200, { requests: list.map(r => AppGateway.view(r)) });
+      }
+      if (req.method === 'GET' && p === '/api/app-requests/log') {
+        if (!ownerOnly()) return;
+        const list = gw.list({ app: url.searchParams.get('app') || undefined, limit: Number(url.searchParams.get('limit')) || 100 });
+        return send(200, { requests: list.reverse().map(r => AppGateway.view(r, { previewChars: 160 })) });
+      }
+      if (req.method === 'POST' && ['/api/app-requests/claim', '/api/app-requests/reply', '/api/app-requests/fail'].includes(p)) {
+        const body = await readJsonBody();
+        const agent = agentFor(body);
+        if (!agent) return send(400, { error: 'agent is required when the shared token is used' });
+        const found = gw.findByRequestId(String(body.requestId || ''), body.app ? String(body.app) : null);
+        if (found.error) return send(found.error.code === 'AMBIGUOUS' ? 400 : 404, { error: found.error.message, code: found.error.code });
+        const r = found.record;
+        const result = p.endsWith('/claim') ? gw.claim(r.app, r.requestId, agent)
+          : p.endsWith('/reply') ? gw.answer(r.app, r.requestId, agent, body.payload)
+          : gw.fail(r.app, r.requestId, agent, body.code, body.message);
+        if (result.error) return send(result.error.code === 'NOT_AVAILABLE' || result.error.code === 'NOT_YOURS' ? 409 : result.error.code === 'NOT_FOUND' ? 404 : 400, { error: result.error.message, code: result.error.code });
+        return send(200, { success: true, request: AppGateway.view(result.record) });
+      }
+
+      // ── owner: app management
+      if (req.method === 'GET' && p === '/api/apps') {
+        if (!ownerOnly()) return;
+        return send(200, { apps: this.appsOverview() });
+      }
+      if (req.method === 'POST' && p === '/api/apps') {
+        if (!ownerOnly()) return;
+        const body = await readJsonBody();
+        const created = gw.createApp(body.name);
+        this.logger.log({ level: 'INFO', type: 'APP_CREATED', summary: `App '${created.name}' created.`, details: { app: created.name } });
+        return send(201, { app: created.name, token: created.token, note: 'Copy the token now: it is shown once and is not stored.' });
+      }
+      const m = /^\/api\/apps\/([^/]+)(?:\/(rotate|revoke|headless))?$/.exec(p);
+      if (m) {
+        if (!ownerOnly()) return;
+        const name = decodeURIComponent(m[1]);
+        if (!gw.getApp(name)) return send(404, { error: `Unknown app '${name}'` });
+        if (req.method === 'POST' && m[2] === 'rotate') {
+          const rotated = gw.rotateApp(name);
+          this._closeAppSockets(rotated.name);
+          this.logger.log({ level: 'INFO', type: 'APP_TOKEN_ROTATED', summary: `App '${rotated.name}' token rotated.`, details: { app: rotated.name } });
+          return send(200, { app: rotated.name, token: rotated.token, note: 'Copy the token now: it is shown once and is not stored.' });
+        }
+        if (req.method === 'POST' && m[2] === 'revoke') {
+          gw.revokeApp(name);
+          this.logger.log({ level: 'WARN', type: 'APP_REVOKED', summary: `App '${name}' revoked.`, details: { app: name } });
+          return send(200, { app: name, revoked: true });
+        }
+        if (req.method === 'POST' && m[2] === 'headless') {
+          const body = await readJsonBody();
+          const headless = gw.setHeadless(name, { enabled: body.enabled === true });
+          this.logger.log({ level: 'WARN', type: 'APP_HEADLESS_CHANGED', summary: `Headless responder for app '${name}' is now ${headless.enabled ? 'ON' : 'OFF'}.`, details: { app: name, enabled: headless.enabled } });
+          return send(200, { app: name, headless });
+        }
+        if (req.method === 'DELETE' && !m[2]) {
+          gw.deleteApp(name);
+          this.logger.log({ level: 'WARN', type: 'APP_DELETED', summary: `App '${name}' deleted.`, details: { app: name } });
+          return send(200, { app: name, deleted: true });
+        }
+      }
+      return send(404, { error: 'Not found' });
+    } catch (err) {
+      return send(err.statusCode || 400, { error: err.message });
+    }
+  }
+
+  _handleAppAuth(ws, clientState, msg, authTimeout) {
+    const name = AppGateway.normalizeAppName(msg.app);
+    if (!name || !this.appGateway.verifyApp(name, msg.token)) {
+      this.metrics.authFailures++;
+      this.logger.log({ level: 'WARN', type: 'APP_AUTH_FAILED', summary: 'An app connection failed authentication.' });
+      try { ws.send(JSON.stringify({ type: 'APP_ERROR', code: 'UNAUTHORIZED', message: 'Invalid app credentials' })); } catch (_) {}
+      return ws.terminate();
+    }
+    clearTimeout(authTimeout);
+    clientState.authenticated = true;
+    clientState.isApp = true;
+    clientState.appName = name;
+    clientState.agentId = null;
+    clientState.appRequestTimes = [];
+    this.logger.log({ level: 'INFO', type: 'APP_CONNECTED', summary: `App '${name}' connected.`, details: { app: name } });
+    this.broadcastDashboardEvent('APP_STATUS_CHANGE', { app: name, online: true });
+    try { ws.send(JSON.stringify({ type: 'APP_AUTH_OK', app: name })); } catch (_) {}
+  }
+
+  _handleAppMessage(ws, clientState, msg) {
+    const send = (obj) => { try { ws.send(JSON.stringify(obj)); } catch (_) {} };
+    if (msg.type === 'APP_REQUEST') {
+      // the envelope field "type" is APP_REQUEST, so the kind of request travels as "requestType"
+      const result = this.appGateway.submit(clientState.appName, { ...msg, type: msg.requestType });
+      if (result.error) {
+        return send({ type: 'APP_ERROR', requestId: typeof msg.requestId === 'string' ? msg.requestId : null, code: result.error.code, message: result.error.message });
+      }
+      const rec = result.record;
+      this.appRequestSockets.set(`${rec.app}:${rec.requestId}`, ws);
+      if (result.duplicate && rec.state === 'answered') {
+        return send({ type: 'APP_RESPONSE', requestId: rec.requestId, payload: rec.answer });
+      }
+      if (result.duplicate && (rec.state === 'failed' || rec.state === 'expired')) {
+        return send({ type: 'APP_ERROR', requestId: rec.requestId, code: rec.error && rec.error.code, message: rec.error && rec.error.message });
+      }
+      return send({ type: 'APP_ACK', requestId: rec.requestId, state: rec.state === 'picked' ? 'picked' : 'queued' });
+    }
+    if (msg.type === 'PONG') { clientState.isAlive = true; return; }
+    send({ type: 'APP_ERROR', requestId: typeof msg.requestId === 'string' ? msg.requestId : null, code: 'BAD_REQUEST', message: `Unsupported message type '${String(msg.type).slice(0, 40)}' for an app connection` });
+  }
+
+  _appSockets(name) {
+    const out = [];
+    for (const [ws, st] of this.clients.entries()) {
+      if (st.isApp && st.authenticated && st.appName === name) out.push(ws);
+    }
+    return out;
+  }
+
+  _closeAppSockets(name) {
+    for (const ws of this._appSockets(name)) {
+      try { ws.send(JSON.stringify({ type: 'APP_ERROR', code: 'UNAUTHORIZED', message: 'This app token was revoked' })); } catch (_) {}
+      try { ws.terminate(); } catch (_) {}
+      this.clients.delete(ws);
+    }
+  }
+
+  _onAppDisconnected(ws, clientState) {
+    this.clients.delete(ws);
+    const name = clientState.appName;
+    if (this._appSockets(name).length > 0) return;
+    this.logger.log({ level: 'INFO', type: 'APP_DISCONNECTED', summary: `App '${name}' disconnected.`, details: { app: name } });
+    this.broadcastDashboardEvent('APP_STATUS_CHANGE', { app: name, online: false });
+  }
+
+  _onAppRequestQueued(r) {
+    this.logger.log({
+      level: 'INFO', type: 'APP_REQUEST_QUEUED',
+      summary: `App '${r.app}' request ${r.requestId} (${r.type}, ${r.payloadBytes} bytes) queued.`,
+      details: { app: r.app, requestId: r.requestId, type: r.type, bytes: r.payloadBytes }
+    });
+    const preview = AppGateway.view(r, { previewChars: 120 }).payloadPreview;
+    for (const [ws, st] of this.clients.entries()) {
+      if (!st.authenticated || st.isApp || !st.responder) continue;
+      try {
+        ws.send(JSON.stringify({ type: 'APP_REQUEST_NOTIFY', requestId: r.requestId, app: r.app, requestType: r.type, preview }));
+      } catch (_) { /* a dead responder socket is cleaned up by the heartbeat */ }
+    }
+    this.broadcastDashboardEvent('APP_REQUEST_EVENT', { app: r.app, requestId: r.requestId, state: 'queued' });
+  }
+
+  _onAppRequestPicked(r) {
+    this.logger.log({ level: 'INFO', type: 'APP_REQUEST_PICKED', agentId: r.pickedBy, summary: `${r.pickedBy} picked app request ${r.requestId} from '${r.app}'.`, details: { app: r.app, requestId: r.requestId } });
+    this.broadcastDashboardEvent('APP_REQUEST_EVENT', { app: r.app, requestId: r.requestId, state: 'picked' });
+  }
+
+  _onAppRequestSettled(r) {
+    const key = `${r.app}:${r.requestId}`;
+    let ws = this.appRequestSockets.get(key);
+    this.appRequestSockets.delete(key);
+    const frame = r.state === 'answered'
+      ? { type: 'APP_RESPONSE', requestId: r.requestId, payload: r.answer }
+      : { type: 'APP_ERROR', requestId: r.requestId, code: r.error && r.error.code, message: r.error && r.error.message };
+    if (!ws || ws.readyState !== WebSocket.OPEN) ws = this._appSockets(r.app)[0] || null; // the sender reconnected: use the live socket
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try { ws.send(JSON.stringify(frame)); } catch (_) {}
+    }
+    this.logger.log({
+      level: r.state === 'answered' ? 'INFO' : 'WARN',
+      type: r.state === 'answered' ? 'APP_REQUEST_ANSWERED' : 'APP_REQUEST_FAILED',
+      agentId: r.pickedBy || undefined,
+      summary: r.state === 'answered'
+        ? `App request ${r.requestId} from '${r.app}' answered by ${r.pickedBy}.`
+        : `App request ${r.requestId} from '${r.app}' ended: ${r.error && r.error.code}.`,
+      details: { app: r.app, requestId: r.requestId, code: r.error && r.error.code }
+    });
+    this.broadcastDashboardEvent('APP_REQUEST_EVENT', { app: r.app, requestId: r.requestId, state: r.state });
+  }
+
+  /** Dashboard view of the apps: no secrets. */
+  appsOverview() {
+    const stats = this.appGateway.stats();
+    return this.appGateway.listApps().map(a => ({
+      ...a,
+      online: this._appSockets(a.name).length > 0,
+      stats: stats[a.name] || { queued: 0, picked: 0, answered: 0, failed: 0, expired: 0, lastAnsweredAt: null }
+    }));
+  }
+
+  /**
+   * Owner items that are not mailbox messages or cards: mailbox edits, paused agent loops (both with a button in the
+   * dashboard) and app requests nobody answered recently.
+   */
+  _needsYouExtras(ctx) {
+    const items = [];
+    for (const a of (ctx.stateStore ? ctx.stateStore.getIntegrityAlerts() : [])) items.push(a);
+    for (const lp of (this.loopDetector ? this.loopDetector.getPausedPairs(ctx.id) : [])) {
+      items.push({
+        kind: 'loop_suspected',
+        pair: lp.pairKey,
+        agentA: lp.agentA,
+        agentB: lp.agentB,
+        heldCount: lp.heldCount || 0,
+        project: ctx.id,
+        summary: `Loop suspected between ${lp.agentA} and ${lp.agentB} (${lp.heldCount || 0} held)`
+      });
+    }
+    const since = this.now() - 30 * 60 * 1000;
+    const unanswered = {};
+    for (const r of this.appGateway.list({ state: 'expired' })) {
+      if (r.error && r.error.code === 'NO_AGENT_AVAILABLE' && r.answeredAt >= since) {
+        const u = unanswered[r.app] || (unanswered[r.app] = { count: 0, lastAt: 0 });
+        u.count++;
+        u.lastAt = Math.max(u.lastAt, r.answeredAt);
+      }
+    }
+    for (const [app, u] of Object.entries(unanswered)) {
+      items.push({
+        kind: 'app_unanswered',
+        app,
+        count: u.count,
+        lastAt: u.lastAt,
+        summary: `App '${app}' sent ${u.count} request(s) in the last 30 minutes that no AI answered. Open a Claude or Antigravity chat and start npm run app-watch (see the Apps tab).`
+      });
+    }
+    return items;
+  }
+
+  /** When any card of the project last changed (moved, edited or commented), in ms. 0 when unknown. */
+  _boardChangedAtMs(ctx) {
+    try {
+      const board = ctx && ctx.services && ctx.services.boardService ? ctx.services.boardService.getBoard() : null;
+      let latest = 0;
+      for (const t of (board && board.tasks) || []) {
+        const ms = Date.parse(t.updatedAt);
+        if (Number.isFinite(ms) && ms > latest) latest = ms;
+      }
+      return latest;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /** One note to the owner per pause, so held messages are never silent. Never throws. */
+  _postLoopNote(ctx, a, b, count) {
+    try {
+      const svc = ctx && ctx.services && ctx.services.mailboxService;
+      if (!svc || typeof svc.postMessage !== 'function') return;
+      Promise.resolve(svc.postMessage({
+        as: 'C',
+        to: 'H',
+        body: `MailSocket loop protection: ${a} <-> ${b} exchanged ${count} messages in a row with no card moved and no status change, so delivery between them is paused. Messages sent now are held (they stay in the mailbox file). Open Needs You and press Resume, or wait: the pause ends by itself after 15 minutes without a new held message.`
+      })).catch(() => {});
+    } catch (_) { /* a note that cannot be written must not break dispatch */ }
+  }
+
+  /** Ends loop pauses that nobody resumed and delivers the messages they held. */
+  _expireLoopPauses(nowMs, projectCtx = null) {
+    const targets = projectCtx ? [projectCtx] : Array.from(this.projects.values());
+    for (const ctx of targets) {
+      for (const pause of this.loopDetector.expireStale(nowMs, ctx.id)) {
+        this.logger.log({
+          level: 'INFO',
+          type: 'LOOP_PAUSE_EXPIRED',
+          project: ctx.id,
+          summary: `Loop pause between ${pause.agentA} and ${pause.agentB} expired after 15 minutes without new held messages; delivering ${pause.heldMessages.length} held message(s)`
+        });
+        for (const held of pause.heldMessages) this.publishMessage(held, ctx);
+      }
+    }
+  }
+
   checkStalledMessages(projectCtx = null) {
     const targets = projectCtx ? [projectCtx] : Array.from(this.projects.values());
     const nowMs = this.now();
     const newlyStalled = [];
+    this._expireLoopPauses(nowMs, projectCtx);
 
     for (const ctx of targets) {
       const store = ctx.stateStore;
@@ -992,7 +1342,7 @@ class EventBroker {
 
     if (!redispatch && !this._isBroadcastOrOwner(recipientStr)) {
       if (this.loopDetector.isPaused(ctx.id, msg.sender, recipientStr)) {
-        this.loopDetector.holdMessage(ctx.id, msg.sender, recipientStr, msg);
+        this.loopDetector.holdMessage(ctx.id, msg.sender, recipientStr, msg, this.now());
         this.logger.log({
           level: 'WARN',
           type: 'MESSAGE_HELD',
@@ -1010,7 +1360,8 @@ class EventBroker {
         status: msg.status,
         timestampMs: this.now(),
         threshold: ctx.def && ctx.def.loop && ctx.def.loop.threshold,
-        windowMs: ctx.def && ctx.def.loop && ctx.def.loop.windowMs
+        windowMs: ctx.def && ctx.def.loop && ctx.def.loop.windowMs,
+        boardChangedAtMs: this._boardChangedAtMs(ctx)
       });
       if (loopRes.loopDetected) {
         this.logger.log({
@@ -1019,8 +1370,9 @@ class EventBroker {
           project: ctx.id,
           messageId,
           agentId: msg.sender,
-          summary: `Loop suspected between ${msg.sender} and ${recipientStr} (${loopRes.count} consecutive messages); auto-dispatch paused`
+          summary: `Loop suspected between ${msg.sender} and ${recipientStr} (${loopRes.count} consecutive messages with no card or status change); auto-dispatch paused`
         });
+        this._postLoopNote(ctx, msg.sender, recipientStr, loopRes.count);
         return 0;
       }
     }
@@ -1725,6 +2077,11 @@ class EventBroker {
       return;
     }
 
+    // App gateway: responders (agent tokens) and the owner's app management
+    if (/^\/api\/(apps|app-requests)(\/|$)/.test(url.pathname)) {
+      return this._handleGatewayHttp(req, res, url, resolveHttpIdentity(), readJsonBody);
+    }
+
     // GET /api/doctor (run Doctor health checks; requires auth + local request)
     if (req.method === 'GET' && url.pathname === '/api/doctor') {
       if (!verifyAuth()) {
@@ -1847,18 +2204,8 @@ class EventBroker {
         const boardTasks = ctx.boardStore ? (ctx.boardStore.getBoard().tasks || []) : [];
         const stalledMessages = ctx.stateStore ? ctx.stateStore.getStalledTasks() : [];
         const items = getNeedsYouItems({ messages, boardTasks, stalledMessages });
-        const integrityAlerts = ctx.stateStore ? ctx.stateStore.getIntegrityAlerts() : [];
         const pausedLoops = this.loopDetector ? this.loopDetector.getPausedPairs(ctx.id) : [];
-        const loopItems = pausedLoops.map(lp => ({
-          kind: 'loop_suspected',
-          pair: lp.pairKey,
-          agentA: lp.agentA,
-          agentB: lp.agentB,
-          heldCount: lp.heldCount || 0,
-          project: ctx.id,
-          summary: `Loop suspected between ${lp.agentA} and ${lp.agentB} (${lp.heldCount || 0} held)`
-        }));
-        const allItems = [...items, ...integrityAlerts, ...loopItems];
+        const allItems = [...items, ...this._needsYouExtras(ctx)];
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ project: ctx.id, count: allItems.length, items: allItems, pausedLoops }));
       }).catch((err) => {
@@ -2044,7 +2391,7 @@ class EventBroker {
             messages,
             boardTasks: ctx.boardStore ? (ctx.boardStore.getBoard().tasks || []) : [],
             stalledMessages: ctx.stateStore.getStalledTasks()
-          }).length,
+          }).length + this._needsYouExtras(ctx).length,
           usage: this.domainServices ? this.domainServices.usageService.getUsageSummary() : null,
           board: ctx.services.boardService.getBoard(),
           logs: this.logger.getEvents({ limit: 100, project: ctx.id })
@@ -2893,6 +3240,11 @@ class EventBroker {
       clearInterval(this.backupTimer);
       this.backupTimer = null;
     }
+    if (this.appSweepTimer) {
+      clearInterval(this.appSweepTimer);
+      this.appSweepTimer = null;
+    }
+    if (this.headlessResponder) this.headlessResponder.detach();
 
     for (const ctx of this.projects.values()) {
       if (ctx.watcher) ctx.watcher.stop();

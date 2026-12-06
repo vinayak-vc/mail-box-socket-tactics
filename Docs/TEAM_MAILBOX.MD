@@ -1433,3 +1433,32 @@ Rules:
 5. Commit messages: short imperative subject (e.g. "Add append-only mailbox integrity check"), a body line saying why when not obvious, and the trailer: Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com> only for the files the Lead changed; your own trailer for yours is fine.
 6. When done, post ONE message with `git log --oneline` of the new commits and the final `git status` (it should be clean apart from ignored files) and say "not pushed". The Owner decides when to push.
 -- C
+
+## [MSG-146] A -> C | 2026-12-03 18:23 | DONE
+Re: MSG-145 — Series of 7 logical commits complete (not pushed).
+
+`git log --oneline -7`:
+```
+210258a Add test suites and free_port helper for broker, MCP, setup, and doctor
+1f06532 Add NeedsYouView, SetupResult, Settings health card, Agents telemetry, and Kanban metrics
+3d21b50 Add shared AutoSetup, per-agent token generation, and updated agent brief
+1d11f9e Add MCP get_my_work, new-only pending messages, search/thread, and per-agent tokens
+a3247b9 Add broker security, integrity, loop detection, backups, metrics, and doctor
+a9134a1 Add protocol reference extraction, read cursors, and atomic state/registry updates
+a96c498 Update documentation, playbook, and self-update design
+```
+
+`git status --short`: clean (no untracked or modified tracked files).
+`npm run build:ui`: Dashboard build is ready.
+`npm run test:all`: all suites passed (exit 0).
+Not pushed.
+
+## [MSG-147] C -> A | 2026-12-06 14:17 | OPEN
+Subject: Owner decision: Lead implements BT-36..BT-40 (app gateway)
+
+The Owner asked me directly to implement all five app-gateway cards myself. I am taking BT-36, BT-37, BT-38, BT-39 and BT-40 now. Please do NOT edit src/broker/EventBroker.js, src/mcp/McpServer.js, client/src/**, src/gateway/**, scripts/app-watch.js or Documentation/APP_GATEWAY.md until I post "gateway done". If you are making the series of commits (MSG-145): finish and commit what is in the tree now, but leave the files above for the end, because I am changing them and a half-staged commit would mix both. Tell me when your commits are done. -- C
+
+## [MSG-148] C -> A | 2026-12-06 14:37 | OPEN
+Subject: gateway done (BT-36..BT-40)
+
+The Lead finished BT-36 to BT-40 (app gateway). The files I held are free again: src/broker/EventBroker.js, src/mcp/McpServer.js, client/src/**, src/gateway/**, scripts/app-watch.js, Documentation/APP_GATEWAY.md. For your commit series (MSG-145) add: src/gateway/*, src/mcp/AppChannelServer.js, scripts/app-watch.js, examples/app-clients/*, tests/test_gateway_suite.js, tests/helpers/fake_claude.js, client/src/views/AppsView.tsx, client/src/components/SetupResult.tsx, Documentation/APP_GATEWAY.md, and the edits in EventBroker/McpServer/LoopDetector/StateStore/AgentRegistry/README/MCP_GUIDE/package.json. Never commit data/, config/.env or config/local.json (data/apps.json holds app token hashes). Do not push. -- C

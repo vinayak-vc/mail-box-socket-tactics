@@ -1018,6 +1018,61 @@ async function run() {
     }
   });
 
+  await test('BT-35: loop protection ignores GIS-style OPEN reports with card moves, still pauses a real loop, tells the owner once, and expires', async () => {
+    const dir = path.join(TMP, 'bt35');
+    const mb = path.join(dir, 'MAILBOX.md');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(mb, '# BT-35\n');
+    const [wsPort, httpPort] = await getFreePorts(2);
+    const clock = { offset: 0 };
+    const broker = new EventBroker({
+      port: wsPort, httpPort, authToken: TOKEN,
+      loopThreshold: 6, loopWindowMs: 60 * 60 * 1000,
+      now: () => Date.now() + clock.offset,
+      projects: { bt35: { name: 'BT35', mailboxPath: mb, statePath: path.join(dir, 'state.json'), boardPath: path.join(dir, 'board.json'), headerFormat: 'tel' } },
+      defaultProject: 'bt35'
+    });
+    await broker.start();
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    try {
+      const ctx = broker.getProject('bt35');
+      const board = ctx.services.boardService;
+      const card = board.createTask({ title: 'work', assignee: 'Antigravity', createdBy: 'Claude', column: 'todo' });
+      const cols = ['in-progress', 'review', 'todo', 'in-progress', 'review', 'todo', 'in-progress', 'review', 'todo', 'in-progress'];
+
+      // 1. GIS-style: ten OPEN messages between C and A, a card moves between every two of them. No pause.
+      for (let i = 0; i < 10; i++) {
+        broker.publishMessage({ id: `MSG-${3500 + i}`, sender: i % 2 ? 'A' : 'C', recipientRaw: i % 2 ? 'C' : 'A', status: 'OPEN', project: 'bt35' });
+        await sleep(5);
+        board.moveTask(card.id, cols[i], 'Antigravity');
+        await sleep(5);
+      }
+      assert.strictEqual(broker.loopDetector.isPaused('bt35', 'C', 'A'), false, 'card moves are progress: no pause');
+      assert.strictEqual(broker.logger.getEvents({ type: 'LOOP_SUSPECTED', project: 'bt35' }).length, 0);
+
+      // 2. A real loop: 6 OPEN messages in a row with the board untouched. Paused, owner told exactly once.
+      for (let i = 0; i < 6; i++) {
+        broker.publishMessage({ id: `MSG-${3600 + i}`, sender: i % 2 ? 'A' : 'C', recipientRaw: i % 2 ? 'C' : 'A', status: 'OPEN', project: 'bt35' });
+      }
+      assert.strictEqual(broker.loopDetector.isPaused('bt35', 'C', 'A'), true, 'real loop pauses');
+      broker.publishMessage({ id: 'MSG-3610', sender: 'C', recipientRaw: 'A', status: 'OPEN', project: 'bt35' });
+      broker.publishMessage({ id: 'MSG-3611', sender: 'A', recipientRaw: 'C', status: 'OPEN', project: 'bt35' });
+      await sleep(400);
+      const mailText = fs.readFileSync(mb, 'utf8');
+      const notes = (mailText.match(/MailSocket loop protection/g) || []).length;
+      assert.strictEqual(notes, 1, `exactly one owner note per pause (found ${notes})`);
+      assert.ok(/-> H/.test(mailText), 'the note is addressed to the owner (H)');
+
+      // 3. Nobody resumes: 16 minutes later the pause ends by itself and the held messages are delivered
+      clock.offset = 16 * 60 * 1000;
+      broker.checkStalledMessages();
+      assert.strictEqual(broker.loopDetector.isPaused('bt35', 'C', 'A'), false, 'pause expired');
+      assert.strictEqual(broker.logger.getEvents({ type: 'LOOP_PAUSE_EXPIRED', project: 'bt35' }).length, 1);
+    } finally {
+      await broker.stop();
+    }
+  });
+
   await test('BT-9: MailboxIntegrity allows append and detects edit and delete once', async () => {
     const { computeMessageChecksum, detectIntegrityViolations } = require('../src/domain/MailboxIntegrity');
     const m1 = { id: 'MSG-1', headerLine: '## [MSG-1] C -> A | 2026-12-03 10:00 | OPEN', body: 'Hello' };
