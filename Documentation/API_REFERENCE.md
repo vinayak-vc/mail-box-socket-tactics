@@ -1,6 +1,6 @@
 # MailSocketTactics Control Center — API Reference
 
-This document specifies the REST HTTP endpoints and WebSocket events exposed by the local Event Broker (`http://127.0.0.1:8766` and `ws://127.0.0.1:8765`).
+This document specifies the REST HTTP endpoints and WebSocket events exposed by the local Event Broker (`http://127.0.0.1:8766` and `ws://127.0.0.1:8765` are the *preferred* ports; when one is busy the broker binds the next free port and publishes the real ports in `<home>/data/runtime.json`, `GET /api/config` and the dashboard Settings).
 
 ---
 

@@ -14,6 +14,29 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# The broker moves off busy ports and writes the ports it really got to <home>\data\runtime.json (src/config/Ports.js).
+# Used only when the port was not given explicitly; a stale file (its process is gone) is ignored.
+function Get-LiveBrokerPorts {
+    # Same order as the app's home folder: MAILSOCKET_HOME, the installed app's user-data folder, then the code folder
+    $homes = @()
+    if ($env:MAILSOCKET_HOME) { $homes += $env:MAILSOCKET_HOME }
+    if ($env:APPDATA) { $homes += (Join-Path $env:APPDATA 'MailSocket') }
+    $homes += (Split-Path -Parent $PSScriptRoot)
+    foreach ($homeDir in $homes) {
+        $file = Join-Path $homeDir 'data\runtime.json'
+        if (-not (Test-Path $file)) { continue }
+        try {
+            $rt = Get-Content -Raw $file | ConvertFrom-Json
+            if ($rt.pid -and (Get-Process -Id ([int]$rt.pid) -ErrorAction SilentlyContinue)) { return $rt }
+        } catch {}
+    }
+    return $null
+}
+if (-not $PSBoundParameters.ContainsKey('WsPort') -and -not $env:MAILBOX_WS_PORT) {
+    $live = Get-LiveBrokerPorts
+    if ($live -and $live.wsPort) { $WsPort = [int]$live.wsPort }
+} elseif (-not $PSBoundParameters.ContainsKey('WsPort')) { $WsPort = [int]$env:MAILBOX_WS_PORT }
+
 # Resolve the broker auth token: explicit -AuthToken, then $env:MAILBOX_AUTH_TOKEN, then config\.env.
 # No built-in default token: the token is a secret and must never be hardcoded.
 if (-not $AuthToken) { $AuthToken = $env:MAILBOX_AUTH_TOKEN }

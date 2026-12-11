@@ -38,7 +38,7 @@ function parseArgs(argv) {
       format: a.format || 'broker',
       status: a.status || 'OPEN',
       projectId: a.project || '',
-      httpPort: a['http-port'] ? Number(a['http-port']) : 8766,
+      httpPort: a['http-port'] ? Number(a['http-port']) : null, // null = the running broker's port (Ports.js)
       authToken: a['auth-token'] || ''
     });
     process.stdout.write(`POSTED ${posted.id}\n`);

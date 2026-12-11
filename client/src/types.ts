@@ -160,6 +160,9 @@ export interface SystemSnapshot {
     host: string;
     port: number;
     httpPort: number;
+    /** The ports asked for; they differ from port/httpPort when a preferred port was busy and the broker moved. */
+    preferredPort?: number;
+    preferredHttpPort?: number;
     uptimeSeconds: number;
     startTime: string;
     metrics: {

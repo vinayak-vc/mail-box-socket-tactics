@@ -20,6 +20,9 @@ class BaseAgentAdapter {
   constructor(options = {}) {
     this.agentId = options.agentId || 'UnknownAgent';
     this.brokerUrl = options.brokerUrl || 'ws://127.0.0.1:8765';
+    // Optional () => url: asked before every (re)connect, so an adapter that outlives a broker restart follows the broker
+    // when it comes back on other ports (see src/config/Ports.js). A static brokerUrl keeps working unchanged.
+    this.resolveBrokerUrl = typeof options.resolveBrokerUrl === 'function' ? options.resolveBrokerUrl : null;
     this.authToken = options.authToken || 'mailbox-socket-secret-token';
     this.mailboxPath = options.mailboxPath || require('../config/Paths').defaultMailboxPath();
     // Multi-project broker: the project this adapter serves (null = legacy, accept any) and its heading format
@@ -110,6 +113,10 @@ class BaseAgentAdapter {
    */
   connect() {
     if (this.isStopping) return;
+
+    if (this.resolveBrokerUrl) {
+      try { this.brokerUrl = this.resolveBrokerUrl() || this.brokerUrl; } catch (_) { /* keep the last known url */ }
+    }
 
     try {
       this.ws = new WebSocket(this.brokerUrl);

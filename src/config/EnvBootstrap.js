@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const Paths = require('./Paths');
+const Ports = require('./Ports');
 
 const PLACEHOLDERS = new Set(['', 'your-secure-random-token-here', 'mailbox-socket-secret-token']);
 const AGENT_TOKEN_KEYS = ['MAILBOX_TOKEN_CLAUDE', 'MAILBOX_TOKEN_CODEX', 'MAILBOX_TOKEN_ANTIGRAVITY'];
@@ -63,9 +64,12 @@ function ensureEnv({ envPath = Paths.envPath(), examplePath = Paths.codePath('co
     message = 'replaced the placeholder MAILBOX_AUTH_TOKEN in config/.env with a random one';
   }
   const agentRes = ensureAgentTokens(next);
-  if (agentRes.text !== text) {
-    fs.writeFileSync(envPath, agentRes.text, { encoding: 'utf8', mode: 0o600 });
+  // Homes created from the old template pin the default ports without anyone choosing that: free them (see Ports.filePort)
+  const finalText = Ports.unpinDefaultsInEnvText(agentRes.text);
+  if (finalText !== text) {
+    fs.writeFileSync(envPath, finalText, { encoding: 'utf8', mode: 0o600 });
     if (agentRes.added > 0) message += ` (+${agentRes.added} per-agent token(s))`;
+    if (finalText !== agentRes.text) message += ' (default port lines in config/.env no longer pin the ports)';
   }
   return { created: false, envPath, message };
 }

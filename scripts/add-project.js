@@ -82,7 +82,8 @@ async function main() {
 
   const input = { name: args.name, id: args.id, headerFormat: args.headerFormat, mailboxPath: args.mailboxPath, docsDir: args.docsDir, workingDir: args.workingDir, welcome: args.welcome };
   const config = loadMergedConfig();
-  const httpPort = (config.broker && config.broker.httpPort) || 8766;
+  // The running broker's port (it moves off busy ports), else the configured one
+  const httpPort = require('../src/config/Ports').resolvePorts({ config: config.broker }).httpPort;
   const token = readToken();
 
   // Prefer the running broker: the project shows up in the dashboard at once

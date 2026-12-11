@@ -8,6 +8,7 @@ const { spawn, execFile } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
+const Ports = require('../config/Ports');
 const { resolvePowerShellExecutable, powerShellEnvironment } = require('../protocol/PowerShellExecutable');
 
 const ALLOWED_ACTIONS = new Set(['start', 'stop', 'restart', 'status']);
@@ -18,8 +19,18 @@ class ServiceController {
     this.projectRoot = options.projectRoot || path.resolve(__dirname, '../..');
     this.serviceControlScript = path.resolve(this.projectRoot, 'scripts/ServiceControl.ps1');
     this.serviceRunner = path.resolve(this.projectRoot, 'src/service/ServiceRunner.js');
-    this.pidPath = path.resolve(this.projectRoot, '.service.pid');
+    this.pidPath = options.pidPath || path.resolve(this.projectRoot, '.service.pid');
     this.httpPort = options.httpPort || 8766;
+    // true: the broker may move off busy ports, so its runtime file (not this.httpPort) says where it listens now.
+    // Off by default: an explicit port keeps winning (tests, a second broker next to a live one in the same folder).
+    this.followRuntime = options.followRuntime === true;
+  }
+
+  /** The HTTP port to health-check: the live broker's runtime file when followRuntime is on, else the port given. */
+  currentHttpPort() {
+    if (!this.followRuntime) return this.httpPort;
+    const rt = Ports.readRuntime();
+    return rt ? rt.httpPort : this.httpPort;
   }
 
   isPidAlive(pid) {
@@ -51,7 +62,7 @@ class ServiceController {
         resolve({ alive: false, error: 'Health check timeout' });
       }, timeoutMs);
 
-      const req = http.get(`http://127.0.0.1:${this.httpPort}/health`, (res) => {
+      const req = http.get(`http://127.0.0.1:${this.currentHttpPort()}/health`, (res) => {
         let data = '';
         res.on('data', chunk => { data += chunk; });
         res.on('end', () => {

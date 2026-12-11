@@ -16,6 +16,7 @@ const AntigravityAdapter = require('../adapters/AntigravityAdapter');
 const { normalizeProjects } = require('../config/ProjectConfig');
 const { loadMergedConfig } = require('../config/ConfigLoader');
 const { ensureClientBuild } = require('./ClientBuilder');
+const Ports = require('../config/Ports');
 
 const CONFIG_PATH = path.resolve(__dirname, '../../config/default.json');
 const Paths = require('../config/Paths');
@@ -37,6 +38,8 @@ function loadDotEnv() {
         if (eqIdx !== -1) {
           const key = trimmed.substring(0, eqIdx).trim();
           const val = trimmed.substring(eqIdx + 1).trim();
+          // A default port written in the file is not a pin (old templates shipped them): see Ports.filePort
+          if ((key === 'MAILBOX_WS_PORT' || key === 'MAILBOX_HTTP_PORT') && !Ports.filePort(val)) continue;
           if (!process.env[key]) {
             process.env[key] = val;
           }
@@ -66,6 +69,13 @@ function loadConfig() {
   if (process.env.MAILBOX_AUTH_TOKEN) config.broker.authToken = process.env.MAILBOX_AUTH_TOKEN;
   if (process.env.MAILBOX_WS_PORT) config.broker.port = parseInt(process.env.MAILBOX_WS_PORT, 10);
   if (process.env.MAILBOX_HTTP_PORT) config.broker.httpPort = parseInt(process.env.MAILBOX_HTTP_PORT, 10);
+  // Ports are PREFERRED, not fixed: a busy preferred port is skipped for the next free one (see Ports.js).
+  // A port set through the environment / config/.env, or "strictPorts": true / "autoPort": false in config, is pinned.
+  {
+    const pinned = Ports.pinnedPorts({ config: config.broker });
+    const auto = config.broker.autoPort !== false;
+    config.broker.autoPortSpec = { ws: auto && !pinned.ws, http: auto && !pinned.http };
+  }
   // MAILBOX_PATH overrides the legacy single mailbox, or the default project's mailbox
   if (process.env.MAILBOX_PROJECT) config.defaultProject = process.env.MAILBOX_PROJECT.trim().toLowerCase();
   if (process.env.MAILBOX_PATH) {
@@ -147,6 +157,23 @@ async function queryStatus(httpPort = 8766) {
   });
 }
 
+/**
+ * The tunnel target. A target that points at this machine's preferred HTTP port follows the port the broker
+ * really got; any other target (a custom host or port) is left exactly as configured.
+ */
+function zrokTargetFor(config, actualHttpPort) {
+  const t = config.zrok && config.zrok.target;
+  if (!t) return `http://127.0.0.1:${actualHttpPort}`;
+  try {
+    const u = new URL(t);
+    const local = ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname);
+    if (local && Number(u.port) === Number(config.broker && config.broker.httpPort) && Number(u.port) !== Number(actualHttpPort)) {
+      return `${u.protocol}//${u.hostname}:${actualHttpPort}`;
+    }
+  } catch (_) { /* not a URL: use as is */ }
+  return t;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const mode = args[0] || '--all';
@@ -154,7 +181,7 @@ async function main() {
   if (mode === '--status') {
     const config = loadConfig();
     try {
-      const status = await queryStatus(config.broker.httpPort);
+      const status = await queryStatus(Ports.resolvePorts({ config: config.broker }).httpPort);
       console.log('\n=== MailBox Socket Tactics Status ===');
       console.log(JSON.stringify(status, null, 2));
       process.exit(0);
@@ -170,7 +197,7 @@ async function main() {
       const config = loadConfig();
       const zrokManager = new ZrokManager({
         binPath: config.zrok?.binPath,
-        target: config.zrok?.target || `http://127.0.0.1:${config.broker?.httpPort || 8766}`,
+        target: zrokTargetFor(config, Ports.resolvePorts({ config: config.broker }).httpPort),
         token: config.zrok?.token || process.env.ZROK_TOKEN,
         enabled: true
       });
@@ -186,6 +213,8 @@ async function main() {
         } catch (err) {
           console.error(`[ServiceRunner] Failed to stop process ${pid}: ${err.message}`);
         }
+        // On Windows the SIGINT above ends the process without running its shutdown handler
+        Ports.clearRuntime({ pid });
       }
       try { fs.unlinkSync(PID_PATH); } catch (_) {}
     } else {
@@ -194,20 +223,44 @@ async function main() {
     process.exit(0);
   }
 
-  // Prevent duplicate daemon execution
-  if (fs.existsSync(PID_PATH)) {
-    const existingPid = parseInt(fs.readFileSync(PID_PATH, 'utf8').trim(), 10);
-    if (isPidAlive(existingPid)) {
-      console.error(`[ServiceRunner] Service is already running with PID ${existingPid}. Aborting start.`);
-      process.exit(1);
-    } else {
-      // Stale PID file
-      try { fs.unlinkSync(PID_PATH); } catch (_) {}
+  // Prevent duplicate daemon execution. The pid file is created EXCLUSIVELY ('wx'): two starts at the same moment cannot both
+  // pass. This matters more now that a busy port is skipped instead of failing, because the port conflict used to be the
+  // last line of defence against two brokers working on one home.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const fd = fs.openSync(PID_PATH, 'wx');
+      fs.writeSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      break;
+    } catch (err) {
+      if (err.code !== 'EEXIST' || attempt >= 3) throw err;
+      let existingPid = 0;
+      try { existingPid = parseInt(fs.readFileSync(PID_PATH, 'utf8').trim(), 10); } catch (_) { /* vanished: retry */ }
+      if (existingPid && existingPid !== process.pid && isPidAlive(existingPid)) {
+        const live = Ports.readRuntime();
+        console.error(`[ServiceRunner] Service is already running with PID ${existingPid}${live ? ` (WebSocket ${live.wsPort}, HTTP ${live.httpPort})` : ''}. Aborting start.`);
+        process.exit(1);
+      }
+      try { fs.unlinkSync(PID_PATH); } catch (_) { /* stale pid file: removed, retry */ }
     }
   }
 
   const config = loadConfig();
-  fs.writeFileSync(PID_PATH, String(process.pid), 'utf8');
+  // The previous run's ports (its process is gone, or the pid guard above would have stopped us): tried right after
+  // the preferred ones so the broker keeps a stable address across restarts.
+  const previous = Ports.readRuntime({ requireAlive: false });
+  const lastUsedPorts = previous ? { ws: previous.wsPort, http: previous.httpPort } : null;
+  if (mode === '--broker' || mode === '--all') {
+    // A runtime file that names ANOTHER live process means another broker owns this home (the pid file was lost, e.g. a slow
+    // stop): never start a second one next to it and never delete its file. Only a stale file is cleared.
+    const live = Ports.readRuntime();
+    if (live && live.pid !== process.pid) {
+      console.error(`[ServiceRunner] Another broker (PID ${live.pid}) is already running for this folder on WebSocket ${live.wsPort}, HTTP ${live.httpPort}. Aborting start.`);
+      try { fs.unlinkSync(PID_PATH); } catch (_) { /* ours: release it */ }
+      process.exit(1);
+    }
+    Ports.clearRuntime();
+  }
 
   let broker = null;
   let zrokManager = null;
@@ -221,7 +274,7 @@ async function main() {
     if (enableZrok) {
       zrokManager = new ZrokManager({
         binPath: config.zrok.binPath,
-        target: config.zrok.target || `http://127.0.0.1:${config.broker.httpPort}`,
+        target: zrokTargetFor(config, config.broker.httpPort),
         token: config.zrok.token,
         enabled: true
       });
@@ -231,6 +284,8 @@ async function main() {
       host: config.broker.host,
       port: config.broker.port,
       httpPort: config.broker.httpPort,
+      autoPort: config.broker.autoPortSpec,
+      lastUsedPorts,
       authToken: config.broker.authToken,
       heartbeatIntervalMs: config.broker.heartbeatIntervalMs,
       clientTimeoutMs: config.broker.clientTimeoutMs,
@@ -246,6 +301,19 @@ async function main() {
     });
 
     await broker.start();
+
+    // The ports are final now: publish them for every client of this home and re-point the tunnel
+    const info = broker.getPortInfo();
+    try {
+      Ports.writeRuntime({
+        host: config.broker.host || '127.0.0.1', wsPort: info.port, httpPort: info.httpPort,
+        preferredWsPort: info.preferredPort, preferredHttpPort: info.preferredHttpPort
+      });
+    } catch (err) {
+      // The broker is already serving: losing the discovery file must not kill it (clients fall back to the preferred ports)
+      console.warn(`[ServiceRunner] Could not write the runtime file (${err.message}); clients will use the preferred ports.`);
+    }
+    if (zrokManager) zrokManager.target = zrokTargetFor(config, info.httpPort);
 
     // Build the dashboard when it is missing or older than its sources. Runs in the background:
     // the broker is already up, and the page shows "being built" and reloads itself until it is ready.
@@ -269,7 +337,11 @@ async function main() {
   if (startAdapters && !config.mailbox.path) {
     console.warn('[ServiceRunner] Adapters not started: no project exists yet (create one first).');
   } else if (startAdapters) {
-    const brokerUrl = `ws://${config.broker.host}:${config.broker.port}`;
+    // Same process as the broker: its real port. Adapters-only mode joins an already running broker: ask the runtime file.
+    const wsPortForAdapters = broker ? broker.port : Ports.resolvePorts({ config: config.broker }).wsPort;
+    const brokerUrl = `ws://${config.broker.host}:${wsPortForAdapters}`;
+    // Adapters-only mode joins a broker that may restart on other ports: re-resolve on every reconnect
+    const resolveBrokerUrl = broker ? null : () => `ws://${config.broker.host}:${Ports.resolvePorts({ config: config.broker }).wsPort}`;
 
     if (config.agents.Claude && config.agents.Claude.enabled) {
       const claude = new ClaudeAdapter({
@@ -277,6 +349,7 @@ async function main() {
         statePath: Paths.dataPath('adapter_state_Claude.json'),
         dispatchBroadcast: config.agents.Claude.dispatchBroadcast === true,
         brokerUrl,
+        resolveBrokerUrl,
         authToken: config.broker.authToken,
         mailboxPath: config.mailbox.path,
         projectId: config.mailbox.projectId,
@@ -293,6 +366,7 @@ async function main() {
         statePath: Paths.dataPath('adapter_state_Codex.json'),
         dispatchBroadcast: config.agents.Codex.dispatchBroadcast === true,
         brokerUrl,
+        resolveBrokerUrl,
         authToken: config.broker.authToken,
         mailboxPath: config.mailbox.path,
         projectId: config.mailbox.projectId,
@@ -309,6 +383,7 @@ async function main() {
         statePath: Paths.dataPath('adapter_state_Antigravity.json'),
         dispatchBroadcast: config.agents.Antigravity.dispatchBroadcast === true,
         brokerUrl,
+        resolveBrokerUrl,
         authToken: config.broker.authToken,
         mailboxPath: config.mailbox.path,
         projectId: config.mailbox.projectId,
@@ -324,6 +399,7 @@ async function main() {
 
   const shutdown = async () => {
     console.log('\n[ServiceRunner] Initiating shutdown...');
+    Ports.clearRuntime({ pid: process.pid }); // first: nobody should be pointed at ports that are closing
     if (zrokManager) {
       await zrokManager.stop();
     }
@@ -340,12 +416,17 @@ async function main() {
     process.exit(0);
   };
 
+  // Last-chance cleanup on any normal exit (a hard kill cannot run it; readers then ignore the file once the pid is gone)
+  process.on('exit', () => { Ports.clearRuntime({ pid: process.pid }); });
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
   // Started by the desktop app (child_process.fork): a clean stop on Windows cannot use signals
   process.on('message', (m) => { if (m === 'shutdown' || (m && m.type === 'shutdown')) shutdown(); });
   if (typeof process.send === 'function') {
-    try { process.send({ type: 'ready', pid: process.pid, mode }); } catch (_) { /* parent gone */ }
+    // The desktop app learns the real ports from here (they differ from the preferred ones when those were busy)
+    const ready = { type: 'ready', pid: process.pid, mode };
+    if (broker) { const pi = broker.getPortInfo(); ready.wsPort = pi.port; ready.httpPort = pi.httpPort; ready.host = config.broker.host || '127.0.0.1'; }
+    try { process.send(ready); } catch (_) { /* parent gone */ }
   }
 }
 
@@ -355,8 +436,9 @@ if (require.main === module) {
     if (fs.existsSync(PID_PATH)) {
       try { fs.unlinkSync(PID_PATH); } catch (_) {}
     }
+    Ports.clearRuntime({ pid: process.pid });
     process.exit(1);
   });
 }
 
-module.exports = { main, loadConfig };
+module.exports = { main, loadConfig, zrokTargetFor };

@@ -21,6 +21,7 @@ const ActivityLogger = require('../broker/ActivityLogger');
 const { normalizeAgentId, EVENT_TYPES, extractReferences, isRecipientMatch } = require('../protocol/MessageProtocol');
 const { normalizeProjects, readConfigFile, findProjectByMailboxPath, LEGACY_PROJECT_ID } = require('../config/ProjectConfig');
 const { loadMergedConfig } = require('../config/ConfigLoader');
+const Ports = require('../config/Ports');
 
 /** Project selector that means "every configured project" (read-only tools only) */
 const ALL_PROJECTS = new Set(['*', 'all']);
@@ -293,11 +294,22 @@ class McpServer {
             const v = trimmed.substring(eqIdx + 1).trim();
             if (k === agentEnvKey && !options.authToken && !process.env[agentEnvKey] && v) token = v;
             else if (k === 'MAILBOX_AUTH_TOKEN' && !token) token = v;
-            if (k === 'MAILBOX_WS_PORT' && !wsPort) wsPort = parseInt(v, 10);
-            if (k === 'MAILBOX_HTTP_PORT' && !httpPort) httpPort = parseInt(v, 10);
+            // a default port in the file is not a pin (Ports.filePort), so the live broker's ports can win
+            if (k === 'MAILBOX_WS_PORT' && !wsPort) wsPort = Ports.filePort(v);
+            if (k === 'MAILBOX_HTTP_PORT' && !httpPort) httpPort = Ports.filePort(v);
           }
         }
       } catch (_) {}
+    }
+
+    // A port given by option, environment or config/.env is PINNED and never replaced by the runtime file
+    this._pinnedPorts = { ws: !!wsPort, http: !!httpPort };
+
+    // 1b. The ports of the broker that is running right now (it moves off busy ports, see Ports.js)
+    const rt = Ports.readRuntime({ dataDir: path.join(this.projectRoot, 'data') });
+    if (rt) {
+      if (!wsPort) wsPort = rt.wsPort;
+      if (!httpPort) httpPort = rt.httpPort;
     }
 
     // 2. Ports/host from config (default.json + local.json). The token is a secret and comes only
@@ -324,11 +336,25 @@ class McpServer {
   }
 
   /**
+   * Long-lived agents outlive broker restarts, and a restart may land on other ports. Re-read the runtime file before
+   * every connection / API call so a moved broker is found again. Pinned ports (option, env, .env) are left alone.
+   */
+  _refreshBrokerPorts() {
+    if (!this.brokerConfig) return;
+    const rt = Ports.readRuntime({ dataDir: path.join(this.projectRoot, 'data') });
+    if (!rt) return;
+    const pinned = this._pinnedPorts || {};
+    if (!pinned.ws) this.brokerConfig.wsPort = rt.wsPort;
+    if (!pinned.http) this.brokerConfig.httpPort = rt.httpPort;
+  }
+
+  /**
    * Calls the broker's app-gateway HTTP API as this agent (app requests live in the broker process,
    * which is also what keeps "claim" atomic between several chat sessions).
    */
   _gatewayCall(method, apiPath, body) {
     return new Promise((resolve, reject) => {
+      this._refreshBrokerPorts();
       const data = body === undefined ? '' : JSON.stringify(body);
       const cfg = this.brokerConfig || {};
       const req = http.request({
@@ -356,6 +382,7 @@ class McpServer {
   connectBroker(options = {}) {
     if (this._ws || this._isDestroyed) return;
 
+    this._refreshBrokerPorts();
     const host = options.host || this.brokerConfig.host || '127.0.0.1';
     const port = options.port || this.brokerConfig.wsPort || 8765;
     const url = options.url || `ws://${host}:${port}`;

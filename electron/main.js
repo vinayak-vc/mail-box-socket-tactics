@@ -36,6 +36,8 @@ let broker = null;
 let settings = null;
 let quitting = false;
 let origin = '';
+let httpPort = 0; // real ports: set from the broker's 'ready' message (they differ from the preferred ones when those were busy)
+let wsPort = 0;
 let statusText = 'Starting...';
 let updaterCtl = null;
 
@@ -125,24 +127,38 @@ function refreshTray() {
 async function pollStatus() {
   const s = await broker.status();
   statusText = s.up
-    ? `Broker running${s.projectCount === null ? '' : ` - ${s.projectCount} project${s.projectCount === 1 ? '' : 's'}`}`
+    ? `Broker running${s.projectCount === null ? '' : ` - ${s.projectCount} project${s.projectCount === 1 ? '' : 's'}`}${broker.portsMoved ? ` (port ${broker.httpPort})` : ''}`
     : (broker.running ? 'Broker not answering' : 'Broker stopped');
   refreshTray();
 }
 
+/** Takes over the ports the broker really got: dashboard origin, CSP and tray text all follow them. */
+function applyBrokerPorts() {
+  httpPort = broker.httpPort;
+  wsPort = broker.wsPort;
+  origin = `http://127.0.0.1:${httpPort}`;
+  if (broker.portsMoved) log(`preferred ports were busy; using HTTP ${httpPort}, WebSocket ${wsPort}`);
+}
+
 async function startBroker() {
-  const busy = await broker.portConflicts();
-  if (busy.length) {
-    dialog.showErrorBox('MailSocket cannot start',
-      `Port${busy.length > 1 ? 's' : ''} ${busy.join(' and ')} ${busy.length > 1 ? 'are' : 'is'} already in use.\n\n` +
-      'Another copy of the MailSocket broker (for example "npm start") or another program is using it. Close it and start MailSocket again.');
-    return false;
-  }
   try {
+    // No "port in use" stop: a busy preferred port is skipped for the next free one inside the broker
     await broker.start();
+    applyBrokerPorts();
     return true;
   } catch (err) {
-    dialog.showErrorBox('MailSocket broker did not start', String(err.message).slice(0, 800));
+    const msg = String(err.message);
+    if (/already running with PID/i.test(msg)) {
+      dialog.showErrorBox('MailSocket is already running',
+        'Another MailSocket broker (for example "npm start") is already running for this data folder. Close it, then start MailSocket again.\n\n' + msg.slice(0, 400));
+      return false;
+    }
+    const pinned = /EADDRINUSE|already in use/i.test(msg);
+    dialog.showErrorBox(pinned ? 'MailSocket cannot start' : 'MailSocket broker did not start',
+      (pinned
+        ? 'A port that is fixed in your settings (MAILBOX_WS_PORT / MAILBOX_HTTP_PORT in config/.env, or "strictPorts") is already in use. ' +
+          'Close the program using it, or remove the fixed port so MailSocket can pick a free one.\n\n'
+        : '') + msg.slice(0, 800));
     return false;
   }
 }
@@ -150,8 +166,11 @@ async function startBroker() {
 async function restartBroker() {
   statusText = 'Restarting broker...';
   refreshTray();
+  const before = origin;
   await broker.stop();
   await startBroker();
+  // The new broker may have landed on other ports: point the open window at it
+  if (origin !== before && win && !win.isDestroyed()) win.loadURL(origin + '/');
   pollStatus();
 }
 
@@ -167,8 +186,11 @@ async function main() {
 
   const { loadMergedConfig } = require('../src/config/ConfigLoader');
   const cfg = loadMergedConfig().broker || {};
-  const httpPort = Number(process.env.MAILBOX_HTTP_PORT || cfg.httpPort || 8766);
-  const wsPort = Number(process.env.MAILBOX_WS_PORT || cfg.port || 8765);
+  // PREFERRED ports only; the real ones come back from the broker (see applyBrokerPorts)
+  const preferredHttp = Number(process.env.MAILBOX_HTTP_PORT || cfg.httpPort || 8766);
+  const preferredWs = Number(process.env.MAILBOX_WS_PORT || cfg.port || 8765);
+  httpPort = preferredHttp;
+  wsPort = preferredWs;
   origin = `http://127.0.0.1:${httpPort}`;
 
   // No remote content: CSP on our own responses, deny every permission prompt
@@ -180,7 +202,7 @@ async function main() {
   session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
 
   broker = new BrokerProcess({
-    codeRoot: CODE_ROOT, httpPort, wsPort, authToken: readEnvToken(home),
+    codeRoot: CODE_ROOT, httpPort: preferredHttp, wsPort: preferredWs, authToken: readEnvToken(home),
     env: { MAILSOCKET_HOME: process.env.MAILSOCKET_HOME || '', MAILSOCKET_PACKAGED: process.env.MAILSOCKET_PACKAGED || '' }
   });
   broker.on('exit', (e) => {

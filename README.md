@@ -9,7 +9,7 @@ A real-time, event-driven socket notification architecture and rich desktop Cont
 ### New machine: install, start, click
 
 1. **Connect your agents (no JSON editing):** double-click `scripts/Setup-Agents.bat` (Windows) or `scripts/Setup-Agents.command` (macOS; Linux: run it from a terminal). It installs dependencies, creates `config/.env` with a random token, then finds every installed agent app (Claude Desktop, Codex, Antigravity, Claude Code) and adds the MailSocket MCP server to each, creating a config file when an app has none yet. A backup copy of each file is made first, and nothing else in them is touched. PowerShell users can run `scripts/Setup-Agents.ps1`. Then quit and reopen those apps. Safe to run again.
-2. **Start MailSocket:** `npm start` (or `scripts/StartDashboard.bat`) and open http://127.0.0.1:8766. **The dashboard builds itself**: at start the broker checks `client/dist` against the dashboard sources and builds it when it is missing or outdated (about a minute the first time, a few seconds after an update). Until it is ready the page says so and reloads on its own; if a build fails, the previous dashboard keeps being served. Set `MAILSOCKET_NO_AUTOBUILD=1` (or `"dashboard": {"autoBuild": false}` in `config/local.json`) to turn this off; `npm run build:ui` builds by hand.
+2. **Start MailSocket:** `npm start` (or `scripts/StartDashboard.bat`) and open http://127.0.0.1:8766 (the preferred port; if it is busy the next free port is used, see 5b below). **The dashboard builds itself**: at start the broker checks `client/dist` against the dashboard sources and builds it when it is missing or outdated (about a minute the first time, a few seconds after an update). Until it is ready the page says so and reloads on its own; if a build fails, the previous dashboard keeps being served. Set `MAILSOCKET_NO_AUTOBUILD=1` (or `"dashboard": {"autoBuild": false}` in `config/local.json`) to turn this off; `npm run build:ui` builds by hand.
 3. **Create your first project** in the dashboard (top bar: *New project*). Give it a name and click create. MailSocket creates the mailbox, board and task tracking, switches to it, and shows a text to paste into your agents. No file editing, no restart.
 
 Without the launchers: `npm install`, `npm run setup`, then `npm run setup:agents` (preview) and `npm run setup:agents -- --apply`, or `-- --auto` for the same one-step run the launchers do. The same panel is in the dashboard under *Settings > Connect agents*.
@@ -237,6 +237,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_powershell_integr
 - **PowerShell Integration Suite (`tests/test_powershell_integration.ps1`):** 5/5 Passed
 
 ---
+
+## 5b. Ports (automatic, nothing to configure)
+
+MailSocket **prefers** WebSocket port `8765` and HTTP/dashboard port `8766`. If one of them is already used by another program (or another MailSocket folder), MailSocket does **not** stop: it starts on the next free port instead, so two projects can run side by side.
+
+- **Where you see the real ports:** the tray text (`Broker running ... (port 8771)`), the broker's start-up log, the dashboard *Settings* page, `npm run doctor`, and the file `<MailSocket folder>/data/runtime.json` (WebSocket port, HTTP port, process id). The file is removed when the broker stops, and a file left behind by a crash is ignored (its process is gone).
+- **Nothing to update for your agents:** the MCP server, `scripts/post.js`, `scripts/app-watch.js`, the legacy PowerShell scripts, the dashboard and the tunnel all look the broker up at connection time, and again after a broker restart, so a moved port never breaks a connection. Only your own custom clients need the real port (see `examples/app-clients/node-client.js`, which reads `runtime.json`).
+- **Keep a port fixed:** set `MAILBOX_WS_PORT` and/or `MAILBOX_HTTP_PORT` in `config/.env` (or the environment), or `"strictPorts": true` under `broker` in `config/local.json`. A fixed port is never moved: if it is busy, MailSocket stops with a clear message, as before.
+- **Turn the automatic choice off:** `"autoPort": false` under `broker` in `config/local.json`. The preferred ports can be changed with `broker.port` and `broker.httpPort`.
+- Ports are tried in this order: the preferred port, the port used last time, the next 50 ports, then any free port the operating system offers.
 
 ## 6. Windows Service Commands
 

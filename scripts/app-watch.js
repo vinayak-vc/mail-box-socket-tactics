@@ -48,8 +48,20 @@ const token = arg('token') || process.env[tokenKey] || envFile[tokenKey] || proc
 let cfgBroker = {};
 try { cfgBroker = require(path.join(ROOT, 'src', 'config', 'ConfigLoader')).loadMergedConfig().broker || {}; } catch (_) { /* defaults */ }
 const host = arg('host', cfgBroker.host || '127.0.0.1');
-const wsPort = Number(arg('ws-port', process.env.MAILBOX_WS_PORT || envFile.MAILBOX_WS_PORT || cfgBroker.port || 8765));
-const httpPort = Number(arg('http-port', process.env.MAILBOX_HTTP_PORT || envFile.MAILBOX_HTTP_PORT || cfgBroker.httpPort || 8766));
+// The broker moves off busy ports: ask the live broker's runtime file (Ports.js) before every connection.
+// A port given by --ws-port / --http-port, the environment or config/.env is pinned and wins.
+const Ports = require(path.join(ROOT, 'src', 'config', 'Ports'));
+let wsPort = 0;
+let httpPort = 0;
+function refreshPorts() {
+  const r = Ports.resolvePorts({
+    wsPort: arg('ws-port', null), httpPort: arg('http-port', null), config: cfgBroker,
+    env: { MAILBOX_WS_PORT: process.env.MAILBOX_WS_PORT || Ports.filePort(envFile.MAILBOX_WS_PORT), MAILBOX_HTTP_PORT: process.env.MAILBOX_HTTP_PORT || Ports.filePort(envFile.MAILBOX_HTTP_PORT) }
+  });
+  wsPort = r.wsPort;
+  httpPort = r.httpPort;
+}
+refreshPorts();
 
 const log = (text) => process.stderr.write(`[app-watch ${agent}] ${text}\n`);
 const seen = new Set();
@@ -84,6 +96,7 @@ function catchUp() {
 }
 
 function connect() {
+  refreshPorts();
   const ws = new WebSocket(`ws://${host}:${wsPort}`);
   ws.on('open', () => {
     ws.send(JSON.stringify({ type: 'AUTH_REQUEST', agentId: agent, token, responder: true, instanceId: `app-watch-${process.pid}` }));

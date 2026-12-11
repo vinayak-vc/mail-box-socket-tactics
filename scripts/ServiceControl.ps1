@@ -12,6 +12,25 @@ $projectRoot = (Resolve-Path (Join-Path $scriptDir '..')).Path
 $serviceRunner = Join-Path $projectRoot 'src\service\ServiceRunner.js'
 $pidFile = Join-Path $projectRoot '.service.pid'
 
+# The broker moves off busy ports and writes the ports it really got to <home>\data\runtime.json (src/config/Ports.js).
+# Used only when the port was not given explicitly; a stale file (its process is gone) is ignored.
+function Get-LiveBrokerPorts {
+    # Same order as the app's home folder: MAILSOCKET_HOME, the installed app's user-data folder, then the code folder
+    $homes = @()
+    if ($env:MAILSOCKET_HOME) { $homes += $env:MAILSOCKET_HOME }
+    if ($env:APPDATA) { $homes += (Join-Path $env:APPDATA 'MailSocket') }
+    $homes += $projectRoot
+    foreach ($homeDir in $homes) {
+        $file = Join-Path $homeDir 'data\runtime.json'
+        if (-not (Test-Path $file)) { continue }
+        try {
+            $rt = Get-Content -Raw $file | ConvertFrom-Json
+            if ($rt.pid -and (Get-Process -Id ([int]$rt.pid) -ErrorAction SilentlyContinue)) { return $rt }
+        } catch {}
+    }
+    return $null
+}
+
 function Get-ServicePid {
     if (Test-Path $pidFile) {
         $p = (Get-Content $pidFile).Trim()
@@ -48,7 +67,9 @@ function Release-ZrokShares {
                     foreach ($s in $sharesList) {
                         $tgt = if ($s.target) { $s.target } else { $s.backendProxyEndpoint }
                         $hasEp = if ($s.frontendEndpoints) { ($s.frontendEndpoints -join ' ') -match 'mailsocket' } else { $false }
-                        if (($tgt -match ':8766' -or $hasEp) -and $s.shareToken) {
+                        $brokerPorts = Get-LiveBrokerPorts
+                        $httpPortPattern = if ($brokerPorts -and $brokerPorts.httpPort) { ":$($brokerPorts.httpPort)" } else { ':8766' }
+                        if (($tgt -match [regex]::Escape($httpPortPattern) -or $tgt -match ':8766' -or $hasEp) -and $s.shareToken) {
                             Write-Host "[ServiceControl] Releasing zrok cloud share $($s.shareToken)..." -ForegroundColor Cyan
                             cmd /c "`"$zrokBin`" delete share $($s.shareToken) 2>nul" | Out-Null
                             cmd /c "`"$zrokBin`" release $($s.shareToken) 2>nul" | Out-Null
@@ -85,7 +106,9 @@ switch ($Action) {
             Write-Host "[ServiceControl] Stopping service (PID $pidVal)..."
             # Gracefully attempt HTTP stop first
             try {
-                Invoke-RestMethod -Uri "http://127.0.0.1:8766/api/service/control" -Method Post -Body '{"action":"stop","target":"all"}' -ContentType 'application/json' -TimeoutSec 2 -ErrorAction SilentlyContinue | Out-Null
+                $liveBroker = Get-LiveBrokerPorts
+                $stopPort = if ($liveBroker -and $liveBroker.httpPort) { [int]$liveBroker.httpPort } else { 8766 }
+                Invoke-RestMethod -Uri "http://127.0.0.1:$stopPort/api/service/control" -Method Post -Body '{"action":"stop","target":"all"}' -ContentType 'application/json' -TimeoutSec 2 -ErrorAction SilentlyContinue | Out-Null
                 Start-Sleep -Seconds 1
             } catch {}
             node $serviceRunner --stop

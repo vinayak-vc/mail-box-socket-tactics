@@ -17,6 +17,8 @@ class Program
 {
     static async Task<int> Main(string[] args)
     {
+        // 8765 is only the preferred port: MailSocket moves to a free one when it is busy. The real port is in <MailSocket home>/data/runtime.json
+        // (wsPort) and in the dashboard Settings; set MAILSOCKET_URL to it when it is not 8765.
         string url = Environment.GetEnvironmentVariable("MAILSOCKET_URL") ?? "ws://127.0.0.1:8765";
         string app = Environment.GetEnvironmentVariable("MAILSOCKET_APP");
         string token = Environment.GetEnvironmentVariable("MAILSOCKET_TOKEN");

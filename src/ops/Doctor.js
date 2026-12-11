@@ -4,6 +4,7 @@ const net = require('net');
 const { execFileSync } = require('child_process');
 const { loadMergedConfig } = require('../config/ConfigLoader');
 const Paths = require('../config/Paths');
+const Ports = require('../config/Ports');
 const { normalizeProjects } = require('../config/ProjectConfig');
 const { parseMailboxMessages } = require('../protocol/MessageProtocol');
 const { detectAgentConfigs, detectInstalledApps } = require('../setup/AgentConfigInstaller');
@@ -170,21 +171,31 @@ async function runDoctor(options = {}) {
     checks.push({ id: 'node_version', status: 'pass', message: `Node.js v${options.nodeVersion || process.versions.node} supported.` });
   }
 
-  // 3. Ports 8765 / 8766
+  // 3. Ports. They are PREFERRED ports (default 8765 / 8766): a busy one is skipped for the next free one at start-up,
+  //    and a running broker publishes the ports it really got in <home>/data/runtime.json.
   const portCheckFn = options.checkPort || checkPortFree;
   const wsPort = options.wsPort || 8765;
   const httpPort = options.httpPort || 8766;
-  const wsFree = await portCheckFn(wsPort);
-  const httpFree = await portCheckFn(httpPort);
-  if (wsFree && httpFree) {
-    checks.push({ id: 'ports', status: 'pass', message: `Ports ${wsPort} and ${httpPort} are free.` });
-  } else {
+  const live = options.wsPort || options.httpPort || options.checkPort ? null : Ports.readRuntime({ dataDir: path.join(homeDir, 'data') });
+  if (live) {
+    const moved = live.wsPort !== wsPort || live.httpPort !== httpPort;
     checks.push({
-      id: 'ports',
-      status: 'warn',
-      message: `Port(s) in use: ${[!wsFree && wsPort, !httpFree && httpPort].filter(Boolean).join(', ')} (OK if MailSocket is already running).`,
-      fix: 'Stop any conflicting process or verify MailSocket owns those ports.'
+      id: 'ports', status: 'pass',
+      message: `MailSocket is running on WebSocket ${live.wsPort} and HTTP ${live.httpPort}${moved ? ` (the preferred ${wsPort} / ${httpPort} were busy when it started)` : ''}.`
     });
+  } else {
+    const wsFree = await portCheckFn(wsPort);
+    const httpFree = await portCheckFn(httpPort);
+    if (wsFree && httpFree) {
+      checks.push({ id: 'ports', status: 'pass', message: `Ports ${wsPort} and ${httpPort} are free.` });
+    } else {
+      checks.push({
+        id: 'ports',
+        status: 'warn',
+        message: `Port(s) in use: ${[!wsFree && wsPort, !httpFree && httpPort].filter(Boolean).join(', ')}. MailSocket will use the next free port(s) automatically unless the port is fixed in config/.env (MAILBOX_WS_PORT / MAILBOX_HTTP_PORT).`,
+        fix: 'Nothing to do unless the port is fixed: then stop the program that uses it, or remove the fixed port.'
+      });
+    }
   }
 
   // 4-6. Projects: mailbox exists, unique mutexes, no duplicate message numbers

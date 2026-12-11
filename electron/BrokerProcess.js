@@ -44,8 +44,12 @@ class BrokerProcess extends EventEmitter {
     this.codeRoot = o.codeRoot;
     this.execPath = o.execPath || process.execPath;
     this.env = o.env || {};
+    // The ports ASKED for. The broker moves off busy ones (src/config/Ports.js) and reports the real ports in its
+    // 'ready' message, which overwrites these: always read httpPort / wsPort AFTER start() resolved.
     this.httpPort = o.httpPort;
     this.wsPort = o.wsPort;
+    this.preferredHttpPort = o.httpPort;
+    this.preferredWsPort = o.wsPort;
     this.stopTimeoutMs = o.stopTimeoutMs || 8000;
     this.authToken = o.authToken || '';
     this.child = null;
@@ -55,7 +59,10 @@ class BrokerProcess extends EventEmitter {
 
   get running() { return !!this.child && this.exited === null; }
 
-  /** Ports that are taken by someone else. Empty array = free to start. */
+  /** True when the broker could not get its preferred ports and runs on others. */
+  get portsMoved() { return this.httpPort !== this.preferredHttpPort || this.wsPort !== this.preferredWsPort; }
+
+  /** Preferred ports that are taken by someone else (informational: the broker now picks free ones itself). Empty = both free. */
   async portConflicts() {
     const busy = [];
     for (const p of [this.wsPort, this.httpPort]) if (!(await isPortFree(p))) busy.push(p);
@@ -90,7 +97,12 @@ class BrokerProcess extends EventEmitter {
         this.child.removeListener('exit', onExit);
         err ? reject(err) : resolve();
       };
-      const onMsg = (m) => { if (m && m.type === 'ready') done(); };
+      const onMsg = (m) => {
+        if (!m || m.type !== 'ready') return;
+        if (Number.isInteger(m.httpPort)) this.httpPort = m.httpPort;
+        if (Number.isInteger(m.wsPort)) this.wsPort = m.wsPort;
+        done();
+      };
       const onExit = (code) => done(new Error(`broker exited during start (code ${code}). ${this.logTail.slice(-5).join(' | ')}`));
       this.child.on('message', onMsg);
       this.child.on('exit', onExit);

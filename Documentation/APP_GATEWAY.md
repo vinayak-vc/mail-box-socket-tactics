@@ -20,6 +20,7 @@ Dashboard: **Apps** tab, *Create app* (the token is shown once). Or the owner AP
 local request):
 
 ```powershell
+(8766 / 8765 are the preferred ports; if one is busy MailSocket picks a free port. The real ones are in the dashboard Settings and in `<home>/data/runtime.json`.)
 curl -X POST http://127.0.0.1:8766/api/apps -H "Authorization: Bearer <owner token>" -H "Content-Type: application/json" -d '{"name":"twinarchitect"}'
 ```
 

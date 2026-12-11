@@ -12,7 +12,7 @@ The protocol reference (all frames, error codes, limits, security model, measure
 
 ## 1. Owner: one-time setup (about 5 minutes)
 
-1. **Run the broker and open the dashboard.** `npm run broker` in the MailSocket folder, then open `http://127.0.0.1:8766`.
+1. **Run the broker and open the dashboard.** `npm run broker` in the MailSocket folder, then open `http://127.0.0.1:8766` (the preferred port; if it is busy MailSocket uses the next free one and prints the real address when it starts).
 2. **Connect your agents (once per machine).** `npm run setup:agents -- --auto`, then quit and reopen the agent apps. This gives Claude
    and Antigravity the MailSocket MCP tools, including the four app tools (`get_app_requests`, `claim_app_request`,
    `reply_app_request`, `fail_app_request`). Details: README section 1c.
@@ -24,7 +24,7 @@ You can stop an app at any time: *Revoke* disconnects it at once and it cannot c
 
 ## 2. Application: what it has to do
 
-Connect a WebSocket to the broker (`ws://127.0.0.1:8765` on the same PC) and exchange JSON frames. Full table in APP_GATEWAY.md section 2.
+Connect a WebSocket to the broker (`ws://127.0.0.1:8765` on the same PC, or the real port from the dashboard Settings / `data/runtime.json` when 8765 was busy) and exchange JSON frames. Full table in APP_GATEWAY.md section 2.
 
 1. Send `{"type":"APP_AUTH","app":"<name>","token":"<token>"}` and wait for `APP_AUTH_OK`.
 2. Send `{"type":"APP_REQUEST","requestId":"<your unique id>","requestType":"chat","payload":"<question or any JSON>"}`.

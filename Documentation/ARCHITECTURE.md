@@ -48,6 +48,8 @@ MailBox Socket Tactics is an asynchronous, event-driven coordination, notificati
 - If the authoritative mailbox file is missing at startup, the broker and watcher fail fast immediately rather than creating phantom or split mailboxes.
 
 ### B. The Event Broker (`src/broker/EventBroker.js`)
+> Ports 8765 / 8766 are *preferred* ports. A busy one is skipped for the next free port when the broker binds; the real ports are published in `<home>/data/runtime.json` (see `src/config/Ports.js`) and every client resolves them from there (README section 5b).
+
 - **WebSocket Server (`ws://127.0.0.1:8765`):**
   - Bound strictly to localhost (`127.0.0.1`) for security.
   - Requires token authentication (`AUTH_REQUEST` / `AUTH_RESPONSE`) upon connection.

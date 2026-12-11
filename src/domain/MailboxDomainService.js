@@ -9,12 +9,13 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { parseMailboxMessages, isRecipientMatch, normalizeAgentId, isReplyTo } = require('../protocol/MessageProtocol');
 const { postMessage: nodePost } = require('./MailboxWriter');
+const Ports = require('../config/Ports');
 const { resolvePowerShellExecutable, powerShellEnvironment } = require('../protocol/PowerShellExecutable');
 
 class MailboxDomainService {
   constructor(options = {}) {
     this.mailboxPath = options.mailboxPath || require('../config/Paths').defaultMailboxPath();
-    this.httpPort = options.httpPort || 8766;
+    this.httpPort = options.httpPort || null; // null = resolve the live broker's HTTP port on every post (Ports.js)
     this.postScriptPath = options.postScriptPath || path.resolve(__dirname, '../../scripts/MailboxPostSocket.ps1');
     this.projectId = options.projectId || null; // Owning project id (multi-project installs)
     this.headerFormat = options.headerFormat || 'broker'; // Heading format: 'broker' | 'tel'
@@ -23,6 +24,17 @@ class MailboxDomainService {
     // 'node' (default, plain Node file lock, no PowerShell) | 'powershell' (legacy script + named mutex).
     // The two lock kinds do not exclude each other: run ONE writer kind per mailbox.
     this.postWriter = options.postWriter || process.env.MAILSOCKET_POST_WRITER || 'node';
+  }
+
+  /**
+   * The broker's HTTP port: the one given at construction, else one that can be LOCATED (MAILBOX_HTTP_PORT or the live
+   * broker's runtime file), else null. Never the built-in default: the bearer token must not be sent to whatever happens
+   * to listen there (the broker's mailbox watcher picks the post up anyway).
+   */
+  _httpPort() {
+    if (this.httpPort) return this.httpPort;
+    const r = Ports.resolvePorts({});
+    return r.source.http === 'default' ? null : r.httpPort;
   }
 
   /**
@@ -144,7 +156,7 @@ class MailboxDomainService {
         mailboxPath: this.mailboxPath, as: partyCode, to, body,
         format: this.headerFormat === 'tel' ? 'tel' : 'broker',
         status: status ? String(status).trim().toUpperCase() : 'OPEN',
-        projectId: this.projectId || '', httpPort: this.httpPort
+        projectId: this.projectId || '', httpPort: this._httpPort()
       });
       return { success: true, messageId: posted.id, project: this.projectId, output: `POSTED ${posted.id}` };
     }
@@ -157,8 +169,8 @@ class MailboxDomainService {
         '-As', partyCode,
         '-To', to,
         '-Body', body,
-        '-HttpPort', String(this.httpPort)
       ];
+      if (this._httpPort()) args.push('-HttpPort', String(this._httpPort()));
 
       if (this.mailboxPath && fs.existsSync(this.mailboxPath)) {
         args.push('-Mailbox', this.mailboxPath);

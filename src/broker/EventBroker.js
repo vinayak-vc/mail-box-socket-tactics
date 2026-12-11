@@ -10,6 +10,7 @@ const http = require('http');
 const path = require('path');
 const fs = require('fs');
 const WebSocket = require('ws');
+const Ports = require('../config/Ports');
 const {
   EVENT_TYPES,
   PROCESSING_STATUS,
@@ -48,6 +49,13 @@ class EventBroker {
     this.host = config.host || '127.0.0.1';
     this.port = config.port || 8765;
     this.httpPort = config.httpPort || 8766;
+    // Ports asked for. With autoPort a busy preferred port is skipped for the next free one (see _bindPorts);
+    // this.port / this.httpPort always hold the ports actually bound once start() has resolved.
+    this.preferredPort = this.port;
+    this.preferredHttpPort = this.httpPort;
+    const ap = config.autoPort;
+    this.autoPort = { ws: ap === true || !!(ap && ap.ws), http: ap === true || !!(ap && ap.http) };
+    this.lastUsedPorts = config.lastUsedPorts || null; // { ws, http } from the previous run, tried right after the preferred ones
     this.authToken = config.authToken || 'mailbox-socket-secret-token';
     this.agentTokens = new Map();
     const rawAgentTokens = config.agentTokens || {
@@ -122,7 +130,9 @@ class EventBroker {
 
     this.serviceController = new ServiceController({
       projectRoot: path.resolve(__dirname, '../..'),
-      httpPort: this.httpPort
+      pidPath: require('../config/Paths').pidPath(),
+      httpPort: this.httpPort,
+      followRuntime: this.autoPort.http // a broker that may move ports restarts itself onto ports it cannot predict
     });
 
     this.zrokManager = config.zrokManager || null;
@@ -456,6 +466,86 @@ class EventBroker {
   }
 
   /**
+   * Binds the WebSocket and HTTP servers. Binding IS the availability check (no "is it free?" probe that
+   * could race with another program). Without autoPort only the configured port is tried, exactly as before.
+   * Afterwards this.port / this.httpPort are the real ports and every holder of the old numbers is updated.
+   */
+  async _bindPorts() {
+    const last = this.lastUsedPorts || {};
+    const retryable = (err) => err && (err.code === 'EADDRINUSE' || err.code === 'EACCES');
+
+    // WebSocket server
+    const wsCandidates = this.autoPort.ws
+      ? Ports.candidatePorts(this.preferredPort, { lastUsed: last.ws, avoid: [this.preferredHttpPort] })
+      : [this.preferredPort];
+    let lastErr = null;
+    for (const cand of wsCandidates) {
+      try {
+        this.wss = await new Promise((resolve, reject) => {
+          const wss = new WebSocket.Server({ host: this.host, port: cand }, () => resolve(wss));
+          wss.on('error', reject);
+        });
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (!retryable(err)) break;
+      }
+    }
+    if (lastErr || !this.wss) throw lastErr || new Error('WebSocket server did not start');
+    this.port = this.wss.address().port;
+    console.log(`[EventBroker] WebSocket Server running on ws://${this.host}:${this.port}`);
+
+    // HTTP server
+    const httpCandidates = this.autoPort.http
+      ? Ports.candidatePorts(this.preferredHttpPort, { lastUsed: last.http, avoid: [this.port] })
+      : [this.httpPort];
+    lastErr = null;
+    for (const cand of httpCandidates) {
+      try {
+        this.httpServer = await new Promise((resolve, reject) => {
+          const srv = http.createServer((req, res) => this.handleHttpRequest(req, res));
+          srv.once('error', reject);
+          srv.listen(cand, this.host, () => { srv.removeListener('error', reject); srv.on('error', () => {}); resolve(srv); });
+        });
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (!retryable(err)) break;
+      }
+    }
+    if (lastErr || !this.httpServer) {
+      // Do not leave the WebSocket server listening when the broker as a whole cannot start
+      try { this.wss.close(); } catch (_) { /* already closed */ }
+      this.wss = null;
+      throw lastErr || new Error('HTTP server did not start');
+    }
+    this.httpPort = this.httpServer.address().port;
+    console.log(`[EventBroker] HTTP API Server running on http://${this.host}:${this.httpPort}`);
+
+    // Everything that captured the preferred numbers before the real ones were known
+    if (this.serviceController) this.serviceController.httpPort = this.httpPort;
+    for (const ctx of this.projects.values()) {
+      if (ctx.services && ctx.services.mailboxService) ctx.services.mailboxService.httpPort = this.httpPort;
+    }
+    if (this.port !== this.preferredPort || this.httpPort !== this.preferredHttpPort) {
+      const msg = `Preferred port busy; using ${Ports.describeMove('WS', this.preferredPort, this.port)}, ${Ports.describeMove('HTTP', this.preferredHttpPort, this.httpPort)}`;
+      console.warn(`[EventBroker] ${msg}`);
+      this.logger.log({ level: 'WARN', type: 'PORT_MOVED', summary: msg });
+    }
+  }
+
+  /** { port, httpPort, preferredPort, preferredHttpPort, moved } for status endpoints and the dashboard. */
+  getPortInfo() {
+    return {
+      port: this.port, httpPort: this.httpPort,
+      preferredPort: this.preferredPort, preferredHttpPort: this.preferredHttpPort,
+      moved: this.port !== this.preferredPort || this.httpPort !== this.preferredHttpPort
+    };
+  }
+
+  /**
    * Starts WebSocket and HTTP servers
    */
   async start() {
@@ -490,30 +580,10 @@ class EventBroker {
       }
     }
 
-    // 3. Start WebSocket Server (bound to localhost only)
-    await new Promise((resolve, reject) => {
-      this.wss = new WebSocket.Server({
-        host: this.host,
-        port: this.port
-      }, () => {
-        console.log(`[EventBroker] WebSocket Server running on ws://${this.host}:${this.port}`);
-        resolve();
-      });
-
-      this.wss.on('error', reject);
-    });
-
+    // 3 + 4. Start the WebSocket server and the companion HTTP server (triggers, health, status, API, Control Center UI),
+    // both bound to localhost only. A busy port is skipped for the next free one when autoPort allows it.
+    await this._bindPorts();
     this.wss.on('connection', (ws, req) => this.handleConnection(ws, req));
-
-    // 4. Start Companion HTTP Server for triggers, health, status, API and Control Center UI
-    await new Promise((resolve, reject) => {
-      this.httpServer = http.createServer((req, res) => this.handleHttpRequest(req, res));
-      this.httpServer.listen(this.httpPort, this.host, () => {
-        console.log(`[EventBroker] HTTP API Server running on http://${this.host}:${this.httpPort}`);
-        resolve();
-      });
-      this.httpServer.on('error', reject);
-    });
 
     // Support WebSocket upgrade directly on HTTP server (for remote tunneling via zrok)
     this.httpServer.on('upgrade', (req, socket, head) => {
@@ -2350,6 +2420,8 @@ class EventBroker {
             host: this.host,
             port: this.port,
             httpPort: this.httpPort,
+            preferredPort: this.preferredPort,
+            preferredHttpPort: this.preferredHttpPort,
             uptimeSeconds: Math.floor((Date.now() - this.startTime) / 1000),
             startTime: new Date(this.startTime).toISOString(),
             metrics: this.metrics,

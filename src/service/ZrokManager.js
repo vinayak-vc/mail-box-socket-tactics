@@ -202,6 +202,11 @@ class ZrokManager {
     }
   }
 
+  /** Port of the local target (the broker's HTTP port, which can move when the preferred one is busy). */
+  _targetPort() {
+    try { return Number(new URL(this.target).port) || 8766; } catch (_) { return 8766; }
+  }
+
   /**
    * Cleans up all stale shares targeting this.target or holding the reserved name
    */
@@ -216,7 +221,7 @@ class ZrokManager {
       for (const share of shares) {
         const sTarget = (share.target || share.backendProxyEndpoint || '').replace(/\/+$/, '');
         const hasEndpoint = (share.frontendEndpoints || []).some((ep) => ep.includes(this.reservedName));
-        if ((sTarget === normalizedTarget || sTarget.includes(':8766') || hasEndpoint) && share.shareToken) {
+        if ((sTarget === normalizedTarget || sTarget.includes(`:${this._targetPort()}`) || hasEndpoint) && share.shareToken) {
           this.logger.log(`[ZrokManager] Cleaning up stale share '${share.shareToken}' (target: ${sTarget})...`);
           this.deleteShare(share.shareToken);
         }
@@ -235,7 +240,7 @@ class ZrokManager {
   }
 
   /**
-   * Kills any orphan zrok processes that are targeting port 8766
+   * Kills any orphan zrok processes that are targeting the broker's HTTP port
    */
   _killLingeringProcesses() {
     if (process.platform !== 'win32') return;
@@ -247,7 +252,7 @@ class ZrokManager {
       });
       const lines = wmicOut.split('\n');
       for (const line of lines) {
-        if (line.includes('8766') || line.includes('mailsocket')) {
+        if (line.includes(String(this._targetPort())) || line.includes('mailsocket')) {
           const parts = line.trim().split(',');
           const pid = parts[parts.length - 1];
           if (pid && /^\d+$/.test(pid) && parseInt(pid, 10) !== process.pid) {
@@ -330,7 +335,7 @@ class ZrokManager {
         const matchingShare = shares.find((s) => {
           const sTarget = (s.target || s.backendProxyEndpoint || '').replace(/\/+$/, '');
           const hasEndpoint = (s.frontendEndpoints || []).some((ep) => ep.includes(this.reservedName));
-          return sTarget.includes(':8766') || hasEndpoint;
+          return sTarget.includes(`:${this._targetPort()}`) || hasEndpoint;
         });
 
         if (matchingShare) {

@@ -5,10 +5,14 @@
 
 import { SystemSnapshot, Agent, Task, ActivityEvent, UsageSummary, ProgressData, BoardData, BoardTask, BoardComment, ProjectsResponse, CreateProjectInput, CreateProjectResponse, AgentSetupResponse } from './types';
 
-const isViteDev = window.location.port === '5173';
-const API_BASE = isViteDev ? 'http://127.0.0.1:8766' : '';
+// Vite dev server: the page is on Vite's own port, so API calls go to the broker directly. The broker's HTTP port is
+// read by vite.config.ts from the live broker's runtime file (it moves off busy ports). The built dashboard is served
+// BY the broker, so everything is same-origin and follows whatever port it is on.
+const isViteDev = import.meta.env.DEV;
+const DEV_BROKER_HTTP = `127.0.0.1:${__MST_DEV_HTTP_PORT__}`;
+const API_BASE = isViteDev ? `http://${DEV_BROKER_HTTP}` : '';
 const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-const wsHost = isViteDev ? '127.0.0.1:8766' : (window.location.host || '127.0.0.1:8766');
+const wsHost = isViteDev ? DEV_BROKER_HTTP : (window.location.host || DEV_BROKER_HTTP);
 const WS_URL = `${wsProtocol}//${wsHost}`;
 
 // ─── Project selection ─────────────────────────────────────────

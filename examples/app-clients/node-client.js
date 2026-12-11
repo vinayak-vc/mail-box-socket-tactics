@@ -5,12 +5,34 @@
  *   npm install ws            (once, in this folder or your project)
  *   MAILSOCKET_APP=twinarchitect MAILSOCKET_TOKEN=<token from the Apps tab> node node-client.js "How tall may a building be here?"
  *
- * Optional: MAILSOCKET_URL (default ws://127.0.0.1:8765), MAILSOCKET_TIMEOUT_MS (default 150000).
+ * Optional: MAILSOCKET_URL, MAILSOCKET_TIMEOUT_MS (default 150000).
+ * Without MAILSOCKET_URL the port is read from the running broker's data/runtime.json (MailSocket moves off busy
+ * ports, so 8765 is only the default); if that file is not found, ws://127.0.0.1:8765 is used.
  * Exit code 0 = answer printed, 1 = the broker returned an error (code and message printed), 2 = could not connect.
  */
 const WebSocket = require('ws');
 
-const url = process.env.MAILSOCKET_URL || 'ws://127.0.0.1:8765';
+/** ws URL of the running broker: <MailSocket home>/data/runtime.json, else the default port. */
+function discoverUrl() {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const homes = [];
+  if (process.env.MAILSOCKET_HOME) homes.push(process.env.MAILSOCKET_HOME);
+  if (process.platform === 'win32') homes.push(path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'MailSocket'));
+  else if (process.platform === 'darwin') homes.push(path.join(os.homedir(), 'Library', 'Application Support', 'MailSocket'));
+  else homes.push(path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'MailSocket'));
+  for (const home of homes) {
+    try {
+      const rt = JSON.parse(fs.readFileSync(path.join(home, 'data', 'runtime.json'), 'utf8'));
+      process.kill(rt.pid, 0); // throws when the broker is gone (stale file)
+      if (Number.isInteger(rt.wsPort)) return `ws://${rt.host || '127.0.0.1'}:${rt.wsPort}`;
+    } catch (_) { /* try the next home */ }
+  }
+  return 'ws://127.0.0.1:8765';
+}
+
+const url = process.env.MAILSOCKET_URL || discoverUrl();
 const app = process.env.MAILSOCKET_APP;
 const token = process.env.MAILSOCKET_TOKEN;
 const question = process.argv.slice(2).join(' ') || 'Hello, are you there?';

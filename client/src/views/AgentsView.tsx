@@ -272,7 +272,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginTop: '6px' }}>
                 {renderStatusBadge(selectedAgent.status)}
                 <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-                  {selectedAgent.connected ? 'WebSocket client connected to localhost:8765' : 'No active socket connected'}
+                  {selectedAgent.connected ? `WebSocket client connected to localhost:${snapshot.broker.port}` : 'No active socket connected'}
                 </span>
               </div>
             </div>

@@ -1,6 +1,6 @@
 {
   "name": "mailboxsockettactics",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "main": "electron/main.js",
   "scripts": {
     "test": "node tests/test_suite.js",
@@ -23,7 +23,7 @@
     "setup": "node scripts/setup.js",
     "setup:agents": "node scripts/setup-agents.js",
     "project:add": "node scripts/add-project.js",
-    "test:all": "node tests/test_suite.js && node tests/test_dashboard_suite.js && node tests/test_zrok_suite.js && node tests/test_domain_suite.js && node tests/test_mcp_suite.js && node tests/test_hardening_suite.js && node tests/test_email_service.js && node tests/test_projects_suite.js && node tests/test_board_concurrency.js && node tests/test_state_concurrency.js && node tests/test_project_setup_suite.js && node tests/test_doctor_suite.js && node tests/test_gateway_suite.js && node tests/test_mailbox_writer_suite.js && node tests/test_home_suite.js && node tests/test_app_shell_suite.js && node tests/test_updater_suite.js && node tests/test_release_suite.js && node tests/test_packaged_suite.js",
+    "test:all": "node tests/test_suite.js && node tests/test_dashboard_suite.js && node tests/test_zrok_suite.js && node tests/test_domain_suite.js && node tests/test_mcp_suite.js && node tests/test_hardening_suite.js && node tests/test_email_service.js && node tests/test_projects_suite.js && node tests/test_board_concurrency.js && node tests/test_state_concurrency.js && node tests/test_project_setup_suite.js && node tests/test_doctor_suite.js && node tests/test_gateway_suite.js && node tests/test_mailbox_writer_suite.js && node tests/test_home_suite.js && node tests/test_app_shell_suite.js && node tests/test_updater_suite.js && node tests/test_release_suite.js && node tests/test_packaged_suite.js && node tests/test_ports_suite.js",
     "email": "node scripts/send_email.js",
     "build:ui": "node scripts/build-ui.js",
     "start": "node src/service/ServiceRunner.js --broker",
@@ -44,6 +44,7 @@
     "gen-update-key": "node scripts/gen-update-key.js",
     "release": "node scripts/release.js",
     "test:release": "node tests/test_release_suite.js",
+    "test:ports": "node tests/test_ports_suite.js",
     "test:packaged": "node tests/test_packaged_suite.js"
   },
   "keywords": [],

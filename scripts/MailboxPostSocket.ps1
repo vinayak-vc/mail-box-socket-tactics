@@ -24,6 +24,32 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# The broker moves off busy ports and writes the ports it really got to <home>\data\runtime.json (src/config/Ports.js).
+# Used only when the port was not given explicitly; a stale file (its process is gone) is ignored.
+function Get-LiveBrokerPorts {
+    # Same order as the app's home folder: MAILSOCKET_HOME, the installed app's user-data folder, then the code folder
+    $homes = @()
+    if ($env:MAILSOCKET_HOME) { $homes += $env:MAILSOCKET_HOME }
+    if ($env:APPDATA) { $homes += (Join-Path $env:APPDATA 'MailSocket') }
+    $homes += (Split-Path -Parent $PSScriptRoot)
+    foreach ($homeDir in $homes) {
+        $file = Join-Path $homeDir 'data\runtime.json'
+        if (-not (Test-Path $file)) { continue }
+        try {
+            $rt = Get-Content -Raw $file | ConvertFrom-Json
+            if ($rt.pid -and (Get-Process -Id ([int]$rt.pid) -ErrorAction SilentlyContinue)) { return $rt }
+        } catch {}
+    }
+    return $null
+}
+# Only a broker that can be LOCATED gets the notification (and the bearer token): an explicit port, MAILBOX_HTTP_PORT, or the live runtime file.
+# The broker's mailbox watcher picks the post up anyway.
+$brokerLocated = $PSBoundParameters.ContainsKey('HttpPort') -or [bool]$env:MAILBOX_HTTP_PORT
+if (-not $PSBoundParameters.ContainsKey('HttpPort') -and -not $env:MAILBOX_HTTP_PORT) {
+    $live = Get-LiveBrokerPorts
+    if ($live -and $live.httpPort) { $HttpPort = [int]$live.httpPort; $brokerLocated = $true }
+} elseif (-not $PSBoundParameters.ContainsKey('HttpPort')) { $HttpPort = [int]$env:MAILBOX_HTTP_PORT }
+
 # Resolve the broker auth token: explicit -AuthToken, then per-agent $env:MAILBOX_TOKEN_<AGENT>, then $env:MAILBOX_AUTH_TOKEN, then config\.env.
 # No built-in default token: the token is a secret and must never be hardcoded.
 $agentTokenName = switch -Regex ($Party) {
@@ -153,6 +179,7 @@ try {
 
     # Fast event notification to broker
     try {
+        if (-not $brokerLocated) { throw 'broker not located' }
         $publishUrl = "http://127.0.0.1:$HttpPort/publish"
         $headers = @{
             'Authorization' = "Bearer $AuthToken"

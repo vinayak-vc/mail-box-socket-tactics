@@ -72,7 +72,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, onTabChange, snapsh
 
       <div className="sidebar-footer">
         <div>Broker: ws://127.0.0.1:{snapshot?.broker.port || 8765}</div>
-        <div>HTTP API: :8766</div>
+        <div>HTTP API: :{snapshot?.broker.httpPort || window.location.port}</div>
       </div>
     </aside>
   );

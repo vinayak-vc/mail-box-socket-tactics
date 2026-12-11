@@ -154,6 +154,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
               <span style={{ color: 'var(--text-muted)' }}>HTTP API URL: </span>
               <strong className="mono-cell">http://{snapshot.broker.host}:{snapshot.broker.httpPort}</strong>
             </div>
+            {(snapshot.broker.preferredPort !== undefined && snapshot.broker.preferredPort !== snapshot.broker.port) ||
+             (snapshot.broker.preferredHttpPort !== undefined && snapshot.broker.preferredHttpPort !== snapshot.broker.httpPort) ? (
+              <div style={{ color: 'var(--text-muted)', fontSize: '12px' }}>
+                The preferred ports ({snapshot.broker.preferredPort} / {snapshot.broker.preferredHttpPort}) were busy, so a free port was chosen automatically. Agents and scripts find the real ports on their own.
+              </div>
+            ) : null}
             <div>
               <span style={{ color: 'var(--text-muted)' }}>Heartbeat Interval: </span>
               <strong>15,000 ms (15s)</strong>
@@ -242,7 +248,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
             </div>
             <div>
               <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>Target Proxy:</div>
-              <span className="mono-cell">{snapshot.zrok?.target || 'http://127.0.0.1:8766'}</span>
+              <span className="mono-cell">{snapshot.zrok?.target || `http://127.0.0.1:${snapshot.broker.httpPort}`}</span>
             </div>
           </div>
         </div>

@@ -11,6 +11,7 @@
  */
 
 const fs = require('fs');
+const Ports = require('../config/Ports');
 const http = require('http');
 const path = require('path');
 const { withFileLockSync } = require('./FileLock');
@@ -102,12 +103,18 @@ function resolveAuthToken({ authToken, as, envFile = Paths.envPath() } = {}) {
 }
 
 /** Best-effort POST /publish so the broker dispatches instantly. Never rejects. */
-function notifyBroker({ posted, project = '', httpPort = 8766, authToken = '' }) {
+function notifyBroker({ posted, project = '', httpPort = null, authToken = '' }) {
   return new Promise((resolve) => {
     try {
+      // No explicit port: only a broker we can positively locate gets the notification (explicit port, MAILBOX_HTTP_PORT, or the
+      // live broker's runtime file). The bearer token is never sent to whatever happens to listen on a default port; the broker's
+      // mailbox watcher picks the post up anyway, this call only makes the dispatch instant.
+      const r = Ports.resolvePorts({});
+      const port = httpPort || (r.source.http === 'default' ? null : r.httpPort);
+      if (!port) return resolve(false);
       const payload = JSON.stringify({ project, message: { ...posted, project } });
       const req = http.request({
-        host: '127.0.0.1', port: httpPort, path: '/publish', method: 'POST', timeout: 2000,
+        host: '127.0.0.1', port, path: '/publish', method: 'POST', timeout: 2000,
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(payload),
@@ -127,7 +134,7 @@ async function postMessage(opts) {
   await notifyBroker({
     posted,
     project: opts.projectId || opts.project || '',
-    httpPort: opts.httpPort || 8766,
+    httpPort: opts.httpPort || null,
     authToken: resolveAuthToken({ authToken: opts.authToken, as: opts.as, envFile: opts.envFile })
   });
   return posted;
