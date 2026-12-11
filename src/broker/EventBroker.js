@@ -1806,7 +1806,7 @@ class EventBroker {
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
           return res.end(html);
         }
-        const injection = `<script>window.__MST_CONFIG__ = Object.assign(window.__MST_CONFIG__ || {}, { authToken: ${JSON.stringify(this.authToken)} });</script>`;
+        const injection = require('./ConfigInjection').buildInjection(this.authToken);
         if (html.includes('<head>')) {
           html = html.replace('<head>', `<head>${injection}`);
         } else {

@@ -1,5 +1,10 @@
 {
-  "baseUrl": "",
+  "baseUrl": "https://pub-18ffb8093c834009a21a7cc42741f0a7.r2.dev",
   "channel": "prod",
-  "keys": []
+  "keys": [
+    {
+      "keyId": "k202612",
+      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA4KeoHPhD2JS/dwnEG0hD\nJ65vFoy5Y8OUILkUHo933VvAx+keDhILRira5tt9cn3Sbri57zg3vRuE3VnpFFNz\nLSusQvgetrSs5pBDJF0yX8GCzRoUcTKOvS2mtF3EUxVpwRNeuF7O/xvtRDg+RTSW\nibNgH690gPZzNLiBV8+T/LKdqxd23YrF91neXjUHOecqkePFtsysKIaJ4fzqW28T\nGIPETuC7SsGt03QV7GM1AeoRkJlAejgMn4c8+LKURAmYZcG6q6o7QcHkLuuan3Qf\n6umaZhTlH9/dwEQbQHHZTeiIx9huvKEebaIkDdBEhFF6ukeAjrp+8VsENQ1ElqMU\n6XAPMZQ69U+lXwZxtk3u4OkylMssbcBntsPXYotZyAKRcaFkTs6RzuRHFsAnEcR5\n5LMGZR47iuLYKt6l9Pf0Fba49RLxATFv3/t6YRgedIOeKXIa0dJrVCPNanjzzZQD\nHtWiVzzeT6cdgcJbbLtNLFIIXwSI+35fR/VFEIhUE3OpAgMBAAE=\n-----END PUBLIC KEY-----\n"
+    }
+  ]
 }

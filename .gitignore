@@ -7,3 +7,4 @@ tests/temp*/
 .env
 config/local.json
 dist-app/
+mcp/

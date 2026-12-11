@@ -41,6 +41,8 @@ let updaterCtl = null;
 
 const log = (...a) => console.log('[MailSocket app]', ...a);
 
+const { injectionCspHash } = require('../src/broker/ConfigInjection');
+
 function readEnvToken(home) {
   try {
     const m = /^\s*MAILBOX_AUTH_TOKEN\s*=\s*(.+)$/m.exec(require('fs').readFileSync(path.join(home, 'config', '.env'), 'utf8'));
@@ -48,10 +50,14 @@ function readEnvToken(home) {
   } catch (_) { return ''; }
 }
 
-function csp(httpPort, wsPort) {
+function csp(httpPort, wsPort, authToken) {
   return [
-    "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob:",
-    "font-src 'self' data:", `connect-src 'self' http://127.0.0.1:${httpPort} ws://127.0.0.1:${wsPort}`,
+    "default-src 'self'",
+    // Only the broker's own token-injection script is allowed inline (by hash)
+    `script-src 'self' ${injectionCspHash(authToken)}`,
+    // Google Fonts (stylesheet + font files) is the only external host; the UI works with fallbacks offline
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com", "img-src 'self' data: blob:",
+    "font-src 'self' data: https://fonts.gstatic.com", `connect-src 'self' http://127.0.0.1:${httpPort} ws://127.0.0.1:${wsPort}`,
     "object-src 'none'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'"
   ].join('; ');
 }
@@ -168,7 +174,7 @@ async function main() {
   // No remote content: CSP on our own responses, deny every permission prompt
   session.defaultSession.webRequest.onHeadersReceived((details, cb) => {
     const headers = { ...details.responseHeaders };
-    if (details.url.startsWith(origin)) headers['Content-Security-Policy'] = [csp(httpPort, wsPort)];
+    if (details.url.startsWith(origin)) headers['Content-Security-Policy'] = [csp(httpPort, wsPort, readEnvToken(home))];
     cb({ responseHeaders: headers });
   });
   session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
