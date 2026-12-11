@@ -10,7 +10,7 @@ const path = require('path');
 class ActivityLogger {
   constructor(options = {}) {
     this.maxMemoryEvents = options.maxMemoryEvents || 500;
-    this.logFilePath = options.logFilePath || path.resolve(__dirname, '../../data/activity_log.jsonl');
+    this.logFilePath = options.logFilePath || require('../config/Paths').dataPath('activity_log.jsonl');
     this.events = [];
     this.sequence = 0;
     this.initFile();

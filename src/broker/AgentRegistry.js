@@ -12,9 +12,9 @@ const { writeJsonAtomicSync } = require('../domain/FileLock');
 
 class AgentRegistry {
   constructor(options = {}) {
-    this.registryPath = options.registryPath || path.resolve(__dirname, '../../data/agent_registry.json');
+    this.registryPath = options.registryPath || require('../config/Paths').dataPath('agent_registry.json');
     this.explicitConfigPath = options.configPath || null;
-    this.configPath = options.configPath || path.resolve(__dirname, '../../config/default.json');
+    this.configPath = options.configPath || require('../config/Paths').defaultConfigPath();
     this.agents = new Map();
     this.load();
   }

@@ -1,0 +1,103 @@
+# Builds the MailSocket installers (BT-25). Artifacts only: NO publishing, NO R2 credentials, NO signing key here.
+# The owner downloads the artifacts and runs `npm run release` (BT-29) on their own machine.
+name: Build installers
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: skip the "tag equals package.json version" check (build and test only)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm ci --prefix client
+      - run: npm run build:ui
+      - name: Unit tests that need no display
+        run: npm run test:writer && npm run test:home && npm run test:shell && npm run test:updater
+      - run: npm run dist:win
+      - name: Artifact info (version from package.json, tag must match unless dry run)
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then node scripts/artifact-info.js --expect-tag "${GITHUB_REF_NAME}";
+          elif [ "${{ inputs.dry_run }}" = "true" ]; then node scripts/artifact-info.js;
+          else node scripts/artifact-info.js --expect-tag "v$(node -p "require('./package.json').version")"; fi
+      - name: Install silently as the current user (must not need administrator rights) and smoke-test the app
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist-app -Filter '*-setup.exe' | Select-Object -First 1
+          $dir = Join-Path $env:RUNNER_TEMP 'MailSocketInstall'
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S', "/D=$dir" -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "installer exit code $($p.ExitCode)" }
+          $exe = Join-Path $dir 'MailSocket.exe'
+          if (-not (Test-Path $exe)) { throw "MailSocket.exe not found in $dir" }
+          $env:MAILSOCKET_HOME = Join-Path $env:RUNNER_TEMP 'ms-home'
+          $env:MAILBOX_HTTP_PORT = '18766'; $env:MAILBOX_WS_PORT = '18765'
+          $app = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -PassThru -Wait
+          if ($app.ExitCode -ne 0) { throw "smoke test exit code $($app.ExitCode)" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-windows-x64
+          path: |
+            dist-app/*-setup.exe
+            dist-app/build-info.json
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm ci --prefix client
+      - run: npm run build:ui
+      - name: Unit tests that need no display
+        run: npm run test:writer && npm run test:home && npm run test:shell && npm run test:updater
+      - run: npm run dist:mac:${{ matrix.arch }}
+      - name: Artifact info
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then node scripts/artifact-info.js --expect-tag "${GITHUB_REF_NAME}";
+          elif [ "${{ inputs.dry_run }}" = "true" ]; then node scripts/artifact-info.js;
+          else node scripts/artifact-info.js --expect-tag "v$(node -p "require('./package.json').version")"; fi
+      - name: Verify the ad-hoc signature and smoke-test the app from the dmg
+        run: |
+          set -euo pipefail
+          DMG=$(ls dist-app/*-mac-${{ matrix.arch }}.dmg | head -n 1)
+          MNT=$(mktemp -d)
+          hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MNT"
+          APP="$MNT/MailSocket.app"
+          codesign --verify --deep --strict "$APP"
+          codesign -dv "$APP" 2>&1 | tee /dev/stderr | grep -q "Signature=adhoc"
+          cp -R "$APP" "$RUNNER_TEMP/MailSocket.app"
+          hdiutil detach "$MNT" -quiet
+          # The x64 build only runs natively on an Intel runner; on Apple Silicon it needs Rosetta, so only the arm64 build is launched
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            export MAILSOCKET_HOME="$RUNNER_TEMP/ms-home" MAILBOX_HTTP_PORT=18766 MAILBOX_WS_PORT=18765
+            "$RUNNER_TEMP/MailSocket.app/Contents/MacOS/MailSocket" --smoke-test
+          else
+            lipo -archs "$RUNNER_TEMP/MailSocket.app/Contents/MacOS/MailSocket" | grep -q x86_64
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-macos-${{ matrix.arch }}
+          path: |
+            dist-app/*.dmg
+            dist-app/build-info.json
+          if-no-files-found: error

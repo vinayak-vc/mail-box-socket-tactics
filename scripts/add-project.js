@@ -44,7 +44,7 @@ function parseArgs(argv) {
 function readToken() {
   if (process.env.MAILBOX_AUTH_TOKEN) return process.env.MAILBOX_AUTH_TOKEN;
   try {
-    const m = /^\s*MAILBOX_AUTH_TOKEN\s*=\s*(.+)$/m.exec(fs.readFileSync(path.join(ROOT, 'config', '.env'), 'utf8'));
+    const m = /^\s*MAILBOX_AUTH_TOKEN\s*=\s*(.+)$/m.exec(fs.readFileSync(require('../src/config/Paths').envPath(), 'utf8'));
     return m ? m[1].trim() : '';
   } catch (_) {
     return '';

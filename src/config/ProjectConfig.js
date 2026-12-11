@@ -24,16 +24,18 @@ const fs = require('fs');
 const path = require('path');
 const { HEADER_FORMATS } = require('../protocol/MessageProtocol');
 
-const PROJECT_ROOT = path.resolve(__dirname, '../..');
-const DEFAULT_CONFIG_PATH = path.resolve(PROJECT_ROOT, 'config/default.json');
+const Paths = require('./Paths');
+
+const PROJECT_ROOT = Paths.codeRoot();
+const DEFAULT_CONFIG_PATH = Paths.defaultConfigPath();
 
 /** Id used for a project derived from the legacy single "mailbox" block */
 const LEGACY_PROJECT_ID = 'default';
 const DEFAULT_MUTEX_NAME = 'Global\\OneBossFightMailbox';
 const PROJECT_ID_REGEX = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
-/** Resolves a possibly relative path against the MailSocket repository root */
-function resolveFromRoot(p, root = PROJECT_ROOT) {
+/** Resolves a possibly relative path against the MailSocket home folder (the repo root in development) */
+function resolveFromRoot(p, root = Paths.home()) {
   if (!p) return null;
   return path.isAbsolute(p) ? path.normalize(p) : path.resolve(root, p);
 }
@@ -58,7 +60,7 @@ function validateProjectId(id) {
  */
 function normalizeProject(id, raw = {}, opts = {}) {
   validateProjectId(id);
-  const root = opts.root || PROJECT_ROOT;
+  const root = opts.root || Paths.home();
   const mb = (raw.mailbox && typeof raw.mailbox === 'object') ? raw.mailbox : {};
 
   const mailboxPath = mb.path || raw.mailboxPath || raw.path || null;
@@ -107,7 +109,7 @@ function normalizeProject(id, raw = {}, opts = {}) {
  * Returns an empty project list when neither "projects" nor "mailbox" is configured.
  */
 function normalizeProjects(config = {}, opts = {}) {
-  const root = opts.root || PROJECT_ROOT;
+  const root = opts.root || Paths.home();
   const projects = [];
 
   if (config.projects && typeof config.projects === 'object' && Object.keys(config.projects).length > 0) {

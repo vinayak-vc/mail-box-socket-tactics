@@ -105,7 +105,7 @@ If two parties exchange 12 messages in a row (per project: `projects.<id>.loop.t
 
 ### 1f. App gateway: let an application ask an AI over the socket
 
-An application connects to the broker socket as `app:<name>` (create it in the dashboard **Apps** tab; the token is shown once), sends a question, and a Claude or Antigravity chat answers it on the same socket, in well under a second of wake-up time and without a cron job (`npm run app-watch` under Claude Code's Monitor tool, or the experimental push channel). No API key is involved. Apps can only chat: they cannot read or write the board or the mailbox. Protocol, security model, the responder options with measured latency, the optional headless fallback (off by default) and sample clients are in `Documentation/APP_GATEWAY.md`.
+An application connects to the broker socket as `app:<name>` (create it in the dashboard **Apps** tab; the token is shown once), sends a question, and a Claude or Antigravity chat answers it on the same socket, in well under a second of wake-up time and without a cron job (`npm run app-watch` under Claude Code's Monitor tool, or the experimental push channel). No API key is involved. Apps can only chat: they cannot read or write the board or the mailbox. Start with the step-by-step guide `Documentation/APP_GATEWAY_GUIDE.md` (owner setup, what the app does, what the agent does, the prompt to paste). Protocol, security model, the responder options with measured latency, the optional headless fallback (off by default) and sample clients are in `Documentation/APP_GATEWAY.md`.
 
 ## 2. Dashboard Features & Layout
 
@@ -270,3 +270,49 @@ The dashboard is now a read-only project monitor. Agents run their own mailbox w
 - **Agents show as connected** while their `MailboxNextSocket.ps1` watcher is waiting on the broker.
 - **Navigation:** Progress, Mailbox, AI Agents, Activity, Settings. Start/Stop/Restart buttons were removed from the top bar.
 - **Phones:** under 768 px the sidebar becomes a bottom tab bar and layouts collapse to one column. Remote viewers (zrok) enter the token once; all `/api/*`, `/health` and `/status` reads need it unless the browser is on this PC.
+
+## Desktop app: building the installers (maintainers)
+
+MailSocket ships as an Electron app for Windows (NSIS, per-user, no administrator rights) and macOS (dmg, separate arm64 and x64 builds, ad-hoc signed). There are no code-signing certificates: see `Documentation/SELF_UPDATE_DESIGN.md` for why and for how updates work.
+
+1. Bump `version` in `package.json` (dotted numeric, e.g. `1.0.1`). The version is read from there only, never from a file name.
+2. Push a tag `v<version>` (or run the **Build installers** workflow by hand; `dry_run` skips the tag check). GitHub Actions builds the dashboard, runs the display-free tests, builds the installers, installs the Windows one silently as a normal user and smoke-tests it, verifies the macOS ad-hoc signature, and stores the files as workflow **artifacts**. CI holds no R2 credentials and no signing key.
+3. Download the artifacts (`installer-windows-x64`, `installer-macos-arm64`, `installer-macos-x64`; each has a `build-info.json` with size and SHA-256).
+4. Publish from your own machine with the release tool (`npm run release`, card BT-29).
+
+Local builds: `npm run dist:win`, `npm run dist:mac:arm64`, `npm run dist:mac:x64` (macOS builds need a Mac), output in `dist-app/`. `npm run electron:dev` starts the app from the source tree. `--smoke-test` loads the dashboard and exits 0 when it renders under the CSP without exposing Node to the page.
+
+First-install warnings (unsigned app): Windows SmartScreen "More info" then "Run anyway"; macOS System Settings > Privacy & Security > "Open Anyway" (wording to be verified on a real Mac). Updates installed by the app itself do not trigger either.
+
+### Releasing: Cloudflare R2 + signed update manifest (maintainers)
+
+Design and threat model: `Documentation/SELF_UPDATE_DESIGN.md`. Installed apps check `<baseUrl>/<channel>/<platform>/latest.json`, verify its RSA signature with the public key bundled in `config/update.json`, then download and verify the installer themselves.
+
+**One-time setup**
+1. Cloudflare R2: create a bucket and give it a public custom domain (for example `updates.example.com`). The public base URL is `https://updates.example.com/<prefix>`. In the bucket's cache rules keep `latest.json` uncached (the release tool also sets `Cache-Control: no-cache` on it); installers are uploaded with `public, max-age=31536000, immutable`.
+2. Create an R2 API token scoped to that ONE bucket (Object Read & Write). Never reuse an account-wide token.
+3. Give the release tool credentials through an AWS profile (`AWS_PROFILE`, a profile in `~/.aws/credentials`) or the environment variables `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, plus `R2_ENDPOINT` (`https://<account id>.r2.cloudflarestorage.com`), `R2_BUCKET` and optionally `R2_PREFIX`. They are read from the environment only and never printed. (If you use the aws CLI v2.23+ elsewhere against R2, also set `AWS_REQUEST_CHECKSUM_CALCULATION=when_required` and `AWS_RESPONSE_CHECKSUM_VALIDATION=when_required`; the release tool configures its own SDK client this way.)
+4. `npm run gen-update-key -- --base-url https://updates.example.com/<prefix>` creates the signing key. The private key is written outside the repository (Windows `%APPDATA%\MailSocket-release`, macOS `~/Library/Application Support/MailSocket-release`) with owner-only access; only its path is printed. The public key and base URL go into `config/update.json`: commit that file, then build and ship that version.
+5. **Back the private key up now**: an encrypted copy, offline. If it is lost, no installed app can ever accept an update again.
+
+**Each release**
+1. Bump `version` in `package.json`, push a tag `v<version>`, let CI build the installers and download the artifacts (see above).
+2. `npm run release -- --channel staging --platform windows --installer dist-app/MailSocket-<version>-win-x64-setup.exe --notes "What changed" --dry-run` first: it prints the exact upload order (installer, `manifest.json`, `latest.json` last) and uploads nothing.
+3. Run it without `--dry-run` (add `--mandatory` to force an update). It refuses a version that is not strictly higher than the live one, uploads, then re-reads everything through the public URL as a client would. Repeat per platform (`macos-arm64`, `macos-x64`) and per channel (`staging` first, then `prod`).
+4. Optional release email through Brevo if `BREVO_API_KEY`, `SENDER_EMAIL` and `RECEIVER_EMAIL` are set; a failure never fails the release.
+
+**Rollback** = publish a higher version containing the old code. Versions only move forward.
+
+**Key rotation**: generate the next key one release ahead (`npm run gen-update-key -- --key-id k2`), ship a release (still signed with k1) that now trusts both, and only then sign with k2 (`--key-id k2`). Keep the old public key in `config/update.json` until no supported version needs it.
+
+## Desktop app: install, first run, updating, uninstalling
+
+**Install.** Download the installer for your system from the place your maintainer publishes it.
+- *Windows*: `MailSocket-<version>-win-x64-setup.exe`. It installs for your user only (no administrator rights, under `%LOCALAPPDATA%\Programs`). The app is not code-signed, so SmartScreen may say "Windows protected your PC": choose **More info**, then **Run anyway**.
+- *macOS*: `MailSocket-<version>-mac-arm64.dmg` (Apple Silicon) or `-mac-x64.dmg` (Intel). Drag MailSocket to Applications (or `~/Applications`). The app is not notarized, so the first start is blocked: open **System Settings > Privacy & Security** and choose **Open Anyway** next to the MailSocket message (the wording can differ between macOS versions). This warning appears only for the first, browser-downloaded install; later updates installed by the app itself do not trigger it.
+
+**First run.** MailSocket creates its data folder with random access tokens by itself (Windows `%APPDATA%\MailSocket`, macOS `~/Library/Application Support/MailSocket`), starts the broker on `127.0.0.1` (ports 8765/8766; if they are taken the app tells you which) and opens the dashboard. Use **New project** to create a project and **Set up automatically** (or `npm run setup:agents` from a source checkout) to connect Claude, Codex and Antigravity. In the packaged app the agents run a stable launcher inside the data folder, so updating the app never breaks a running agent connection. The tray icon offers Open, status, where the dashboard opens, Start on login, Check for updates, Restart broker and Quit.
+
+**Updating.** About 20 seconds after start and then every 6 hours the app asks the update server for a signed manifest, verifies the signature, size and SHA-256 itself, and offers **Update now** or **Later** (a mandatory update has only **Update now**). Start with `--no-update` to turn this off. If the update cannot be verified or downloaded, nothing changes and the running version keeps working.
+
+**Uninstalling.** Windows: Settings > Apps > MailSocket > Uninstall. macOS: delete MailSocket from Applications. Your projects, mailboxes, tokens and settings stay in the data folder above (delete it by hand for a clean slate). `npm run doctor` (or the dashboard's Settings health card) reports packaged vs development mode, the active data folder, the app version, the update channel and the last update check.

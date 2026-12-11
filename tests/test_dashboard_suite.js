@@ -244,7 +244,7 @@ async function runDashboardTestSuite() {
 
     assert.ok(prompt.includes('TEAM ONBOARDING INSTRUCTIONS FOR GOOGLE GEMINI'));
     assert.ok(prompt.includes(TEST_MAILBOX));
-    assert.ok(prompt.includes('Global\\OneBossFightMailbox'));
+    assert.ok(prompt.includes('<mailbox>.lock'));
     assert.ok(prompt.includes('### [G-<Number>]'));
     pass('The generated onboarding prompt contains the actual project-specific protocol');
 

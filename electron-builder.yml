@@ -1,0 +1,58 @@
+# electron-builder configuration (BT-25). No code-signing certificates and no auto-update provider on purpose:
+# updates are done by the app's own signed-manifest updater (Documentation/SELF_UPDATE_DESIGN.md, BT-26).
+appId: cloud.mailsocket.app
+productName: MailSocket
+copyright: MailSocket
+directories:
+  output: dist-app
+  buildResources: build
+# asar off: the broker and the MCP launcher copy run real files from the install folder (fork + fs copy), and
+# the MCP launcher copies src/ and node_modules/ws out of it.
+asar: false
+publish: null          # never publish from the build: the release tool (BT-29) uploads from the owner's machine
+files:
+  - package.json
+  - electron/**
+  - src/**
+  - config/default.json
+  - config/update.json
+  - config/.env.example
+  - scripts/**
+  - client/dist/**
+  - build/icon.png
+  - "!**/*.md"
+  - "!**/*.map"
+extraMetadata:
+  main: electron/main.js
+
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+  icon: build/icon.png
+  artifactName: "MailSocket-${version}-win-x64-setup.${ext}"
+  # asInvoker: the installer never asks for administrator rights
+  requestedExecutionLevel: asInvoker
+nsis:
+  oneClick: false
+  perMachine: false                 # per-user install under %LOCALAPPDATA%\Programs: no UAC, silent updates work
+  allowElevation: false
+  allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false   # the user's mailboxes and projects stay in %APPDATA%\MailSocket
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  runAfterFinish: true
+
+mac:
+  target:
+    - target: dmg
+  category: public.app-category.developer-tools
+  icon: build/icon.png
+  identity: null                    # no Developer ID; build/afterPack.js applies an ad-hoc signature instead
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  artifactName: "MailSocket-${version}-mac-${arch}.${ext}"
+dmg:
+  sign: false
+
+afterPack: build/afterPack.js

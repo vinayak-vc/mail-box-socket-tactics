@@ -22,6 +22,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const Paths = require('../config/Paths');
 const PROJECT_ROOT = path.resolve(__dirname, '../..');
 const MCP_SERVER_PATH = path.join(PROJECT_ROOT, 'src', 'mcp', 'McpServer.js');
 
@@ -124,7 +125,7 @@ function defaultEntryKey(agentKey) {
 
 function readAgentTokenFromEnvFile(projectRoot, tokenKey) {
   try {
-    const envPath = path.join(projectRoot, 'config', '.env');
+    const envPath = projectRoot === PROJECT_ROOT ? Paths.envPath() : path.join(projectRoot, 'config', '.env');
     if (!fs.existsSync(envPath)) return null;
     const text = fs.readFileSync(envPath, 'utf8');
     const m = new RegExp(`^\\s*${tokenKey}\\s*=\\s*(.+)$`, 'm').exec(text);
@@ -133,15 +134,30 @@ function readAgentTokenFromEnvFile(projectRoot, tokenKey) {
   } catch (_) { return null; }
 }
 
-function buildServerEntry({ agent, project = null, projectRoot = PROJECT_ROOT, nodeCommand = 'node', agentToken = null }) {
-  const entry = {
-    command: nodeCommand,
-    args: [path.join(projectRoot, 'src', 'mcp', 'McpServer.js'), '--agent', agent]
-  };
+/** Packaged app (or MAILSOCKET_PACKAGED=1): agents run the stable launcher copy in the home folder instead of the repo. */
+function packagedMode() { return Paths.isPackaged(); }
+function launcherPath() { return path.join(Paths.home(), 'mcp', 'launch.js'); }
+
+function buildServerEntry({ agent, project = null, projectRoot = PROJECT_ROOT, nodeCommand = 'node', agentToken = null, packaged = null }) {
+  // A custom projectRoot (tests, other checkouts) always means the plain "node <root>/src/mcp/McpServer.js" form
+  const usePackaged = (packaged === null ? packagedMode() : packaged) && projectRoot === PROJECT_ROOT;
+  const entry = usePackaged
+    ? {
+      // the app binary in node mode runs <home>/mcp/launch.js, which loads the current version's copy (BT-24): the path never changes on update
+      command: process.execPath,
+      args: [launcherPath(), '--agent', agent]
+    }
+    : {
+      command: nodeCommand,
+      args: [path.join(projectRoot, 'src', 'mcp', 'McpServer.js'), '--agent', agent]
+    };
   const tokenKey = `MAILBOX_TOKEN_${String(agent || '').toUpperCase()}`;
   const tok = agentToken || readAgentTokenFromEnvFile(projectRoot, tokenKey);
-  if (project || tok) {
+  const homeEnv = usePackaged || (process.env.MAILSOCKET_HOME && process.env.MAILSOCKET_HOME.trim()) ? Paths.home() : null;
+  if (project || tok || homeEnv || usePackaged) {
     entry.env = {};
+    if (usePackaged) entry.env.ELECTRON_RUN_AS_NODE = '1';
+    if (homeEnv) entry.env.MAILSOCKET_HOME = homeEnv; // the agent's MCP server must read the same data as the broker
     if (project) entry.env.MAILBOX_PROJECT = project;
     if (tok) entry.env[tokenKey] = tok;
   }
@@ -173,7 +189,9 @@ const norm = (p) => String(p).replace(/[\\/]+/g, '/').toLowerCase();
 function equivalentEntry(existing, desired) {
   if (!existing || !Array.isArray(existing.args)) return false;
   const [script, flag, agent] = existing.args;
-  return norm(script) === norm(desired.args[0]) && flag === '--agent' && agent === desired.args[2] &&
+  // packaged entry: the app binary must be the one that is installed now (the app may have been moved or reinstalled)
+  const sameCommand = !(desired.env && desired.env.ELECTRON_RUN_AS_NODE) || norm(existing.command || '') === norm(desired.command);
+  return sameCommand && norm(script) === norm(desired.args[0]) && flag === '--agent' && agent === desired.args[2] &&
     (!desired.env || JSON.stringify(existing.env || {}) === JSON.stringify(desired.env));
 }
 
@@ -276,15 +294,25 @@ function manualSnippet(agentKey, { project = null, projectRoot = PROJECT_ROOT } 
 
 /** Command for Claude Code (CLI), which keeps its servers in its own store */
 function claudeCodeCommand({ projectRoot = PROJECT_ROOT } = {}) {
+  if (packagedMode() && projectRoot === PROJECT_ROOT) {
+    return `claude mcp add mailsocket-claude --scope user -e ELECTRON_RUN_AS_NODE=1 -e MAILSOCKET_HOME="${Paths.home()}" -- "${process.execPath}" "${launcherPath()}" --agent Claude`;
+  }
   return `claude mcp add mailsocket-claude --scope user -- node "${path.join(projectRoot, 'src', 'mcp', 'McpServer.js')}" --agent Claude`;
 }
 
 function backupFile(file) {
   if (!fs.existsSync(file)) return null;
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-  const backup = `${file}.mailsocket-backup-${stamp}`;
-  fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL);
-  return backup;
+  // Two changes within the same second must not collide (COPYFILE_EXCL would throw): add a counter
+  for (let n = 0; ; n++) {
+    const backup = `${file}.mailsocket-backup-${stamp}${n ? `-${n}` : ''}`;
+    try {
+      fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL);
+      return backup;
+    } catch (err) {
+      if (err.code !== 'EEXIST' || n >= 50) throw err;
+    }
+  }
 }
 
 /**
@@ -331,6 +359,8 @@ function applyAgentConfig({ agentKey, file, project = null, projectRoot = PROJEC
 module.exports = {
   PROJECT_ROOT,
   MCP_SERVER_PATH,
+  packagedMode,
+  launcherPath,
   AGENTS,
   candidatePaths,
   buildServerEntry,

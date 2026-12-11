@@ -1,7 +1,7 @@
 {
   "name": "mailboxsockettactics",
   "version": "1.0.0",
-  "main": "index.js",
+  "main": "electron/main.js",
   "scripts": {
     "test": "node tests/test_suite.js",
     "test:dashboard": "node tests/test_dashboard_suite.js",
@@ -14,6 +14,8 @@
     "test:board": "node tests/test_board_concurrency.js",
     "test:state": "node tests/test_state_concurrency.js",
     "test:setup": "node tests/test_project_setup_suite.js",
+    "test:home": "node tests/test_home_suite.js",
+    "test:writer": "node tests/test_mailbox_writer_suite.js",
     "test:doctor": "node tests/test_doctor_suite.js",
     "doctor": "node scripts/doctor.js",
     "backup": "node scripts/backup.js",
@@ -21,22 +23,39 @@
     "setup": "node scripts/setup.js",
     "setup:agents": "node scripts/setup-agents.js",
     "project:add": "node scripts/add-project.js",
-    "test:all": "node tests/test_suite.js && node tests/test_dashboard_suite.js && node tests/test_zrok_suite.js && node tests/test_domain_suite.js && node tests/test_mcp_suite.js && node tests/test_hardening_suite.js && node tests/test_email_service.js && node tests/test_projects_suite.js && node tests/test_board_concurrency.js && node tests/test_state_concurrency.js && node tests/test_project_setup_suite.js && node tests/test_doctor_suite.js && node tests/test_gateway_suite.js",
+    "test:all": "node tests/test_suite.js && node tests/test_dashboard_suite.js && node tests/test_zrok_suite.js && node tests/test_domain_suite.js && node tests/test_mcp_suite.js && node tests/test_hardening_suite.js && node tests/test_email_service.js && node tests/test_projects_suite.js && node tests/test_board_concurrency.js && node tests/test_state_concurrency.js && node tests/test_project_setup_suite.js && node tests/test_doctor_suite.js && node tests/test_gateway_suite.js && node tests/test_mailbox_writer_suite.js && node tests/test_home_suite.js && node tests/test_app_shell_suite.js && node tests/test_updater_suite.js && node tests/test_release_suite.js && node tests/test_packaged_suite.js",
     "email": "node scripts/send_email.js",
     "build:ui": "node scripts/build-ui.js",
     "start": "node src/service/ServiceRunner.js --broker",
+    "electron:dev": "electron electron/main.js",
+    "test:shell": "node tests/test_app_shell_suite.js",
+    "test:updater": "node tests/test_updater_suite.js",
     "broker": "node src/service/ServiceRunner.js --broker",
     "adapters": "node src/service/ServiceRunner.js --adapters",
     "status": "node src/service/ServiceRunner.js --status",
     "stop": "node src/service/ServiceRunner.js --stop",
     "test:gateway": "node tests/test_gateway_suite.js",
-    "app-watch": "node scripts/app-watch.js"
+    "app-watch": "node scripts/app-watch.js",
+    "dist:win": "electron-builder --win --x64",
+    "dist:mac:arm64": "electron-builder --mac --arm64",
+    "dist:mac:x64": "electron-builder --mac --x64",
+    "dist:dir": "electron-builder --dir",
+    "artifact-info": "node scripts/artifact-info.js",
+    "gen-update-key": "node scripts/gen-update-key.js",
+    "release": "node scripts/release.js",
+    "test:release": "node tests/test_release_suite.js",
+    "test:packaged": "node tests/test_packaged_suite.js"
   },
   "keywords": [],
-  "author": "",
+  "author": "MailSocket",
   "license": "ISC",
   "description": "MailSocketTactics - Event-driven multi-AI coordination system and real-time Control Center",
   "dependencies": {
     "ws": "^8.22.0"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-s3": "^3.1189.0",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
   }
 }

@@ -47,7 +47,7 @@ class HeadlessResponder {
     this.afterMs = options.afterMs !== undefined ? options.afterMs : 8000;
     this.timeoutMs = options.timeoutMs || 90000;
     this.maxConcurrent = options.maxConcurrent || 1;
-    this.dataDir = options.dataDir || path.resolve(__dirname, '../../data/app-gateway');
+    this.dataDir = options.dataDir || require('../config/Paths').dataPath('app-gateway');
     this.queues = new Map(); // app -> promise chain (one run at a time per app)
     this.running = 0;
     this.waiting = [];       // resolvers waiting for a global slot

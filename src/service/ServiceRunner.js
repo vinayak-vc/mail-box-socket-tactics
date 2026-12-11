@@ -18,8 +18,9 @@ const { loadMergedConfig } = require('../config/ConfigLoader');
 const { ensureClientBuild } = require('./ClientBuilder');
 
 const CONFIG_PATH = path.resolve(__dirname, '../../config/default.json');
-const ENV_PATH = path.resolve(__dirname, '../../config/.env');
-const PID_PATH = path.resolve(__dirname, '../../.service.pid');
+const Paths = require('../config/Paths');
+const ENV_PATH = Paths.envPath();
+const PID_PATH = Paths.pidPath();
 
 /**
  * Loads .env file if it exists
@@ -273,7 +274,7 @@ async function main() {
     if (config.agents.Claude && config.agents.Claude.enabled) {
       const claude = new ClaudeAdapter({
         ...config.agents.Claude,
-        statePath: path.resolve(__dirname, '../../data/adapter_state_Claude.json'),
+        statePath: Paths.dataPath('adapter_state_Claude.json'),
         dispatchBroadcast: config.agents.Claude.dispatchBroadcast === true,
         brokerUrl,
         authToken: config.broker.authToken,
@@ -289,7 +290,7 @@ async function main() {
     if (config.agents.Codex && config.agents.Codex.enabled) {
       const codex = new CodexAdapter({
         ...config.agents.Codex,
-        statePath: path.resolve(__dirname, '../../data/adapter_state_Codex.json'),
+        statePath: Paths.dataPath('adapter_state_Codex.json'),
         dispatchBroadcast: config.agents.Codex.dispatchBroadcast === true,
         brokerUrl,
         authToken: config.broker.authToken,
@@ -305,7 +306,7 @@ async function main() {
     if (config.agents.Antigravity && config.agents.Antigravity.enabled) {
       const antigravity = new AntigravityAdapter({
         ...config.agents.Antigravity,
-        statePath: path.resolve(__dirname, '../../data/adapter_state_Antigravity.json'),
+        statePath: Paths.dataPath('adapter_state_Antigravity.json'),
         dispatchBroadcast: config.agents.Antigravity.dispatchBroadcast === true,
         brokerUrl,
         authToken: config.broker.authToken,
@@ -341,6 +342,11 @@ async function main() {
 
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+  // Started by the desktop app (child_process.fork): a clean stop on Windows cannot use signals
+  process.on('message', (m) => { if (m === 'shutdown' || (m && m.type === 'shutdown')) shutdown(); });
+  if (typeof process.send === 'function') {
+    try { process.send({ type: 'ready', pid: process.pid, mode }); } catch (_) { /* parent gone */ }
+  }
 }
 
 if (require.main === module) {

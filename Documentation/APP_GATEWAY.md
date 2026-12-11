@@ -1,5 +1,7 @@
 # App gateway: let an application ask an AI over the socket
 
+**New here? Start with the step-by-step guide: [APP_GATEWAY_GUIDE.md](APP_GATEWAY_GUIDE.md)** (owner setup, what the app does, what the agent does and the prompt to paste). This page is the reference.
+
 An **application** (a game, a web app, a tool) connects to the MailSocket broker, sends a question, and an AI that is
 chatting in Claude or Antigravity answers it. The answer comes back on the same socket. No API key is involved: the
 answering side is the Claude / Antigravity session you already run.

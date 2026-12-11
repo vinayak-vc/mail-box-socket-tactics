@@ -18,7 +18,7 @@ const { withFileLockSync, writeJsonAtomicSync } = require('../domain/FileLock');
 
 class StateStore {
   constructor(options = {}) {
-    this.statePath = options.statePath || path.resolve(__dirname, '../../data/mailbox_state.json');
+    this.statePath = options.statePath || require('../config/Paths').dataPath('mailbox_state.json');
     this.maxRetries = options.maxRetries !== undefined ? options.maxRetries : 3;
     this.projectId = options.projectId || null; // Project these tasks belong to; tagged onto every record
     this.lockTimeoutMs = options.lockTimeoutMs || 10000;

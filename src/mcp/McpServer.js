@@ -38,10 +38,11 @@ const PROJECT_PROP_MULTI = {
 class McpServer {
   constructor(options = {}) {
     this.agentId = options.agentId || process.env.MCP_AGENT_ID || this._parseAgentArg() || 'Claude';
-    this.projectRoot = options.projectRoot || path.resolve(__dirname, '../..');
+    // projectRoot = writable home (data/, config/.env, config/local.json): MAILSOCKET_HOME, else the repo root
+    this.projectRoot = options.projectRoot || require('../config/Paths').home();
     // An explicit configPath (tests) is read on its own; otherwise config/default.json + config/local.json
     this.explicitConfigPath = options.configPath || null;
-    this.configPath = options.configPath || path.resolve(this.projectRoot, 'config/default.json');
+    this.configPath = options.configPath || (options.projectRoot ? path.resolve(this.projectRoot, 'config/default.json') : require('../config/Paths').defaultConfigPath());
     // Unique per process: lets the broker replace this process's own stale socket on reconnect
     // without evicting other sessions of the same agent.
     this.instanceId = `${this.agentId}-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;

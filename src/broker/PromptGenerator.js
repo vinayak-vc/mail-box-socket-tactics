@@ -6,24 +6,24 @@
 
 const path = require('path');
 
-const POST_SCRIPT = path.resolve(__dirname, '../../scripts/MailboxPostSocket.ps1');
+const POST_SCRIPT = path.resolve(__dirname, '../../scripts/post.js');
 const DEFAULT_MUTEX = 'Global\\OneBossFightMailbox';
 
 class PromptGenerator {
   /**
-   * Builds the exact MailboxPostSocket.ps1 command for a project. Without -Mailbox/-MutexName/-Format
-   * the script falls back to the OneBossFight mailbox, so every project-specific value is spelled out.
+   * Builds the exact plain-Node post command for a project (no PowerShell needed, works on Windows and macOS).
+   * Without --mailbox/--format the CLI falls back to the default mailbox, so every project-specific value is spelled out.
+   * mutexName is accepted for backward compatibility and ignored (the file lock sits next to the mailbox).
    */
-  static buildPostCommand({ partyCode = '<C|X|A|H>', mailboxPath = null, mutexName = null, headerFormat = 'broker', projectId = null } = {}) {
+  static buildPostCommand({ partyCode = '<C|X|A|H>', mailboxPath = null, headerFormat = 'broker', projectId = null } = {}) {
     const parts = [
-      'powershell -NoProfile -ExecutionPolicy Bypass -File', `"${POST_SCRIPT}"`,
-      '-As', partyCode, '-To <Recipient>', '-BodyFile <path\\to\\message.txt>'
+      'node', `"${POST_SCRIPT}"`,
+      '--as', partyCode, '--to <Recipient>', '--body-file <path/to/message.txt>'
     ];
-    if (mailboxPath) parts.push('-Mailbox', `"${mailboxPath}"`);
-    if (mutexName && mutexName !== DEFAULT_MUTEX) parts.push('-MutexName', `'${mutexName}'`);
-    if (headerFormat && headerFormat !== 'broker') parts.push('-Format', headerFormat);
-    if (projectId) parts.push('-Project', projectId);
-    if (headerFormat === 'tel') parts.push('-Status <OPEN|ACK|IN_PROGRESS|DONE|BLOCKED|REVIEW>');
+    if (mailboxPath) parts.push('--mailbox', `"${mailboxPath}"`);
+    if (headerFormat && headerFormat !== 'broker') parts.push('--format', headerFormat);
+    if (projectId) parts.push('--project', projectId);
+    if (headerFormat === 'tel') parts.push('--status <OPEN|ACK|IN_PROGRESS|DONE|BLOCKED|REVIEW>');
     return parts.join(' ');
   }
 
@@ -79,12 +79,12 @@ VALIDATION: <Commands executed and deterministic verification results>
 
 ### Writing Rules
 1. **Never edit past messages:** The mailbox is strictly an append-only audit trail.
-2. **Mutex Concurrency Protection:** All writes to the mailbox must be serialized under the Windows Mutex \`${mutexName}\`.
-3. **Use the MailSocket \`send_message\` tool${projectId ? ` (with \`project: "${projectId}"\`)` : ''}, or the helper script.** Never write a heading by hand: the number is allocated under the mutex, and a hand-written heading can duplicate one, which the broker then never dispatches.
-   \`\`\`powershell
+2. **Mutex Concurrency Protection:** All writes to the mailbox must be serialized under a cross-process file lock (\`<mailbox>.lock\`).
+3. **Use the MailSocket \`send_message\` tool${projectId ? ` (with \`project: "${projectId}"\`)` : ''}, or the helper script.** Never write a heading by hand: the number is allocated under the lock, and a hand-written heading can duplicate one, which the broker then never dispatches.
+   \`\`\`sh
    ${postCommand}
    \`\`\`
-   This automatically acquires the mutex, picks the next message number, appends to the markdown file, and emits an instant sub-15ms WebSocket event.
+   This automatically acquires the lock, picks the next message number, appends to the markdown file, and emits an instant sub-15ms WebSocket event.
 
 ---
 

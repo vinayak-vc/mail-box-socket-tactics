@@ -18,7 +18,8 @@
 const fs = require('fs');
 const path = require('path');
 const { normalizeProject, PROJECT_ID_REGEX, resolveFromRoot } = require('./ProjectConfig');
-const { updateLocalConfig, LOCAL_CONFIG_PATH, PROJECT_ROOT } = require('./ConfigLoader');
+const { updateLocalConfig, LOCAL_CONFIG_PATH } = require('./ConfigLoader');
+const Paths = require('./Paths');
 const { HEADER_FORMATS } = require('../protocol/MessageProtocol');
 
 class ProjectInputError extends Error {
@@ -85,7 +86,7 @@ function starterMailbox(name, id, format) {
     `# ${name} - Team Mailbox`,
     '',
     `Project id: \`${id}\`. Append-only; every message is a heading plus a body.`,
-    'Post with the MailSocket `send_message` tool (pass the project id) or `scripts/MailboxPostSocket.ps1`.',
+    'Post with the MailSocket `send_message` tool (pass the project id) or `node scripts/post.js`.',
     'Never write headings by hand: the script numbers messages under a lock, a hand-written heading can duplicate a number.',
     `Heading format (${format}): \`${example}\``,
     ''
@@ -112,7 +113,7 @@ function buildAgentBrief(def, { agents = ['Claude', 'Codex', 'Antigravity'] } = 
  * Validates `input` and returns the raw local.json entry (not yet saved) plus the id.
  * input: { name, id?, headerFormat?, mailboxPath?, docsDir?, workingDir? }
  */
-function prepareProject(input, { existingIds = [], root = PROJECT_ROOT, allowExternal = false } = {}) {
+function prepareProject(input, { existingIds = [], root = Paths.home(), allowExternal = false } = {}) {
   const name = String(input.name || '').trim();
   if (!name || name.length > 80) throw new ProjectInputError('Project name is required (1-80 characters).');
   if (/[\r\n\0]/.test(name)) throw new ProjectInputError('Project name must be a single line.');
@@ -183,7 +184,7 @@ function ensureMailboxFile(def) {
  * Returns { id, def, entry, createdMailbox }.
  */
 function createProject(input, options = {}) {
-  const { localPath = LOCAL_CONFIG_PATH, root = PROJECT_ROOT } = options;
+  const { localPath = LOCAL_CONFIG_PATH, root = Paths.home() } = options;
   let prepared;
   let makeDefault = false;
 

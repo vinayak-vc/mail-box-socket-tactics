@@ -3,7 +3,7 @@ const { loadMergedConfig } = require('../src/config/ConfigLoader');
 const { normalizeProjects } = require('../src/config/ProjectConfig');
 const { backupProject } = require('../src/ops/BackupManager');
 
-const rootDir = path.resolve(__dirname, '..');
+const rootDir = require('../src/config/Paths').home();
 const merged = loadMergedConfig();
 const { projects } = normalizeProjects(merged, rootDir);
 

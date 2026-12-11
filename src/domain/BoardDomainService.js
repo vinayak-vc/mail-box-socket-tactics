@@ -25,7 +25,7 @@ const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),
 class BoardDomainService {
   constructor(options = {}) {
     this.storagePath = options.storagePath ||
-      path.resolve(__dirname, '../../data/board.json');
+      require('../config/Paths').dataPath('board.json');
     this.onEvent = options.onEvent || (() => {});
     this.logger = options.logger || null;
     this.lockTimeoutMs = options.lockTimeoutMs || 10000;

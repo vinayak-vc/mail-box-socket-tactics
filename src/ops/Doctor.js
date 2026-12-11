@@ -3,6 +3,7 @@ const path = require('path');
 const net = require('net');
 const { execFileSync } = require('child_process');
 const { loadMergedConfig } = require('../config/ConfigLoader');
+const Paths = require('../config/Paths');
 const { normalizeProjects } = require('../config/ProjectConfig');
 const { parseMailboxMessages } = require('../protocol/MessageProtocol');
 const { detectAgentConfigs, detectInstalledApps } = require('../setup/AgentConfigInstaller');
@@ -84,12 +85,47 @@ function dryCheckPostScript(psScript) {
   }
 }
 
+/**
+ * Packaged vs development, app version, update channel and the last update check, and (packaged) whether the
+ * MCP launcher copy for this version is in place. Informational: warnings never fail the doctor on their own.
+ */
+function appChecks({ rootDir, homeDir, channelOverride }) {
+  const out = [];
+  const packaged = Paths.isPackaged();
+  let version = null;
+  try { version = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8')).version; } catch (_) { /* no package.json */ }
+  let cfg = channelOverride || null;
+  if (!cfg) { try { cfg = JSON.parse(fs.readFileSync(path.join(rootDir, 'config', 'update.json'), 'utf8')); } catch (_) { cfg = null; } }
+  const channel = (cfg && cfg.channel) || 'prod';
+  const configured = Boolean(cfg && cfg.baseUrl && Array.isArray(cfg.keys) && cfg.keys.length);
+  out.push({ id: 'app', status: 'pass', message: `${packaged ? 'Packaged app' : 'Development (source) mode'}${version ? `, version ${version}` : ''}; update channel '${channel}' (${configured ? 'updater configured' : 'updater not configured: no signing key / base URL yet'}).` });
+  let last = null;
+  try { last = JSON.parse(fs.readFileSync(path.join(homeDir, 'updates', 'last-check.json'), 'utf8')); } catch (_) { /* never checked */ }
+  if (last) {
+    const bad = last.status === 'rejected';
+    out.push({ id: 'update_check', status: bad ? 'warn' : 'pass', message: `Last update check ${last.at}: ${last.status}${last.reason ? ` (${last.reason})` : ''}.`, ...(bad ? { fix: 'The published manifest failed verification: check the release (signature, URL, key id) with the release tool.' } : {}) });
+  } else {
+    out.push({ id: 'update_check', status: 'pass', message: 'No update check has run yet.' });
+  }
+  if (packaged) {
+    let cur = null;
+    try { cur = JSON.parse(fs.readFileSync(path.join(homeDir, 'mcp', 'current.json'), 'utf8')); } catch (_) { /* missing */ }
+    const launcherOk = cur && fs.existsSync(path.join(homeDir, 'mcp', 'launch.js'));
+    out.push(launcherOk && (!version || cur.version === version)
+      ? { id: 'mcp_launcher', status: 'pass', message: `MCP launcher copy for version ${cur.version} is in place (${path.join(homeDir, 'mcp', 'launch.js')}).` }
+      : { id: 'mcp_launcher', status: 'warn', message: `MCP launcher copy is ${launcherOk ? `for version ${cur.version}, not ${version}` : 'missing'}.`, fix: 'Start the MailSocket app once: it installs the launcher copy for its version.' });
+  }
+  return out;
+}
+
 async function runDoctor(options = {}) {
-  const rootDir = options.rootDir || path.resolve(__dirname, '../..');
+  // rootDir given (tests, --root): code and home are the same folder. Otherwise code = this install, home = MAILSOCKET_HOME / user data / repo.
+  const rootDir = options.rootDir || Paths.codeRoot();
+  const homeDir = options.rootDir ? options.rootDir : Paths.home();
   let env = options.env;
   if (!env) {
     env = { ...process.env };
-    const envPath = path.join(rootDir, 'config', '.env');
+    const envPath = path.join(homeDir, 'config', '.env');
     if (fs.existsSync(envPath)) {
       for (const line of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
         const trimmed = line.trim();
@@ -104,6 +140,9 @@ async function runDoctor(options = {}) {
     }
   }
   const checks = [];
+  const homeSource = options.rootDir ? 'root option' : Paths.homeSource();
+  checks.push({ id: 'home', status: 'pass', message: `Home folder: ${homeDir} (${homeSource}${Paths.isPackaged() ? ', packaged app' : ''}).` });
+  checks.push(...appChecks({ rootDir, homeDir, channelOverride: options.updateConfig }));
 
   // 1. MAILBOX_AUTH_TOKEN
   const token = String(env.MAILBOX_AUTH_TOKEN || '').trim();
@@ -152,13 +191,13 @@ async function runDoctor(options = {}) {
   let projectDefs = [];
   try {
     if (options.projectConfig) {
-      projectDefs = normalizeProjects(options.projectConfig, rootDir).projects;
+      projectDefs = normalizeProjects(options.projectConfig, homeDir).projects;
     } else {
       const merged = loadMergedConfig({
         defaultPath: path.join(rootDir, 'config', 'default.json'),
-        localPath: path.join(rootDir, 'config', 'local.json')
+        localPath: path.join(homeDir, 'config', 'local.json')
       });
-      projectDefs = normalizeProjects(merged, rootDir).projects;
+      projectDefs = normalizeProjects(merged, homeDir).projects;
     }
   } catch (err) {
     checks.push({
@@ -267,7 +306,7 @@ async function runDoctor(options = {}) {
   }
 
   // 8. Stale *.lock files
-  const dataDir = path.join(rootDir, 'data');
+  const dataDir = path.join(homeDir, 'data');
   const locks = findLockFiles(dataDir);
   const staleLocks = [];
   for (const lockPath of locks) {
@@ -330,7 +369,7 @@ async function runDoctor(options = {}) {
   }
 
   const ok = !checks.some(c => c.status === 'fail');
-  return { ok, checks };
+  return { ok, checks, home: homeDir };
 }
 
 function formatDoctorReport(result) {

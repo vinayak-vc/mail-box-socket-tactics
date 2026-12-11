@@ -47,9 +47,15 @@ async function configureClaudeCode({ apply, run = runClaudeCli }) {
   const probe = await run(['--version']);
   if (!probe.found || probe.status !== 0) return { state: 'not-installed' };
   const existing = await run(['mcp', 'get', 'mailsocket-claude']);
-  if (existing.status === 0 && existing.output.includes(path.basename(installer.MCP_SERVER_PATH))) return { state: 'already' };
+  const packaged = installer.packagedMode();
+  // packaged: the entry must run THIS app's binary through the stable launcher; dev: the repo's McpServer.js
+  const expected = packaged ? [path.basename(installer.launcherPath()), process.execPath] : [path.basename(installer.MCP_SERVER_PATH)];
+  if (existing.status === 0 && expected.every(x => existing.output.includes(x))) return { state: 'already' };
   if (!apply) return { state: 'needs-setup' };
-  const added = await run(['mcp', 'add', 'mailsocket-claude', '--scope', 'user', '--', 'node', installer.MCP_SERVER_PATH, '--agent', 'Claude']);
+  if (packaged) await run(['mcp', 'remove', 'mailsocket-claude', '--scope', 'user']); // an older entry may point at a moved app
+  const added = await run(packaged
+    ? ['mcp', 'add', 'mailsocket-claude', '--scope', 'user', '-e', 'ELECTRON_RUN_AS_NODE=1', '-e', `MAILSOCKET_HOME=${require('../config/Paths').home()}`, '--', process.execPath, installer.launcherPath(), '--agent', 'Claude']
+    : ['mcp', 'add', 'mailsocket-claude', '--scope', 'user', '--', 'node', installer.MCP_SERVER_PATH, '--agent', 'Claude']);
   return added.status === 0
     ? { state: 'configured' }
     : { state: 'problem', detail: added.output.split('\n')[0] };

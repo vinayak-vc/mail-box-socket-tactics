@@ -13,7 +13,7 @@ const { parseMailboxMessages } = require('../protocol/MessageProtocol');
 class MailboxWatcher extends EventEmitter {
   constructor(options = {}) {
     super();
-    this.mailboxPath = options.mailboxPath || path.resolve(__dirname, '../../Documentation/TEAM_MAILBOX.md');
+    this.mailboxPath = options.mailboxPath || require('../config/Paths').defaultMailboxPath();
     this.projectId = options.projectId || null; // Project this mailbox belongs to (multi-project broker)
     this.headerFormat = options.headerFormat || 'broker'; // Heading format: 'broker' | 'tel'
     this.allowCreate = Boolean(options.allowCreate); // Only true in explicit test setup

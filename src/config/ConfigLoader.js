@@ -17,9 +17,12 @@ const fs = require('fs');
 const path = require('path');
 const { withFileLockSync, writeJsonAtomicSync } = require('../domain/FileLock');
 
-const PROJECT_ROOT = path.resolve(__dirname, '../..');
-const DEFAULT_CONFIG_PATH = path.resolve(PROJECT_ROOT, 'config/default.json');
-const LOCAL_CONFIG_PATH = path.resolve(PROJECT_ROOT, 'config/local.json');
+const Paths = require('./Paths');
+
+// Read-only assets (default.json) come from the code; writable state (local.json) from the home folder (MAILSOCKET_HOME).
+const PROJECT_ROOT = Paths.codeRoot();
+const DEFAULT_CONFIG_PATH = Paths.defaultConfigPath();
+const LOCAL_CONFIG_PATH = Paths.localConfigPath();
 
 // Keys that must never be copied from a parsed file into an object (prototype pollution)
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);

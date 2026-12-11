@@ -97,7 +97,7 @@ class EventBroker {
     });
 
     // App gateway: applications ask an AI a question over the socket (see src/gateway/AppGateway.js)
-    const gatewayDataDir = config.registryPath ? path.dirname(config.registryPath) : path.resolve(__dirname, '../../data');
+    const gatewayDataDir = config.registryPath ? path.dirname(config.registryPath) : require('../config/Paths').dataDir();
     this.appGateway = new AppGateway({
       now: () => this.now(),
       appsPath: config.appsPath || path.join(gatewayDataDir, 'apps.json'),
@@ -2092,8 +2092,7 @@ class EventBroker {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ error: 'Forbidden' }));
       }
-      const rootDir = this.rootDir || path.resolve(__dirname, '../..');
-      runDoctor({ rootDir }).then((report) => {
+      runDoctor(this.rootDir ? { rootDir: this.rootDir } : {}).then((report) => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(report));
       }).catch((err) => {
@@ -3185,7 +3184,7 @@ class EventBroker {
   _backupProjectSafe(ctx, reason = 'scheduled') {
     if (!ctx || !ctx.def) return null;
     try {
-      const rootDir = this.rootDir || path.resolve(__dirname, '../..');
+      const rootDir = this.rootDir || require('../config/Paths').home();
       const keep = this.backupConfig.keep || 14;
       const result = backupProject(ctx.def, { rootDir, keep });
       this.logger.log({

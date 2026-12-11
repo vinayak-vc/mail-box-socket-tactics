@@ -303,14 +303,15 @@ async function run() {
     assert.match(dups[0].firstHeaderLine, /X -> C/);
   });
 
-  await test('Onboarding / adapter post command names the project mailbox, mutex and format', () => {
+  await test('Onboarding / adapter post command names the project mailbox and format (plain Node CLI)', () => {
     const PromptGenerator = require('../src/broker/PromptGenerator');
     const cmd = PromptGenerator.buildPostCommand({
       partyCode: 'A', mailboxPath: TEL_MB, mutexName: 'Global\\MusicalTambolaMailbox', headerFormat: 'tel', projectId: 'musical-tambola'
     });
-    assert.ok(cmd.includes(`-Mailbox "${TEL_MB}"`), cmd);
-    assert.ok(cmd.includes("-MutexName 'Global\\MusicalTambolaMailbox'"), cmd);
-    assert.ok(cmd.includes('-Format tel') && cmd.includes('-Project musical-tambola') && cmd.includes('-Status'), cmd);
+    assert.ok(cmd.startsWith('node ') && cmd.includes('scripts') && cmd.includes('post.js'), cmd);
+    assert.ok(cmd.includes(`--mailbox "${TEL_MB}"`), cmd);
+    assert.ok(cmd.includes('--format tel') && cmd.includes('--project musical-tambola') && cmd.includes('--status'), cmd);
+    assert.ok(!/powershell/i.test(cmd), cmd);
     const prompt = PromptGenerator.generate({ id: 'Antigravity', partyCode: 'A' }, {
       mailbox: { path: TEL_MB, mutexName: 'Global\\MusicalTambolaMailbox', headerFormat: 'tel', projectId: 'musical-tambola' }
     });

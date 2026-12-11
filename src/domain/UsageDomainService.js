@@ -12,7 +12,7 @@ const path = require('path');
 
 class UsageDomainService {
   constructor(options = {}) {
-    this.storagePath = options.storagePath || path.resolve(__dirname, '../../data/usage_metrics.json');
+    this.storagePath = options.storagePath || require('../config/Paths').dataPath('usage_metrics.json');
     this.usageData = {
       version: 1,
       lastUpdated: new Date().toISOString(),

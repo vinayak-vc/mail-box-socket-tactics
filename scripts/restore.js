@@ -17,7 +17,7 @@ if (!projectId) {
   process.exit(1);
 }
 
-const rootDir = path.resolve(__dirname, '..');
+const rootDir = require('../src/config/Paths').home();
 const merged = loadMergedConfig();
 const { projects } = normalizeProjects(merged, rootDir);
 const def = projects.find(p => p.id === projectId);

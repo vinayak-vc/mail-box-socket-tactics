@@ -8,17 +8,21 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const { parseMailboxMessages, isRecipientMatch, normalizeAgentId, isReplyTo } = require('../protocol/MessageProtocol');
+const { postMessage: nodePost } = require('./MailboxWriter');
 const { resolvePowerShellExecutable, powerShellEnvironment } = require('../protocol/PowerShellExecutable');
 
 class MailboxDomainService {
   constructor(options = {}) {
-    this.mailboxPath = options.mailboxPath || path.resolve(__dirname, '../../Documentation/TEAM_MAILBOX.md');
+    this.mailboxPath = options.mailboxPath || require('../config/Paths').defaultMailboxPath();
     this.httpPort = options.httpPort || 8766;
     this.postScriptPath = options.postScriptPath || path.resolve(__dirname, '../../scripts/MailboxPostSocket.ps1');
     this.projectId = options.projectId || null; // Owning project id (multi-project installs)
     this.headerFormat = options.headerFormat || 'broker'; // Heading format: 'broker' | 'tel'
     this.mutexName = options.mutexName || null; // Named mutex guarding appends (null = script default)
     this.stateStore = options.stateStore || null;
+    // 'node' (default, plain Node file lock, no PowerShell) | 'powershell' (legacy script + named mutex).
+    // The two lock kinds do not exclude each other: run ONE writer kind per mailbox.
+    this.postWriter = options.postWriter || process.env.MAILSOCKET_POST_WRITER || 'node';
   }
 
   /**
@@ -135,6 +139,16 @@ class MailboxDomainService {
       }
     }
 
+    if (this.postWriter !== 'powershell') {
+      const posted = await nodePost({
+        mailboxPath: this.mailboxPath, as: partyCode, to, body,
+        format: this.headerFormat === 'tel' ? 'tel' : 'broker',
+        status: status ? String(status).trim().toUpperCase() : 'OPEN',
+        projectId: this.projectId || '', httpPort: this.httpPort
+      });
+      return { success: true, messageId: posted.id, project: this.projectId, output: `POSTED ${posted.id}` };
+    }
+
     return new Promise((resolve, reject) => {
       const args = [
         '-NoProfile',
@@ -164,7 +178,7 @@ class MailboxDomainService {
       }
 
       // Pass auth token to post script if configured
-      const envFile = path.resolve(__dirname, '../../config/.env');
+      const envFile = require('../config/Paths').envPath();
       let tok = process.env.MAILBOX_AUTH_TOKEN;
       if (!tok && fs.existsSync(envFile)) {
         try {

@@ -33,7 +33,7 @@ function arg(name, fallback = null) {
 function readEnvFile() {
   const out = {};
   try {
-    for (const line of fs.readFileSync(path.join(ROOT, 'config', '.env'), 'utf8').split(/\r?\n/)) {
+    for (const line of fs.readFileSync(require('../src/config/Paths').envPath(), 'utf8').split(/\r?\n/)) {
       const m = /^\s*([A-Z0-9_]+)\s*=\s*(.*)$/.exec(line);
       if (m && !line.trim().startsWith('#')) out[m[1]] = m[2].trim();
     }

@@ -47,7 +47,7 @@ function maskEmail(email) {
 
 class EmailDomainService {
   constructor(options = {}) {
-    this.envPath = options.envPath || path.resolve(__dirname, '../../config/.env');
+    this.envPath = options.envPath || require('../config/Paths').envPath();
     this.logger = options.logger || console;
     this.cachedConfig = null;
     this.getPublicUrl = options.getPublicUrl || null;

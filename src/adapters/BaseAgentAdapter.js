@@ -21,7 +21,7 @@ class BaseAgentAdapter {
     this.agentId = options.agentId || 'UnknownAgent';
     this.brokerUrl = options.brokerUrl || 'ws://127.0.0.1:8765';
     this.authToken = options.authToken || 'mailbox-socket-secret-token';
-    this.mailboxPath = options.mailboxPath || path.resolve(__dirname, '../../Documentation/TEAM_MAILBOX.md');
+    this.mailboxPath = options.mailboxPath || require('../config/Paths').defaultMailboxPath();
     // Multi-project broker: the project this adapter serves (null = legacy, accept any) and its heading format
     this.projectId = options.projectId || null;
     this.headerFormat = options.headerFormat || 'broker';

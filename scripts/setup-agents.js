@@ -85,6 +85,8 @@ async function main() {
   }
 
   console.log(`MailSocket MCP server: ${installer.MCP_SERVER_PATH}`);
+  const Paths = require('../src/config/Paths');
+  console.log(`MailSocket home folder: ${Paths.home()} (${Paths.homeSource()})`);
   console.log(args.apply ? 'Mode: APPLY (a backup copy is made before each change)\n' : 'Mode: preview only. Add --apply to write the changes.\n');
 
   const summary = [];
