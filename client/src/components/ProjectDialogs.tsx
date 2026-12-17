@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, FolderPlus, X, Plug, Trash2, Plus } from 'lucide-react';
+import { Check, Copy, FolderPlus, FolderOpen, X, Plug, Trash2, Plus } from 'lucide-react';
 import { client } from '../api';
-import { AgentSetupResponse, CreateProjectResponse, ProjectSummary } from '../types';
+import { AgentSetupResponse, CreateProjectResponse, ProjectSummary, ProjectInspection } from '../types';
 
 /** Small "copy to clipboard" button that confirms for two seconds */
 export const CopyButton: React.FC<{ text: string; label?: string }> = ({ text, label = 'Copy' }) => {
@@ -110,6 +110,11 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({ onClose, onCre
   const [mailboxPath, setMailboxPath] = useState('');
   const [docsDir, setDocsDir] = useState('');
   const [workingDir, setWorkingDir] = useState('');
+  const [statePath, setStatePath] = useState('');
+  const [boardPath, setBoardPath] = useState('');
+  const [folderPath, setFolderPath] = useState('');
+  const [inspection, setInspection] = useState<ProjectInspection | null>(null);
+  const [scanBusy, setScanBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<CreateProjectResponse | null>(null);
@@ -126,10 +131,12 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({ onClose, onCre
       const res = await client.createProject({
         name: name.trim(),
         headerFormat,
-        welcome,
         mailboxPath: mailboxPath.trim() || undefined,
         docsDir: docsDir.trim() || undefined,
-        workingDir: workingDir.trim() || undefined
+        workingDir: workingDir.trim() || undefined,
+        statePath: statePath.trim() || undefined,
+        boardPath: boardPath.trim() || undefined,
+        welcome: inspection ? false : welcome
       });
       setResult(res);
       onCreated(res.project);
@@ -138,6 +145,19 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({ onClose, onCre
     } finally {
       setBusy(false);
     }
+  };
+
+  const inspect = async (folder: string) => {
+    setFolderPath(folder); setScanBusy(true); setError(null);
+    try {
+      const found = await client.inspectProjectFolder(folder);
+      setInspection(found);
+      setName(found.suggestedName);
+      setHeaderFormat(found.headerFormat as 'tel' | 'broker');
+      setMailboxPath(found.mailbox?.path || ''); setDocsDir(found.progress.files.find(f => /documentation|docs/i.test(f)) ? folder + '\\Documentation' : '');
+      setWorkingDir(found.folder); setStatePath(found.progress.statePath || ''); setBoardPath(found.board?.path || '');
+    } catch (err: any) { setInspection(null); setError(err.message || 'Could not inspect that folder.'); }
+    finally { setScanBusy(false); }
   };
 
   return (
@@ -168,6 +188,18 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({ onClose, onCre
               </div>
 
               <div className="form-group" style={{ marginTop: '14px' }}>
+                <label className="form-label" htmlFor="np-folder">Resume an existing project</label>
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <input id="np-folder" className="form-input" value={folderPath} onChange={(e) => setFolderPath(e.target.value)} placeholder="Paste the copied project folder path" />
+                  {window.mailSocket?.selectProjectFolder && <button type="button" className="btn btn-secondary" onClick={async () => { const p = await window.mailSocket?.selectProjectFolder?.(); if (p) inspect(p); }}><FolderOpen size={14} /> Browse</button>}
+                  <button type="button" className="btn btn-secondary" disabled={scanBusy || !folderPath.trim()} onClick={() => inspect(folderPath.trim())}><FolderOpen size={14} /> {scanBusy ? 'Scanning...' : 'Scan'}</button>
+                </div>
+                {inspection && <div className="setup-note" style={{ marginTop: '8px' }}>
+                  {inspection.mailbox ? `Mailbox found (${inspection.mailbox.messageCount ?? 'existing'} messages)` : 'No mailbox found'}; {inspection.board ? `kanban board found${inspection.board.taskCount == null ? '' : ` (${inspection.board.taskCount} tasks)`}` : 'no board found'}; {inspection.progress.files.length ? `${inspection.progress.files.length} progress file(s)` : 'no progress files'}. Existing files will be linked in place and never overwritten.
+                </div>}
+              </div>
+
+              <div className="form-group" style={{ marginTop: '14px' }}>
                 <label className="form-label" htmlFor="np-format">Message format</label>
                 <select id="np-format" className="form-select" value={headerFormat} onChange={(e) => setHeaderFormat(e.target.value as 'tel' | 'broker')}>
                   <option value="tel">Compact (recommended): ## [MSG-001] C -&gt; A | date | STATUS</option>
@@ -192,6 +224,14 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({ onClose, onCre
                   <input id="np-docs" className="form-input" value={docsDir} onChange={(e) => setDocsDir(e.target.value)} placeholder="D:\work\my-project\docs" />
                 </div>
                 <div className="form-group" style={{ marginTop: '10px' }}>
+                  <label className="form-label" htmlFor="np-state">Existing mailbox state file (optional)</label>
+                  <input id="np-state" className="form-input" value={statePath} onChange={(e) => setStatePath(e.target.value)} placeholder="...\\data\\projects\\id\\mailbox_state.json" />
+                </div>
+                <div className="form-group" style={{ marginTop: '10px' }}>
+                  <label className="form-label" htmlFor="np-board">Existing kanban board file (optional)</label>
+                  <input id="np-board" className="form-input" value={boardPath} onChange={(e) => setBoardPath(e.target.value)} placeholder="...\\data\\projects\\id\\board.json" />
+                </div>
+                <div className="form-group" style={{ marginTop: '10px' }}>
                   <label className="form-label" htmlFor="np-work">Project folder (optional)</label>
                   <input id="np-work" className="form-input" value={workingDir} onChange={(e) => setWorkingDir(e.target.value)} placeholder="D:\work\my-project" />
                 </div>
@@ -201,7 +241,7 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({ onClose, onCre
               <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
               <button type="submit" className="btn btn-primary" disabled={busy}>
                 <Plus size={14} />
-                <span>{busy ? 'Creating...' : 'Create project'}</span>
+                <span>{busy ? 'Working...' : inspection ? 'Resume existing project' : 'Create project'}</span>
               </button>
             </div>
           </form>

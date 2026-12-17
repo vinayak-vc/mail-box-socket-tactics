@@ -25,6 +25,7 @@ const ActivityLogger = require('./ActivityLogger');
 const ServiceController = require('./ServiceController');
 const PromptGenerator = require('./PromptGenerator');
 const ProjectCreator = require('../config/ProjectCreator');
+const { inspectProjectFolder } = require('../config/ProjectScanner');
 const LoopDetector = require('../domain/LoopDetector');
 const { computeMessageChecksum, detectIntegrityViolations } = require('../domain/MailboxIntegrity');
 const { computeFlowMetrics } = require('../domain/FlowMetricsService');
@@ -1972,7 +1973,7 @@ class EventBroker {
       ctx = this.getProject(url.searchParams.get('project'));
     } catch (err) {
       // Bootstrap endpoints must keep working when a client remembers a removed project
-      if (url.pathname === '/api/config' || url.pathname === '/api/projects' || !url.pathname.startsWith('/api/') && url.pathname !== '/publish' && url.pathname !== '/requeue' && url.pathname !== '/status' && url.pathname !== '/health') {
+      if (url.pathname === '/api/config' || url.pathname === '/api/projects' || url.pathname === '/api/projects/inspect' || !url.pathname.startsWith('/api/') && url.pathname !== '/publish' && url.pathname !== '/requeue' && url.pathname !== '/status' && url.pathname !== '/health') {
         ctx = this.getProject();
       } else {
         res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
@@ -1984,6 +1985,17 @@ class EventBroker {
     if (req.method === 'GET' && url.pathname === '/api/projects') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ defaultProject: this.defaultProjectId, projects: this.listProjects() }));
+    }
+
+    // Inspect a copied project folder without changing it. Local browser only: paths are machine-local.
+    if (req.method === 'POST' && url.pathname === '/api/projects/inspect') {
+      if (!verifyAuth() || !this.isLocalBrowserRequest(req)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: 'Folder inspection is only available from the MailSocket machine.' }));
+      }
+      readJsonBody().then(body => inspectProjectFolder(body.folderPath || body.folder)).then(result => {
+        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result));
+      }).catch(err => { res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: err.message })); });
+      return;
     }
 
     // POST /api/projects (create a project at runtime: no config editing, no restart)

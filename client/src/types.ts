@@ -108,7 +108,20 @@ export interface CreateProjectInput {
   mailboxPath?: string;
   docsDir?: string;
   workingDir?: string;
+  statePath?: string;
+  boardPath?: string;
   welcome?: boolean;
+}
+
+export interface ProjectInspection {
+  folder: string;
+  suggestedName: string;
+  headerFormat: 'tel' | 'broker' | string;
+  detected: boolean;
+  mailbox: { path: string; messageCount: number | null; format: string; candidates: string[] } | null;
+  board: { path: string; taskCount: number | null; candidates: string[] } | null;
+  progress: { files: string[]; statePath: string | null; stateCount: number | null };
+  sourceConfig: { path: string; projectIds: string[] } | null;
 }
 
 export interface CreateProjectResponse {

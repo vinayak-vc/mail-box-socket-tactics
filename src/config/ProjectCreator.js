@@ -111,7 +111,7 @@ function buildAgentBrief(def, { agents = ['Claude', 'Codex', 'Antigravity'] } = 
 
 /**
  * Validates `input` and returns the raw local.json entry (not yet saved) plus the id.
- * input: { name, id?, headerFormat?, mailboxPath?, docsDir?, workingDir? }
+ * input: { name, id?, headerFormat?, mailboxPath?, docsDir?, workingDir?, statePath?, boardPath? }
  */
 function prepareProject(input, { existingIds = [], root = Paths.home(), allowExternal = false } = {}) {
   const name = String(input.name || '').trim();
@@ -135,7 +135,7 @@ function prepareProject(input, { existingIds = [], root = Paths.home(), allowExt
     throw new ProjectInputError(`headerFormat must be one of: ${HEADER_FORMATS.join(', ')}.`);
   }
 
-  const wantsExternal = Boolean(input.mailboxPath || input.docsDir || input.workingDir);
+  const wantsExternal = Boolean(input.mailboxPath || input.docsDir || input.workingDir || input.statePath || input.boardPath);
   if (wantsExternal && !allowExternal) {
     throw new ProjectInputError('Custom folders can only be set from the dashboard or CLI on the machine that runs MailSocket.', 403);
   }
@@ -157,6 +157,16 @@ function prepareProject(input, { existingIds = [], root = Paths.home(), allowExt
   };
   if (input.docsDir) entry.docsDir = assertExistingDirectory(input.docsDir, 'Docs folder');
   if (input.workingDir) entry.workingDir = assertExistingDirectory(input.workingDir, 'Working folder');
+  for (const [key, label] of [['statePath', 'State path'], ['boardPath', 'Board path']]) {
+    if (input[key]) {
+      const abs = assertLocalAbsolutePath(input[key], label);
+      if (path.extname(abs).toLowerCase() !== '.json') throw new ProjectInputError(`${label} must end in .json.`);
+      if (!fs.existsSync(abs)) throw new ProjectInputError(`${label} does not exist: ${abs}`);
+      const st = fs.lstatSync(abs);
+      if (st.isSymbolicLink() || !st.isFile()) throw new ProjectInputError(`${label} is not a regular file: ${abs}`);
+      entry[key] = abs;
+    }
+  }
 
   // Make sure the result is a valid project definition before anything is written
   const def = normalizeProject(id, entry, { root });

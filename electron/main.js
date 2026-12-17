@@ -13,7 +13,7 @@
  * to the local dashboard origin), CSP on every dashboard response, all permission requests denied.
  */
 const path = require('path');
-const { app, BrowserWindow, Tray, Menu, nativeImage, shell, dialog, session } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, shell, dialog, session, ipcMain } = require('electron');
 
 // Decide packaged vs dev BEFORE anything loads src/config/Paths.js
 if (app.isPackaged && !process.env.MAILSOCKET_PACKAGED) process.env.MAILSOCKET_PACKAGED = '1';
@@ -67,7 +67,7 @@ function csp(httpPort, wsPort, authToken) {
 function createWindow() {
   win = new BrowserWindow({
     width: 1280, height: 820, show: false, title: 'MailSocket', icon: ICON, backgroundColor: '#0f1115',
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, spellcheck: false }
+    webPreferences: { contextIsolation: true, nodeIntegration: false, preload: path.join(CODE_ROOT, 'electron', 'preload.js'), sandbox: true, webSecurity: true, spellcheck: false }
   });
   win.removeMenu();
   // Pin navigation to the local dashboard; everything else opens in the system browser
@@ -77,6 +77,11 @@ function createWindow() {
   win.once('ready-to-show', () => { if (!FLAGS.hidden && settings.openIn === 'window') win.show(); });
   win.loadURL(origin + '/');
 }
+
+ipcMain.handle('select-project-folder', async () => {
+  const picked = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
+  return picked.canceled ? null : (picked.filePaths[0] || null);
+});
 
 function openExternal(url) {
   try {

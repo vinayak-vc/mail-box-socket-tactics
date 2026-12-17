@@ -16,6 +16,10 @@ Without the launchers: `npm install`, `npm run setup`, then `npm run setup:agent
 
 From then on, every new project is just *New project*: the MCP server reads the project list itself, so agents see new projects without any config change.
 
+### Resume a project copied from another computer
+
+In the dashboard's **New project** dialog, use **Resume an existing project** and browse to (or paste) the copied project folder. MailSocket performs a read-only scan for `TEAM_MAILBOX.md`, Kanban `board.json`, mailbox state, and common progress documents. After the scan, **Resume existing project** links those files in place through `config/local.json`; it does not copy, reset, or overwrite the mailbox, board, or state. The folder must be on the computer running MailSocket. A mailbox is preferred, but a folder with only board/progress data can still be imported and receives a new mailbox.
+
 **What is committed and what is not.** `config/default.json` holds generic defaults only (ports, timeouts, agent identities). Everything specific to your machine lives in files that git ignores: `config/local.json` (your projects, tool paths, overrides), `config/.env` (secrets) and `data/` (state, boards, managed mailboxes). So a clone on another machine never shows projects with paths that do not exist there. Projects you create are saved in `config/local.json`.
 
 Command line equivalents (agents can run these too): `npm run project:add -- --name "My Project"` creates a project, and uses the running broker when there is one.

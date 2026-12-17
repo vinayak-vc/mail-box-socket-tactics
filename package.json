@@ -45,6 +45,7 @@
     "release": "node scripts/release.js",
     "test:release": "node tests/test_release_suite.js",
     "test:ports": "node tests/test_ports_suite.js",
+    "test:project-import": "node tests/test_project_import_suite.js",
     "test:packaged": "node tests/test_packaged_suite.js"
   },
   "keywords": [],
