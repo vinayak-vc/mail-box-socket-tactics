@@ -417,7 +417,9 @@ class EventBroker {
 
   /** Stands in until the first real project is created (dashboard or `npm run project:add`) */
   _placeholderDef() {
-    const dir = path.resolve(this.projectsRoot || path.resolve(__dirname, '../..'), 'data/projects/_placeholder');
+    // Under the writable HOME, never the code folder: an installed app (C:\Program Files) cannot write next to its own code.
+    // In development the home IS the repository, so nothing changes there.
+    const dir = path.resolve(this.projectsRoot || require('../config/Paths').home(), 'data/projects/_placeholder');
     return {
       id: LEGACY_PROJECT_ID, name: 'Default', mailboxPath: null, headerFormat: 'broker', mutexName: null,
       statePath: path.join(dir, 'mailbox_state.json'), boardPath: path.join(dir, 'board.json'),

@@ -49,6 +49,12 @@ function loadDotEnv() {
   }
 }
 
+/** True for an actual zrok account token: empty values and the placeholder from config/.env.example do not count */
+function hasRealZrokToken(value) {
+  const v = String(value || '').trim();
+  return v !== '' && !/^your-zrok-token-here$/i.test(v) && !/^<.*>$/.test(v) && !/^changeme$/i.test(v);
+}
+
 /**
  * Loads configuration with environment variable overrides
  */
@@ -89,7 +95,8 @@ function loadConfig() {
     }
   }
 
-  if (process.env.ZROK_TOKEN) {
+  // The shipped config/.env.example carries a placeholder token: it must never switch the tunnel on
+  if (hasRealZrokToken(process.env.ZROK_TOKEN)) {
     if (!config.zrok) config.zrok = {};
     config.zrok.token = process.env.ZROK_TOKEN;
     if (config.zrok.enabled === undefined) config.zrok.enabled = true;
@@ -192,6 +199,11 @@ function zrokTargetFor(config, actualHttpPort) {
 }
 
 async function main() {
+  // When the desktop app that started us dies, our stdout/stderr pipes break. Logging into a broken pipe raises EPIPE, which
+  // (unhandled) would crash the process in the middle of its shutdown and leave the pid / runtime files behind.
+  for (const stream of [process.stdout, process.stderr]) {
+    if (stream && typeof stream.on === 'function') stream.on('error', () => { /* nobody is reading the output any more */ });
+  }
   const args = process.argv.slice(2);
   const mode = args[0] || '--all';
 
@@ -501,4 +513,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { main, loadConfig, zrokTargetFor, shouldCleanupZrok, removePidFileIfOurs };
+module.exports = { main, loadConfig, hasRealZrokToken, zrokTargetFor, shouldCleanupZrok, removePidFileIfOurs };

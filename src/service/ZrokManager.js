@@ -14,7 +14,8 @@ class ZrokManager {
   constructor(options = {}) {
     this.binPath = options.binPath || process.env.ZROK_BIN || this._findZrokBin();
     this.target = options.target || 'http://127.0.0.1:8766';
-    this.token = options.token || process.env.ZROK_TOKEN || null;
+    const realToken = (t) => (t && String(t).trim() && !/^your-zrok-token-here$/i.test(String(t).trim()) ? String(t).trim() : null);
+    this.token = realToken(options.token) || realToken(process.env.ZROK_TOKEN) || null;
     this.enabled = options.enabled !== undefined ? options.enabled : !!this.token;
 
     this.reservedName = options.reservedName || process.env.ZROK_RESERVED_NAME || 'mailsocket';

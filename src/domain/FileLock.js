@@ -43,6 +43,7 @@ function withFileLockSync(targetPath, fn, { timeoutMs = 10000, staleMs = 30000 }
   const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
   const deadline = Date.now() + timeoutMs;
   let fd = null;
+  let deniedSince = 0;
 
   while (fd === null) {
     try {
@@ -58,6 +59,15 @@ function withFileLockSync(targetPath, fn, { timeoutMs = 10000, staleMs = 30000 }
       }
     } catch (err) {
       if (err.code !== 'EEXIST' && err.code !== 'EPERM' && err.code !== 'EBUSY') throw err;
+      // "Permission denied" while NO lock file exists is not contention, it is a folder we may not write to (an app installed
+      // under C:\Program Files): fail at once with the real error instead of spinning for the whole timeout and reporting
+      // "could not acquire lock". A short grace period covers Windows' transient EPERM while a lock file is being deleted.
+      if (err.code === 'EPERM' && !fs.existsSync(lockPath)) {
+        deniedSince = deniedSince || Date.now();
+        if (Date.now() - deniedSince > 500) throw err;
+      } else {
+        deniedSince = 0;
+      }
       _removeIfStale(lockPath, staleMs);
       if (Date.now() > deadline) throw new FileLockTimeoutError(lockPath, timeoutMs);
       sleepSync(5 + Math.floor(Math.random() * 10));

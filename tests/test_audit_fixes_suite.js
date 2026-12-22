@@ -66,6 +66,31 @@ async function test(name, fn) {
     assert.ok(/lock timeout/.test(broker.lastError));
   });
 
+  await test('First-run placeholder project lives under the writable home, not the code folder', () => {
+    const home = path.join(tmp, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    const saved = { h: process.env.MAILSOCKET_HOME, k: process.env.MAILSOCKET_PACKAGED };
+    process.env.MAILSOCKET_HOME = home; process.env.MAILSOCKET_PACKAGED = '1';
+    try {
+      const broker = quiet(() => new EventBroker({
+        projectList: [], registryPath: path.join(tmp, 'reg4.json'), logFilePath: path.join(tmp, 'l4.jsonl'),
+        appsPath: path.join(tmp, 'a4.json'), appRequestsPath: path.join(tmp, 'r4.json'), usageStoragePath: path.join(tmp, 'u4.json'),
+        localConfigPath: path.join(tmp, 'lc4.json')
+      }));
+      const def = broker.getProject().def;
+      assert.ok(def.placeholder);
+      assert.ok(path.resolve(def.statePath).startsWith(path.resolve(home)), `state path ${def.statePath} must be under ${home}`);
+    } finally {
+      for (const [k, v] of [['MAILSOCKET_HOME', saved.h], ['MAILSOCKET_PACKAGED', saved.k]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+  });
+
+  await test('zrok: the placeholder token from .env.example never enables the tunnel; a real one does', () => {
+    const { hasRealZrokToken } = require('../src/service/ServiceRunner');
+    for (const v of [undefined, '', '   ', 'your-zrok-token-here', 'YOUR-ZROK-TOKEN-HERE', '<token>']) assert.strictEqual(hasRealZrokToken(v), false, String(v));
+    assert.strictEqual(hasRealZrokToken('abc123def456'), true);
+  });
+
   try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }); } catch (_) { /* temp cleanup is best effort */ }
   console.log(`\nAUDIT FIXES SUMMARY: ${passed} PASSED, ${failed} FAILED (Total: ${passed + failed})`);
   process.exit(failed ? 1 : 0);
