@@ -284,10 +284,16 @@ function detectAgentConfigs(options = {}) {
 }
 
 /** Copy-paste snippet for manual setup, per agent */
-function manualSnippet(agentKey, { project = null, projectRoot = PROJECT_ROOT } = {}) {
+function manualSnippet(agentKey, { project = null, projectRoot = PROJECT_ROOT, redactToken = false } = {}) {
   const a = AGENTS[agentKey];
   if (!a) throw new Error(`Unknown agent '${agentKey}'. Known: ${Object.keys(AGENTS).join(', ')}`);
   const entry = buildServerEntry({ agent: a.agent, project, projectRoot });
+  // For anyone but the owner the agent's token is replaced by a plain hint (the owner copies the real one from the dashboard)
+  if (redactToken && entry.env) {
+    for (const k of Object.keys(entry.env)) {
+      if (/^MAILBOX_TOKEN_/.test(k)) entry.env[k] = 'hidden - copy it from the MailSocket dashboard on the host computer';
+    }
+  }
   if (a.format === 'toml') return buildTomlBlock(defaultEntryKey(agentKey), entry);
   return JSON.stringify({ mcpServers: { [defaultEntryKey(agentKey)]: entry } }, null, 2);
 }

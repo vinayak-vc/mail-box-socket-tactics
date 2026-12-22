@@ -55,6 +55,14 @@ const AGENT_COLORS: Record<string, string> = {
 // (nothing is deleted or moved); it is only hidden from view unless "Show archived" is on.
 export const ARCHIVE_LABEL = 'archive';
 const isArchived = (t: BoardTask) => (t.labels || []).some(l => l.trim().toLowerCase() === ARCHIVE_LABEL);
+const BLOCKED_LABEL = 'blocked';
+const isBlockedLabel = (l: string) => l.trim().toLowerCase() === BLOCKED_LABEL;
+const isBlocked = (t: BoardTask) => (t.labels || []).some(isBlockedLabel);
+/** "blocked" first, so it is never cut off by the 3-label limit on the card */
+const orderedLabels = (labels: string[]) => [...labels].sort((a, b) => Number(isBlockedLabel(b)) - Number(isBlockedLabel(a)));
+const labelStyle = (lbl: string) => isBlockedLabel(lbl)
+  ? { background: 'rgba(239,68,68,0.16)', color: '#f87171', fontWeight: 600 }
+  : { background: 'rgba(99,102,241,0.12)', color: '#818cf8' };
 
 type DoneLimit = 'all' | '5' | '10' | '20' | '50' | '0'; // '0' = hide the Done column's cards
 interface BoardSettings {
@@ -243,6 +251,21 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
       onRefresh();
     } catch (err: any) {
       setNotice(`Archive failed: ${err.message}`);
+    }
+  };
+
+  // One click to flag a card as blocked (or clear it): the label shows red on the card and the owner sees it in Needs You
+  const handleToggleBlocked = async (task: BoardTask) => {
+    const project = getProject();
+    try {
+      const fresh = (await client.fetchBoard(project)).tasks.find(t => t.id === task.id);
+      if (!fresh) { setNotice(`Card ${task.id} no longer exists.`); return; }
+      if (getProject() !== project) return;
+      const labels = isBlocked(fresh) ? fresh.labels.filter(l => !isBlockedLabel(l)) : [...fresh.labels, BLOCKED_LABEL];
+      await client.updateBoardTask(task.id, { labels, updatedBy: 'Dashboard' }, project);
+      onRefresh();
+    } catch (err: any) {
+      setNotice(`Could not update ${task.id}: ${err.message}`);
     }
   };
 
@@ -787,14 +810,13 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
                       {/* Labels */}
                       {task.labels.length > 0 && (
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginBottom: '8px' }}>
-                          {task.labels.slice(0, 3).map(lbl => (
+                          {orderedLabels(task.labels).slice(0, 3).map(lbl => (
                             <span key={lbl} style={{
                               fontSize: '9px',
                               padding: '1px 6px',
                               borderRadius: '4px',
-                              background: 'rgba(99,102,241,0.12)',
-                              color: '#818cf8',
-                              fontWeight: 500
+                              fontWeight: 500,
+                              ...labelStyle(lbl)
                             }}>
                               {lbl}
                             </span>
@@ -916,6 +938,13 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
               <div style={{ display: 'flex', gap: '6px' }}>
                 <button
                   className="btn btn-secondary btn-sm"
+                  onClick={() => handleToggleBlocked(selectedTask)}
+                  title={isBlocked(selectedTask) ? 'Clear the blocked flag' : 'Flag this card as blocked (the owner sees it under Needs You)'}
+                >
+                  <span>{isBlocked(selectedTask) ? 'Unblock' : 'Mark blocked'}</span>
+                </button>
+                <button
+                  className="btn btn-secondary btn-sm"
                   onClick={() => handleToggleArchive(selectedTask)}
                   title={isArchived(selectedTask) ? 'Remove the archive label' : `Add the "${ARCHIVE_LABEL}" label (hides it from the board)`}
                 >
@@ -997,13 +1026,12 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
               <div style={{ padding: '10px 0', borderBottom: '1px solid var(--border-subtle)' }}>
                 <div className="form-label">Labels</div>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                  {selectedTask.labels.map(lbl => (
+                  {orderedLabels(selectedTask.labels).map(lbl => (
                     <span key={lbl} style={{
                       fontSize: '11px',
                       padding: '2px 8px',
                       borderRadius: '5px',
-                      background: 'rgba(99,102,241,0.12)',
-                      color: '#818cf8'
+                      ...labelStyle(lbl)
                     }}>
                       {lbl}
                     </span>

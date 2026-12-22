@@ -69,6 +69,7 @@ function getNeedsYouItems({ messages = [], boardTasks = [], stalledMessages = []
 
   for (const card of boardTasks) {
     const labels = Array.isArray(card.labels) ? card.labels.map(l => String(l).toLowerCase()) : [];
+    if (card.column === 'done' || labels.includes('archive')) continue; // finished or put away: nothing for the owner to do
     if (card.column === 'blocked' || labels.includes('blocked')) {
       items.push({
         kind: 'blocked_card',

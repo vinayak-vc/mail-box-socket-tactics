@@ -6,6 +6,21 @@
 
 const { PROCESSING_STATUS, isRecipientMatch, normalizeAgentId } = require('../protocol/MessageProtocol');
 
+/**
+ * True when a claim owner belongs to the agent: the agent's name appears in the worker id as a WHOLE word
+ * ("claude", "claude-1234-1700000000", "worker-claude-1"). The old plain substring test also matched partial names
+ * ("clau" inside "claude-1") and names glued into other words.
+ */
+function ownedBy(claimOwner, normAgent) {
+  const a = String(normAgent || '').toLowerCase();
+  if (!a) return false;
+  const o = String(claimOwner || '').toLowerCase();
+  // the agent's own id as the start of the worker id (also ids that contain "-" or "_", e.g. a custom "art-bot")...
+  if (o === a || o.startsWith(`${a}-`) || o.startsWith(`${a}_`)) return true;
+  // ...or as a whole word inside it ("worker-claude-1")
+  return o.split(/[^a-z0-9]+/).includes(a);
+}
+
 class TaskDomainService {
   constructor(options = {}) {
     this.stateStore = options.stateStore;
@@ -89,7 +104,8 @@ class TaskDomainService {
       messageId,
       status: PROCESSING_STATUS.CLAIMED,
       claimOwner: effectiveWorker,
-      leaseExpiresAt: task.leaseExpiresAt
+      // read back AFTER the claim: `task` was loaded before it and still holds the old (or no) lease
+      leaseExpiresAt: (this.stateStore.getTask(messageId) || {}).leaseExpiresAt || null
     };
   }
 
@@ -107,7 +123,7 @@ class TaskDomainService {
     }
 
     const normAgent = normalizeAgentId(agentId).toLowerCase();
-    if (task.claimOwner && !task.claimOwner.toLowerCase().includes(normAgent)) {
+    if (task.claimOwner && !ownedBy(task.claimOwner, normAgent)) {
       throw new Error(`Unauthorized: Task is claimed by ${task.claimOwner}`);
     }
 
@@ -132,16 +148,18 @@ class TaskDomainService {
     if (!task) throw new Error(`Task ${messageId} not found`);
 
     const normAgent = normalizeAgentId(agentId).toLowerCase();
-    if (task.claimOwner && !task.claimOwner.toLowerCase().includes(normAgent)) {
+    if (task.claimOwner && !ownedBy(task.claimOwner, normAgent)) {
       throw new Error(`Unauthorized: Task completion must be recorded by the claiming agent (claimed by ${task.claimOwner})`);
     }
 
+    // The caller's evidence goes FIRST: it may add details (tests run, PR link) but can never overwrite who completed the
+    // task, which worker held it, or when.
     const completionEvidence = {
+      ...evidence,
       completedBy: agentId,
-      workerId: evidence.workerId || task.claimOwner,
+      workerId: task.claimOwner || evidence.workerId || null,
       completedAt: new Date().toISOString(),
-      responseMessageId: responseMessageId || evidence.responseMessageId || null,
-      ...evidence
+      responseMessageId: responseMessageId || evidence.responseMessageId || null
     };
 
     this.stateStore.markCompleted(messageId, completionEvidence.workerId || task.claimOwner, completionEvidence);
@@ -234,3 +252,4 @@ class TaskDomainService {
 }
 
 module.exports = TaskDomainService;
+module.exports.ownedBy = ownedBy;

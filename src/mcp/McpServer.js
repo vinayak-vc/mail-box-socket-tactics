@@ -853,13 +853,13 @@ class McpServer {
       },
       {
         name: 'move_board_task',
-        description: 'Moves a board task to a different column. Use to update status as you work (e.g. move from todo to in-progress when starting, to review when done coding).',
+        description: 'Moves a board task to a different column. Use to update status as you work (e.g. move from todo to in-progress when starting, to review when done coding). Use "blocked" when you are stuck: the card keeps its column, gets a red blocked flag and the owner sees it under Needs You (add a comment saying what you need).',
         inputSchema: {
           type: 'object',
           properties: {
             project: PROJECT_PROP,
             taskId: { type: 'string', description: 'Board task ID (e.g. BT-1)' },
-            column: { type: 'string', enum: ['backlog', 'todo', 'in-progress', 'review', 'done'], description: 'Target column to move to' }
+            column: { type: 'string', enum: ['backlog', 'todo', 'in-progress', 'review', 'done', 'blocked'], description: 'Target column, or "blocked" to flag the card' }
           },
           required: ['taskId', 'column']
         }

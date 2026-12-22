@@ -23,7 +23,7 @@ class BaseAgentAdapter {
     // Optional () => url: asked before every (re)connect, so an adapter that outlives a broker restart follows the broker
     // when it comes back on other ports (see src/config/Ports.js). A static brokerUrl keeps working unchanged.
     this.resolveBrokerUrl = typeof options.resolveBrokerUrl === 'function' ? options.resolveBrokerUrl : null;
-    this.authToken = options.authToken || 'mailbox-socket-secret-token';
+    this.authToken = options.authToken || ''; // no built-in default: a missing token fails authentication clearly
     this.mailboxPath = options.mailboxPath || require('../config/Paths').defaultMailboxPath();
     // Multi-project broker: the project this adapter serves (null = legacy, accept any) and its heading format
     this.projectId = options.projectId || null;

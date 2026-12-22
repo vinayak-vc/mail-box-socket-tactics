@@ -29,6 +29,7 @@ const { inspectProjectFolder } = require('../config/ProjectScanner');
 const LoopDetector = require('../domain/LoopDetector');
 const { computeMessageChecksum, detectIntegrityViolations } = require('../domain/MailboxIntegrity');
 const { computeFlowMetrics } = require('../domain/FlowMetricsService');
+const { ownedBy: workerBelongsTo } = require('../domain/TaskDomainService');
 const { backupProject } = require('../ops/BackupManager');
 const { runDoctor } = require('../ops/Doctor');
 const AppGateway = require('../gateway/AppGateway');
@@ -57,7 +58,9 @@ class EventBroker {
     const ap = config.autoPort;
     this.autoPort = { ws: ap === true || !!(ap && ap.ws), http: ap === true || !!(ap && ap.http) };
     this.lastUsedPorts = config.lastUsedPorts || null; // { ws, http } from the previous run, tried right after the preferred ones
-    this.authToken = config.authToken || 'mailbox-socket-secret-token';
+    // No fixed fallback: a well-known default would let anyone who has read this source sign in as the owner.
+    // ServiceRunner always passes the token from config/.env; a broker built without one gets an unguessable random token.
+    this.authToken = config.authToken || require('crypto').randomBytes(32).toString('base64url');
     this.agentTokens = new Map();
     const rawAgentTokens = config.agentTokens || {
       Claude: process.env.MAILBOX_TOKEN_CLAUDE,
@@ -619,7 +622,14 @@ class EventBroker {
     // 3 + 4. Start the WebSocket server and the companion HTTP server (triggers, health, status, API, Control Center UI),
     // both bound to localhost only. A busy port is skipped for the next free one when autoPort allows it.
     await this._bindPorts();
-    this.wss.on('connection', (ws, req) => this.handleConnection(ws, req));
+    this.wss.on('connection', (ws, req) => {
+      if (!this._wsOriginAllowed(req)) {
+        console.warn(`[EventBroker] Rejected WebSocket from a different website (Origin: ${String(req.headers.origin).slice(0, 100)})`);
+        try { ws.close(1008, 'Origin not allowed'); } catch (_) { /* already gone */ }
+        return;
+      }
+      this.handleConnection(ws, req);
+    });
 
     // Support WebSocket upgrade directly on HTTP server (for remote tunneling via zrok)
     this.httpServer.on('upgrade', (req, socket, head) => {
@@ -778,7 +788,8 @@ class EventBroker {
       clearTimeout(authTimeout);
       clientState.authenticated = true;
       clientState.agentId = normalizeAgentId(msg.agentId) || 'UnknownAgent';
-      clientState.workerId = msg.workerId || null;
+      // A client may name its worker, but only one of its own ("claude-..." for Claude): never another agent's worker
+      clientState.workerId = msg.workerId && workerBelongsTo(msg.workerId, String(clientState.agentId).toLowerCase()) ? String(msg.workerId) : null;
       clientState.instanceId = msg.instanceId ? String(msg.instanceId).slice(0, 128) : null;
       clientState.responder = msg.responder === true; // wants APP_REQUEST_NOTIFY (the app-watch watcher sets this)
 
@@ -916,7 +927,10 @@ class EventBroker {
         }
         if (msg.type === EVENT_TYPES.MESSAGE_ACK) {
           this.metrics.acksReceived++;
-          this.handleMessageAck(clientState.agentId, msg, ctx);
+          const ackResult = this.handleMessageAck(clientState.agentId, msg, ctx, clientState.workerId);
+          if (ackResult && ackResult.error) {
+            ws.send(JSON.stringify({ type: 'ERROR', error: ackResult.error, messageId: msg.messageId || null }));
+          }
         } else if (msg.type === EVENT_TYPES.LEASE_RENEW) {
           this.metrics.renewalsReceived++;
           this.handleLeaseRenew(ws, clientState, msg, ctx);
@@ -1637,18 +1651,34 @@ class EventBroker {
   /**
    * Handles processing acknowledgement from agents
    */
-  handleMessageAck(agentId, ack, projectCtx = null) {
-    const { messageId, status, error, workerId, evidence } = ack;
+  handleMessageAck(agentId, ack, projectCtx = null, socketWorkerId = null) {
+    const { messageId, status, error, evidence } = ack;
+    // The client names its worker, but it may only name one of ITS OWN workers ("claude-..." for Claude); otherwise one agent
+    // could complete or fail a task that another agent holds.
+    const agentWord = String(agentId || '').toLowerCase();
+    const claimed = ack.workerId ? String(ack.workerId) : '';
+    const workerId = claimed && workerBelongsTo(claimed, agentWord) ? claimed : (socketWorkerId || agentId);
     if (!messageId) return;
     const ctx = projectCtx || this.getProject(ack.project);
     const store = ctx.stateStore;
 
     console.log(`[EventBroker] ACK from ${agentId} for ${messageId}: status=${status}${error ? ' error=' + error : ''}`);
+    // Finishing, running or failing a task is only for the agent that holds it (claiming is decided atomically by the store)
+    const isClaim = status === PROCESSING_STATUS.CLAIMED || status === PROCESSING_STATUS.LEASE_ACQUIRED;
+    const held = store.getTask(messageId);
+    if (!isClaim && held && held.claimOwner && !workerBelongsTo(held.claimOwner, agentWord)) {
+      console.warn(`[EventBroker] Ignored ${status} for ${messageId} from ${agentId}: the task is held by ${held.claimOwner}`);
+      return { error: `Task ${messageId} is being handled by ${held.claimOwner}, not by ${agentId}.` };
+    }
+    // Extra evidence is welcome, but who completed it and with which worker is recorded by the broker
+    const safeEvidence = evidence && typeof evidence === 'object'
+      ? { ...evidence, completedBy: agentId, workerId: (held && held.claimOwner) || workerId }
+      : evidence;
     const normId = (agentId || '').toLowerCase();
     const telem = this.agentTelemetry.get(normId);
 
     if (status === PROCESSING_STATUS.COMPLETED) {
-      store.markCompleted(messageId, workerId, evidence);
+      store.markCompleted(messageId, workerId, safeEvidence);
       store.recordReply(messageId, agentId, this.now());
       const t = store.getTask(messageId);
       if (t && this.loopDetector) this.loopDetector.resume(ctx.id, t.sender, agentId);
@@ -1758,7 +1788,9 @@ class EventBroker {
    * Handles periodic lease renewal during long-running work
    */
   handleLeaseRenew(ws, clientState, msg, projectCtx = null) {
-    const { messageId, workerId, extendMs } = msg;
+    const { messageId, extendMs } = msg;
+    const own = String(clientState.agentId || '').toLowerCase();
+    const workerId = msg.workerId && workerBelongsTo(msg.workerId, own) ? msg.workerId : (clientState.workerId || clientState.agentId);
     const store = (projectCtx || this.getProject(msg.project)).stateStore;
     const renewTime = extendMs || 60000;
     const renewed = store.renewLease(messageId, workerId, renewTime);
@@ -1855,8 +1887,33 @@ class EventBroker {
    * non-loopback Host header and/or forwarding headers, so they never receive
    * the auth token and must supply it themselves.
    */
+  /**
+   * A browser always sends Origin on a WebSocket. Allowed: no Origin (agents, scripts), this machine, or the same site the
+   * page came from (the dashboard opened through the tunnel). Anything else is another website trying to use the socket.
+   */
+  _wsOriginAllowed(req) {
+    const origin = req.headers.origin;
+    if (!origin) return true;
+    try {
+      const o = new URL(origin);
+      const oh = o.hostname.toLowerCase();
+      if (oh === '127.0.0.1' || oh === 'localhost' || oh === '[::1]' || oh === '::1') return true;
+      const host = String(req.headers.host || '').toLowerCase();
+      return Boolean(host) && o.host.toLowerCase() === host;
+    } catch (_) {
+      return false;
+    }
+  }
+
   isLocalBrowserRequest(req) {
-    if (req.headers['x-forwarded-for'] || req.headers['x-forwarded-host'] || req.headers['forwarded']) {
+    if (req.headers['x-forwarded-for'] || req.headers['x-forwarded-host'] || req.headers['forwarded'] ||
+        req.headers['x-forwarded-proto'] || req.headers['tailscale-user-login']) {
+      return false;
+    }
+    // Headers can be written by anyone: also require that the connection itself comes from this machine. (Matters when the
+    // broker is bound to a LAN/VPN address; a same-machine tunnel still shows loopback here, hence the header checks above.)
+    const remote = String((req.socket && req.socket.remoteAddress) || '');
+    if (remote && remote !== '127.0.0.1' && remote !== '::1' && remote !== '::ffff:127.0.0.1') {
       return false;
     }
     const host = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
@@ -2013,6 +2070,32 @@ class EventBroker {
       return { ok: false, isShared: false, agent: null };
     };
     const verifyAuth = () => resolveHttpIdentity().ok;
+    // Owner actions (projects, agents, service control, deleting cards...) need the owner token, which only the dashboard has.
+    // An agent's own token is accepted for agent work but not for these. Writes the 401/403 itself; returns true when denied.
+    const denyUnlessOwner = () => {
+      const id = resolveHttpIdentity();
+      if (!id.ok) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return true;
+      }
+      if (!id.isShared) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Only the MailSocket owner can do this (from the dashboard). Agents cannot change projects, agents, services or delete cards.' }));
+        return true;
+      }
+      return false;
+    };
+    // Who did it: an agent token always records that agent, whatever name the request body claims; the owner token keeps the
+    // name the dashboard sends (or the fallback).
+    const actorName = (claimed, fallback) => {
+      const id = resolveHttpIdentity();
+      if (id.ok && !id.isShared && id.agent) {
+        const reg = this.agentRegistry.get(id.agent);
+        return (reg && reg.id) || normalizeAgentId(id.agent) || id.agent;
+      }
+      return claimed || fallback;
+    };
 
     // Helper to read JSON request body
     const readJsonBody = () => new Promise((resolve, reject) => {
@@ -2084,11 +2167,8 @@ class EventBroker {
 
     // POST /api/projects (create a project at runtime: no config editing, no restart)
     if (req.method === 'POST' && url.pathname === '/api/projects') {
-      if (!verifyAuth()) {
-        this.metrics.authFailures++;
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: 'Unauthorized' }));
-      }
+      if (!verifyAuth()) this.metrics.authFailures++;
+      if (denyUnlessOwner()) return;
       const sendJson = (status, payload) => {
         res.writeHead(status, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(payload));
@@ -2141,11 +2221,8 @@ class EventBroker {
 
     // DELETE /api/projects/<id> (stop watching and unlist; mailbox, board and state files are kept)
     if (req.method === 'DELETE' && /^\/api\/projects\/[^/]+$/.test(url.pathname)) {
-      if (!verifyAuth()) {
-        this.metrics.authFailures++;
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: 'Unauthorized' }));
-      }
+      if (!verifyAuth()) this.metrics.authFailures++;
+      if (denyUnlessOwner()) return;
       const id = decodeURIComponent(url.pathname.split('/').pop()).toLowerCase();
       try {
         this.getProject(id);
@@ -2173,6 +2250,7 @@ class EventBroker {
 
     // GET /api/setup/agents (where each agent keeps its MCP config + the exact snippet; read-only)
     if (req.method === 'GET' && url.pathname === '/api/setup/agents') {
+      const ownerView = resolveHttpIdentity().isShared === true;
       const installed = AgentConfigInstaller.detectInstalledApps(this.agentSetup || {});
       const detected = AgentConfigInstaller.detectAgentConfigs(this.agentSetup || {}).map(a => {
         const files = (a.files || []).map(f => {
@@ -2189,7 +2267,8 @@ class EventBroker {
           installed: Boolean(installed[a.key] || files.some(f => f.exists)),
           current: files.some(f => f.current),
           files,
-          snippet: AgentConfigInstaller.manualSnippet(a.key)
+          // The copy-paste snippet carries that agent's token: shown in full only to the owner (dashboard), hidden otherwise
+          snippet: AgentConfigInstaller.manualSnippet(a.key, { redactToken: !ownerView })
         };
       });
       const unconfigured = detected
@@ -2211,10 +2290,7 @@ class EventBroker {
 
     // POST /api/setup/agents/apply (and /api/setup/agents) — automatic MCP setup
     if (req.method === 'POST' && (url.pathname === '/api/setup/agents/apply' || url.pathname === '/api/setup/agents')) {
-      if (!verifyAuth()) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: 'Unauthorized' }));
-      }
+      if (denyUnlessOwner()) return;
       if (!req.headers.origin || !this.isLocalBrowserRequest(req)) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ error: 'Forbidden: local Origin required' }));
@@ -2251,10 +2327,7 @@ class EventBroker {
 
     // GET /api/doctor (run Doctor health checks; requires auth + local request)
     if (req.method === 'GET' && url.pathname === '/api/doctor') {
-      if (!verifyAuth()) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: 'Unauthorized' }));
-      }
+      if (denyUnlessOwner()) return;
       if (!this.isLocalBrowserRequest(req)) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ error: 'Forbidden' }));
@@ -2383,10 +2456,7 @@ class EventBroker {
 
     // 2c. POST /api/loops/resume (Resume a paused agent pair)
     if (req.method === 'POST' && url.pathname === '/api/loops/resume') {
-      if (!verifyAuth()) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: 'Unauthorized' }));
-      }
+      if (denyUnlessOwner()) return;
       readJsonBody().then(async (parsed) => {
         ctx = this._projectFromBody(parsed, ctx);
         const { resumed, heldMessages } = this.loopDetector.resumeWithHeld(ctx.id, parsed.agentA, parsed.agentB);
@@ -2408,10 +2478,7 @@ class EventBroker {
 
     // 2d. POST /api/integrity/accept (Re-baseline mailbox integrity checksums and clear alerts)
     if (req.method === 'POST' && url.pathname === '/api/integrity/accept') {
-      if (!verifyAuth()) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: 'Unauthorized' }));
-      }
+      if (denyUnlessOwner()) return;
       readJsonBody().then(async (parsed) => {
         ctx = this._projectFromBody(parsed, ctx);
         this._backupProjectSafe(ctx, 'pre_integrity_accept');
@@ -2427,10 +2494,7 @@ class EventBroker {
 
     // 3. Existing /requeue endpoint
     if (req.method === 'POST' && url.pathname === '/requeue') {
-      if (!verifyAuth()) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: 'Unauthorized' }));
-      }
+      if (denyUnlessOwner()) return;
 
       readJsonBody().then(async (parsed) => {
         ctx = this._projectFromBody(parsed, ctx);
@@ -2601,10 +2665,7 @@ class EventBroker {
 
     // 6. POST /api/agents (Register new AI agent)
     if (req.method === 'POST' && url.pathname === '/api/agents') {
-      if (!verifyAuth()) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: 'Unauthorized' }));
-      }
+      if (denyUnlessOwner()) return;
 
       readJsonBody().then((agentData) => {
         try {
@@ -2632,10 +2693,7 @@ class EventBroker {
 
     // 7. PATCH /api/agents/:id (Update agent config e.g. pause, enable, role)
     if (req.method === 'PATCH' && url.pathname.startsWith('/api/agents/')) {
-      if (!verifyAuth()) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: 'Unauthorized' }));
-      }
+      if (denyUnlessOwner()) return;
 
       const agentId = decodeURIComponent(url.pathname.substring('/api/agents/'.length));
       readJsonBody().then((updates) => {
@@ -2664,6 +2722,7 @@ class EventBroker {
 
     // 8. POST /api/agents/:id/test (Capability check / connectivity test)
     if (req.method === 'POST' && url.pathname.match(/^\/api\/agents\/([^/]+)\/test$/)) {
+      if (denyUnlessOwner()) return;
       const match = url.pathname.match(/^\/api\/agents\/([^/]+)\/test$/);
       const agentId = decodeURIComponent(match[1]);
       const agentDef = this.agentRegistry.get(agentId);
@@ -2709,6 +2768,7 @@ class EventBroker {
 
     // 9. POST /api/prompt/generate (Generate team onboarding prompt)
     if (req.method === 'POST' && url.pathname === '/api/prompt/generate') {
+      if (denyUnlessOwner()) return;
       readJsonBody().then((agentConfig) => {
         const prompt = PromptGenerator.generate(agentConfig, {
           mailbox: ctx.def.mailboxPath ? {
@@ -2744,10 +2804,7 @@ class EventBroker {
 
     // 11. POST /api/tasks/:id/cancel (Cancel pending task)
     if (req.method === 'POST' && url.pathname.match(/^\/api\/tasks\/([^/]+)\/cancel$/)) {
-      if (!verifyAuth()) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: 'Unauthorized' }));
-      }
+      if (denyUnlessOwner()) return;
       const match = url.pathname.match(/^\/api\/tasks\/([^/]+)\/cancel$/);
       const taskId = decodeURIComponent(match[1]);
       const task = ctx.stateStore.getTask(taskId);
@@ -2808,7 +2865,8 @@ class EventBroker {
       readJsonBody().then(async (bodyData) => {
         ctx = this._projectFromBody(bodyData, ctx);
         try {
-          const { senderAgent, subject, message, urgency, taskReference } = bodyData;
+          const { subject, message, urgency, taskReference } = bodyData;
+          const senderAgent = actorName(bodyData.senderAgent, null); // an agent token always signs as that agent
           if (!subject || !message) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ error: "Missing required fields: 'subject', 'message'" }));
@@ -2908,7 +2966,8 @@ class EventBroker {
       }
       readJsonBody().then(async (parsed) => {
         ctx = this._projectFromBody(parsed, ctx);
-        const agent = parsed && parsed.agent;
+        // An agent token can only move its OWN read position (it cannot mark another agent's messages as read)
+        const agent = actorName(parsed && parsed.agent, null);
         if (!agent) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify({ error: "Missing required field: 'agent'" }));
@@ -3053,10 +3112,7 @@ class EventBroker {
 
     // 15. POST /api/service/control (Safe allowlisted service management)
     if (req.method === 'POST' && url.pathname === '/api/service/control') {
-      if (!verifyAuth()) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: 'Unauthorized: missing or invalid Bearer token' }));
-      }
+      if (denyUnlessOwner()) return;
 
       readJsonBody().then(async ({ action, target }) => {
         try {
@@ -3121,7 +3177,7 @@ class EventBroker {
       readJsonBody().then((body) => {
         ctx = this._projectFromBody(body, ctx);
         try {
-          const task = ctx.services.boardService.createTask(body);
+          const task = ctx.services.boardService.createTask({ ...body, createdBy: actorName(body.createdBy, 'Dashboard') });
           res.writeHead(201, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ success: true, task }));
         } catch (err) {
@@ -3147,7 +3203,7 @@ class EventBroker {
         try {
           const tasks = ctx.services.boardService.createBulk(
             body.tasks || [],
-            body.createdBy || 'Lead'
+            actorName(body.createdBy, 'Lead')
           );
           res.writeHead(201, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ success: true, created: tasks.length, tasks }));
@@ -3174,7 +3230,7 @@ class EventBroker {
       readJsonBody().then((body) => {
         ctx = this._projectFromBody(body, ctx);
         try {
-          const task = ctx.services.boardService.updateTask(taskId, body, body.updatedBy || 'Dashboard');
+          const task = ctx.services.boardService.updateTask(taskId, body, actorName(body.updatedBy, 'Dashboard'));
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ success: true, task }));
         } catch (err) {
@@ -3200,7 +3256,7 @@ class EventBroker {
       readJsonBody().then((body) => {
         ctx = this._projectFromBody(body, ctx);
         try {
-          const task = ctx.services.boardService.moveTask(taskId, body.column, body.movedBy || 'Dashboard');
+          const task = ctx.services.boardService.moveTask(taskId, body.column, actorName(body.movedBy, 'Dashboard'));
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ success: true, task }));
         } catch (err) {
@@ -3226,7 +3282,7 @@ class EventBroker {
       readJsonBody().then((body) => {
         ctx = this._projectFromBody(body, ctx);
         try {
-          const comment = ctx.services.boardService.addComment(taskId, body.text, body.author || 'Dashboard');
+          const comment = ctx.services.boardService.addComment(taskId, body.text, actorName(body.author, 'Dashboard'));
           res.writeHead(201, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ success: true, comment }));
         } catch (err) {
@@ -3243,10 +3299,7 @@ class EventBroker {
     // 16h. DELETE /api/board/tasks/:id (Delete a board task)
     const boardDeleteMatch = url.pathname.match(/^\/api\/board\/tasks\/([^/]+)$/);
     if (req.method === 'DELETE' && boardDeleteMatch) {
-      if (!verifyAuth()) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: 'Unauthorized' }));
-      }
+      if (denyUnlessOwner()) return;
 
       const taskId = decodeURIComponent(boardDeleteMatch[1]);
       try {

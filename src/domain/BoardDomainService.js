@@ -239,11 +239,24 @@ class BoardDomainService {
    * Move a task to a different column (Kanban drag-and-drop).
    */
   moveTask(taskId, targetColumn, movedBy = 'System') {
-    const { task, fromColumn, changed } = this._mutate((data) => {
+    const { task, fromColumn, changed, blockedOnly } = this._mutate((data) => {
       const target = data.tasks.find(t => t.id === taskId);
       if (!target) throw new Error(`Task '${taskId}' not found`);
+      // "Blocked" is a state, not a place: agents (and people) naturally say "move it to blocked". Instead of failing, the
+      // card stays where it is and gets the "blocked" label, which the board shows and Needs You picks up for the owner.
+      if (String(targetColumn).toLowerCase() === 'blocked' && !data.columns.includes(targetColumn)) {
+        target.labels = Array.isArray(target.labels) ? target.labels : [];
+        if (target.labels.some(l => String(l).trim().toLowerCase() === 'blocked')) {
+          return { task: target, fromColumn: target.column, changed: false };
+        }
+        target.labels.push('blocked');
+        target.updatedAt = new Date().toISOString();
+        target.history = Array.isArray(target.history) ? target.history : [];
+        target.history.push({ action: 'blocked', by: movedBy, at: target.updatedAt, detail: 'Marked as blocked' });
+        return { task: target, fromColumn: target.column, changed: true, blockedOnly: true };
+      }
       if (!data.columns.includes(targetColumn)) {
-        throw new Error(`Invalid column '${targetColumn}'. Valid columns: ${data.columns.join(', ')}`);
+        throw new Error(`There is no "${targetColumn}" column. Use one of: ${data.columns.join(', ')} (or "blocked" to flag the card).`);
       }
 
       const from = target.column;
@@ -258,10 +271,20 @@ class BoardDomainService {
         at: target.updatedAt,
         detail: `Moved from "${from}" to "${targetColumn}"`
       });
+      // A finished card is no longer stuck: clear the blocked flag so it stops showing in Needs You
+      if (targetColumn === 'done' && Array.isArray(target.labels) && target.labels.some(l => String(l).trim().toLowerCase() === 'blocked')) {
+        target.labels = target.labels.filter(l => String(l).trim().toLowerCase() !== 'blocked');
+        target.history.push({ action: 'unblocked', by: movedBy, at: target.updatedAt, detail: 'Blocked flag cleared (card is done)' });
+      }
       return { task: target, fromColumn: from, changed: true };
     });
 
     if (!changed) return task; // no-op
+    if (blockedOnly) {
+      this._broadcast('BOARD_TASK_UPDATED', { task });
+      this._log('INFO', 'BOARD_TASK_BLOCKED', `Board task ${task.id} marked blocked by ${movedBy}`);
+      return task;
+    }
 
     this._broadcast('BOARD_TASK_MOVED', { task, fromColumn, toColumn: targetColumn });
     this._log('INFO', 'BOARD_TASK_MOVED', `Board task ${task.id} moved "${fromColumn}" → "${targetColumn}" by ${movedBy}`);

@@ -255,7 +255,9 @@ async function runDashboardTestSuite() {
     pass('The generated prompt contains no secrets, tokens, or credentials');
 
     // Test 13: Unsupported agent integrations are not falsely marked ready
-    const testUnsup = await httpRequest('POST', '/api/agents/Claude/test');
+    // The capability check is an owner action (the dashboard always sends its token); anonymous calls are refused
+    assert.strictEqual((await httpRequest('POST', '/api/agents/Claude/test')).status, 401);
+    const testUnsup = await httpRequest('POST', '/api/agents/Claude/test', null, { Authorization: `Bearer ${AUTH_TOKEN}` });
     assert.strictEqual(testUnsup.status, 200);
     assert.ok(testUnsup.body.status, 'Expected capability status string');
     pass('Unsupported agent integrations are not falsely marked ready');
