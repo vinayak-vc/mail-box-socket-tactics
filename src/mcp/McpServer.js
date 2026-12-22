@@ -53,13 +53,21 @@ class McpServer {
     // without evicting other sessions of the same agent.
     this.instanceId = `${this.agentId}-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
 
+    // Embedded mode (inside the broker, serving agents on other computers): the broker hands over its own project list and
+    // per-project state objects, so there is ONE copy of every project in memory, and nothing comes from this process's env.
+    this.embedded = options.embedded === true;
+    this.projectSource = typeof options.projectSource === 'function' ? options.projectSource : null;
+    this.contextProvider = typeof options.contextProvider === 'function' ? options.contextProvider : null;
+    // Embedded mode: acks / heartbeats go straight to the broker (there is no socket to send them over)
+    this.brokerSink = typeof options.brokerSink === 'function' ? options.brokerSink : null;
+
     // ─── Projects ───────────────────────────────────────────────
     // Default project precedence: options.project / MAILBOX_PROJECT > options.mailboxPath /
     // MAILBOX_PATH (matched against configured projects, else an ad-hoc project) > config defaultProject.
     this.projectDefs = new Map();
     let cfgDefault = null;
     try {
-      const normalized = normalizeProjects(this._readProjectConfig(), { root: this.projectRoot });
+      const normalized = this._normalizedProjects();
       for (const def of normalized.projects) this.projectDefs.set(def.id, def);
       cfgDefault = normalized.defaultProject;
     } catch (err) {
@@ -67,8 +75,8 @@ class McpServer {
       process.stderr.write(`[McpServer] Ignoring invalid project config: ${err.message}\n`);
     }
 
-    const requestedProject = options.project || process.env.MAILBOX_PROJECT || null;
-    const requestedPath = options.mailboxPath || process.env.MAILBOX_PATH || null;
+    const requestedProject = options.project || (this.embedded ? null : process.env.MAILBOX_PROJECT) || null;
+    const requestedPath = options.mailboxPath || (this.embedded ? null : process.env.MAILBOX_PATH) || null;
 
     // True when this server was pinned to ONE project on purpose (MAILBOX_PROJECT / MAILBOX_PATH / options): its default is then
     // intended. Otherwise the default is only the config's default project, and a write that omits `project` is ambiguous.
@@ -155,6 +163,12 @@ class McpServer {
     return this.explicitConfigPath ? readConfigFile(this.explicitConfigPath) : loadMergedConfig();
   }
 
+  /** { defaultProject, projects }: from the broker in embedded mode, else from the config files */
+  _normalizedProjects() {
+    if (this.projectSource) return this.projectSource();
+    return normalizeProjects(this._readProjectConfig(), { root: this.projectRoot });
+  }
+
   /** Stand-in used before any project exists; never shown by list_projects */
   _registerNoProjectPlaceholder() {
     const dir = path.resolve(this.projectRoot, 'data/projects/_none');
@@ -180,12 +194,16 @@ class McpServer {
   _reloadProjectDefs() {
     let normalized;
     try {
-      normalized = normalizeProjects(this._readProjectConfig(), { root: this.projectRoot });
+      normalized = this._normalizedProjects();
     } catch (err) {
       process.stderr.write(`[McpServer] Could not reload project config: ${err.message}\n`);
       return false;
     }
     let changed = false;
+    if (this.embedded && normalized.defaultProject && normalized.defaultProject !== this.defaultProjectId && !this._noProject) {
+      this.defaultProjectId = normalized.defaultProject; // follow the broker when the owner changes or removes the default
+      changed = true;
+    }
     const configured = new Set(normalized.projects.map(p => p.id));
     for (const def of normalized.projects) {
       if (!this.projectDefs.has(def.id)) {
@@ -251,6 +269,19 @@ class McpServer {
     if (!projectId && this._noProject) this._reloadProjectDefs();
     if (!projectId && this._noProject) {
       throw new Error('No MailSocket project exists yet. Create one in the dashboard (New project) or run `npm run project:add -- --name <name>` in the MailSocket folder, then retry.');
+    }
+    if (this.contextProvider) {
+      // Embedded: ONLY the broker's own project state, and the broker's CURRENT default. Never a copy of our own: a removed
+      // project must not stay writable through a second set of state objects the broker does not see.
+      const live = this._normalizedProjects();
+      const wanted = projectId ? String(projectId).trim().toLowerCase() : live.defaultProject;
+      if (!wanted) {
+        throw new Error('No MailSocket project exists yet. Ask the owner to create one in the MailSocket dashboard, then try again.');
+      }
+      const shared = this.contextProvider(wanted);
+      if (shared) return shared;
+      const known = (live.projects || []).map(d => d.id);
+      throw new Error(`Unknown project '${projectId}'. Known projects: ${known.join(', ') || 'none (ask the owner to create one)'}`);
     }
     const id = projectId ? String(projectId).trim().toLowerCase() : this.defaultProjectId;
     if (this._projectCtx.has(id)) return this._projectCtx.get(id);
@@ -467,6 +498,9 @@ class McpServer {
   }
 
   _sendToBroker(payload) {
+    if (this.brokerSink) {
+      try { this.brokerSink(payload); return true; } catch (_) { return false; }
+    }
     if (this._ws && this._brokerAuthenticated && this._ws.readyState === WebSocket.OPEN) {
       try {
         this._ws.send(JSON.stringify(payload));

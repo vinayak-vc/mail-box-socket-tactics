@@ -1873,6 +1873,7 @@ class EventBroker {
   isAgentConnected(agentId) {
     if (!agentId) return false;
     const norm = agentId.toLowerCase();
+    if (this._remoteSeenRecently(norm)) return true; // working from another computer through /api/v1
     for (const [, state] of this.clients.entries()) {
       if (state.authenticated && state.agentId && state.agentId.toLowerCase() === norm) {
         return true;
@@ -2008,6 +2009,187 @@ class EventBroker {
   /**
    * Handles HTTP API requests with mandatory authentication
    */
+  /**
+   * The MailSocket tool server that acts for one agent inside this broker (one per agent, created on first use). It is the
+   * same code the agents run locally, but it works on this broker's own project state, so a remote agent's call changes
+   * exactly the same mailbox, tasks and board as everyone else's: one source of truth.
+   */
+  _toolServerFor(agentId) {
+    if (!this._toolServers) this._toolServers = new Map();
+    const key = String(agentId).toLowerCase();
+    let srv = this._toolServers.get(key);
+    if (!srv) {
+      const McpServer = require('../mcp/McpServer');
+      srv = new McpServer({
+        agentId,
+        embedded: true,
+        connectBroker: false,
+        agentRegistry: this.agentRegistry,
+        logger: this.logger,
+        stateStore: this.stateStore,
+        services: this.domainServices,
+        projectSource: () => {
+          const real = Array.from(this.projects.values()).filter(c => !c.def.placeholder);
+          return { defaultProject: real.length ? this.defaultProjectId : null, projects: real.map(c => c.def) };
+        },
+        contextProvider: (id) => {
+          const ctx = this.projects.get(id);
+          return ctx && !ctx.def.placeholder ? ctx : null;
+        },
+        // What a local agent sends over its socket (task acks, heartbeats) arrives here directly, so the dashboard shows a
+        // remote agent's work and presence exactly like a local one's
+        brokerSink: (payload) => this._onRemoteAgentEvent(agentId, payload)
+      });
+      this._toolServers.set(key, srv);
+    }
+    return srv;
+  }
+
+  /** Task acks and heartbeats from an agent working through /api/v1 (see _toolServerFor) */
+  _onRemoteAgentEvent(agentId, payload) {
+    if (!payload || typeof payload !== 'object') return;
+    this._markRemoteSeen(agentId);
+    if (payload.type === EVENT_TYPES.MESSAGE_ACK) {
+      let ctx;
+      try { ctx = this.getProject(payload.project); } catch (_) { return; }
+      this._guarded('remote ack', () => this.handleMessageAck(agentId, payload, ctx, null));
+    }
+  }
+
+  /** A remote agent counts as online for 2 minutes after its last call (it has no socket the broker could watch) */
+  _markRemoteSeen(agentId) {
+    if (!this._remoteSeen) this._remoteSeen = new Map();
+    const key = String(agentId).toLowerCase();
+    const wasOnline = this._remoteSeenRecently(key);
+    this._remoteSeen.set(key, Date.now());
+    const telem = this.agentTelemetry.get(key);
+    if (telem) {
+      telem.lastSeen = new Date().toISOString();
+      telem.lastHeartbeat = telem.lastSeen;
+      if (telem.status === 'offline') telem.status = 'idle';
+    }
+    if (!wasOnline) this.broadcastDashboardEvent('AGENT_STATUS_CHANGE', { agentId, status: telem ? telem.status : 'idle', remote: true });
+  }
+
+  _remoteSeenRecently(agentKey) {
+    const t = this._remoteSeen && this._remoteSeen.get(String(agentKey).toLowerCase());
+    return Boolean(t && Date.now() - t < 2 * 60 * 1000);
+  }
+
+  /**
+   * Which agent a remote request acts as. An agent token IS that agent (a name in the request cannot change it). The owner
+   * token may act for an agent named in the request (used for agents that have no token of their own yet).
+   */
+  _remoteAgentFor(identity, claimedAgent) {
+    if (identity.agent) {
+      const reg = this.agentRegistry.get(identity.agent);
+      return { agent: (reg && reg.id) || normalizeAgentId(identity.agent) || identity.agent };
+    }
+    if (identity.isShared) {
+      const name = String(claimedAgent || '').trim();
+      if (!name) return { error: 'Say which agent this is: add "agent" (for example "Claude") to the request.' };
+      const norm = normalizeAgentId(name) || name;
+      const reg = this.agentRegistry.get(norm);
+      if (!reg) return { error: `There is no agent called "${name}" in MailSocket. Add it in the dashboard first.` };
+      return { agent: reg.id };
+    }
+    return { error: 'Unauthorized' };
+  }
+
+  async _handleRemoteV1(req, res, url, identity, readJsonBody) {
+    const send = (status, payload) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (!identity.ok) {
+      this.metrics.authFailures++;
+      return send(401, { ok: false, error: { code: 'UNAUTHORIZED', message: 'This computer is not allowed to talk to MailSocket: the token is missing or wrong.' } });
+    }
+
+    if (url.pathname === '/api/v1/hello') {
+      if (req.method !== 'GET') return send(405, { ok: false, error: { code: 'METHOD', message: 'Use GET' } });
+      const who = this._remoteAgentFor(identity, url.searchParams.get('agent'));
+      if (who.error) return send(identity.isShared ? 400 : 401, { ok: false, error: { code: 'AGENT', message: who.error } });
+      const real = Array.from(this.projects.values()).filter(c => !c.def.placeholder);
+      return send(200, {
+        ok: true,
+        protocol: 1,
+        agent: who.agent,
+        server: { name: 'MailSocket', version: this._appVersion() },
+        defaultProject: real.length ? this.defaultProjectId : null,
+        projects: real.map(c => ({ id: c.id, name: c.name }))
+      });
+    }
+
+    if (req.method !== 'POST') return send(405, { ok: false, error: { code: 'METHOD', message: 'Use POST' } });
+    let body;
+    try {
+      body = await readJsonBody();
+    } catch (err) {
+      return send(400, { ok: false, error: { code: 'BAD_REQUEST', message: err.message } });
+    }
+    const tool = body && typeof body.tool === 'string' ? body.tool : '';
+    const args = body && body.args && typeof body.args === 'object' && !Array.isArray(body.args) ? { ...body.args } : {};
+    const requestId = body && body.requestId ? String(body.requestId).slice(0, 128) : null;
+    if (!tool) return send(400, { ok: false, error: { code: 'BAD_REQUEST', message: 'Missing "tool".' } });
+
+    const who = this._remoteAgentFor(identity, body.agent);
+    if (who.error) return send(identity.isShared ? 400 : 401, { ok: false, error: { code: 'AGENT', message: who.error } });
+
+    // A remote call must finish well inside an HTTP timeout: long waits are cut to 25 s (the client simply asks again)
+    if (tool === 'wait_for_message') {
+      const t = Number(args.timeoutSeconds);
+      args.timeoutSeconds = Number.isFinite(t) && t > 0 ? Math.min(t, 25) : 25;
+    }
+
+    // Retry-safe: a request id seen before (same agent) returns the first answer instead of running the tool again.
+    // Matters for reads too: get_pending_messages and wait_for_message move the agent's read position.
+    if (!this._remoteResults) this._remoteResults = new Map();
+    const cacheKey = requestId ? `${who.agent.toLowerCase()}:${requestId}` : null;
+    if (cacheKey && this._remoteResults.has(cacheKey)) {
+      const prior = this._remoteResults.get(cacheKey);
+      const out = await prior.promise;
+      return send(200, { ...out, replayed: true });
+    }
+
+    const started = Date.now();
+    this._markRemoteSeen(who.agent);
+    const run = (async () => {
+      try {
+        const result = await this._toolServerFor(who.agent).executeTool(tool, args);
+        return { ok: true, result };
+      } catch (err) {
+        return { ok: false, error: { code: 'TOOL_ERROR', message: err.message } };
+      }
+    })();
+    if (cacheKey) {
+      this._remoteResults.set(cacheKey, { promise: run, at: started });
+      // keep the last 10 minutes, at most 2000 answers
+      for (const [k, v] of this._remoteResults) {
+        if (this._remoteResults.size <= 2000 && started - v.at < 10 * 60 * 1000) break;
+        this._remoteResults.delete(k);
+      }
+    }
+    const out = await run;
+
+    // Audit trail: who, what, which project, result. Never the arguments themselves (message bodies, possible secrets).
+    try {
+      this.logger.log({
+        level: out.ok ? 'INFO' : 'WARN',
+        type: 'REMOTE_TOOL_CALL',
+        agentId: who.agent,
+        project: args.project ? String(args.project).toLowerCase() : undefined,
+        summary: `${who.agent} ran ${tool} remotely: ${out.ok ? 'ok' : `failed (${out.error.message})`} in ${Date.now() - started} ms`,
+        details: { tool, requestId }
+      });
+    } catch (_) { /* logging never breaks the call */ }
+    return send(200, out);
+  }
+
+  _appVersion() {
+    try { return require('../../package.json').version; } catch (_) { return 'unknown'; }
+  }
+
   /** Runs a timer / callback body; logs instead of letting an exception end the broker process. */
   _guarded(label, fn) {
     try {
@@ -2131,6 +2313,13 @@ class EventBroker {
       this.metrics.authFailures++;
       res.writeHead(401, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ error: 'Unauthorized: missing or invalid Bearer token' }));
+    }
+
+    // ─── Remote agents (another computer): v1 ───────────────────────────────────────────
+    // GET  /api/v1/hello      who am I, which projects exist (a connection test for the remote client and the app)
+    // POST /api/v1/mcp/call   run one MailSocket tool here, on this computer, as the agent the token belongs to
+    if (url.pathname === '/api/v1/hello' || url.pathname === '/api/v1/mcp/call') {
+      return this._handleRemoteV1(req, res, url, resolveHttpIdentity(), readJsonBody);
     }
 
     // Project scope: ?project=<id> (default project when omitted). POST bodies may
@@ -2533,7 +2722,7 @@ class EventBroker {
         // Aggregate agent registry with dynamic telemetry
         const agentList = this.agentRegistry.getAll().map(a => {
           const norm = a.id.toLowerCase();
-          const conn = connectedMap.get(norm);
+          const conn = connectedMap.get(norm) || (this._remoteSeenRecently(norm) ? { remote: true, connectedAt: (this.agentTelemetry.get(norm) || {}).lastSeen } : null);
           const rawTelem = this.agentTelemetry.get(norm) || {};
           // Telemetry is global per agent: show task fields only in the project the task belongs to
           const otherProject = !!(rawTelem.currentTaskId && rawTelem.project && rawTelem.project !== ctx.id);
