@@ -3,7 +3,7 @@
  * Real-time WebSocket connection manager and REST client for MailSocketTactics Control Center.
  */
 
-import { SystemSnapshot, Agent, Task, ActivityEvent, UsageSummary, ProgressData, BoardData, BoardTask, BoardComment, ProjectsResponse, CreateProjectInput, CreateProjectResponse, AgentSetupResponse, ProjectInspection } from './types';
+import { SystemSnapshot, Agent, Task, ActivityEvent, UsageSummary, ProgressData, BoardData, BoardTask, BoardComment, ProjectsResponse, CreateProjectInput, CreateProjectResponse, AgentSetupResponse, ProjectInspection, AgentKey, AgentKeysResponse, AddComputerResponse, NewComputerKeyResponse } from './types';
 
 // Vite dev server: the page is on Vite's own port, so API calls go to the broker directly. The broker's HTTP port is
 // read by vite.config.ts from the live broker's runtime file (it moves off busy ports). The built dashboard is served
@@ -665,8 +665,31 @@ class ControlCenterClient {
       body: body === undefined ? undefined : JSON.stringify(body)
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (!res.ok) {
+      // Keep the HTTP status on the error so views can tell "not the owner" (403) from other problems
+      const err: any = new Error(data.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
     return data;
+  }
+
+  // ── Other computers (per-computer agent keys). Owner only: anyone else gets a 403 error. ──
+  /** Every computer key, with online / last seen. `problem` is a plain-language note from the server, if any. */
+  public async listAgentKeys(): Promise<AgentKeysResponse> {
+    const data = await this.ownerCall('GET', '/api/agent-keys');
+    return { keys: Array.isArray(data.keys) ? (data.keys as AgentKey[]) : [], problem: data.problem || null };
+  }
+  /** Adds a computer: one key per ticked AI helper. The joinFile comes back once and is never shown again. */
+  public async addComputer(label: string, agents: string[]): Promise<AddComputerResponse> {
+    return this.ownerCall('POST', '/api/agent-keys', { label, agents });
+  }
+  /** Replaces one computer key; the old key stops working right away */
+  public async newComputerKey(id: string): Promise<NewComputerKeyResponse> {
+    return this.ownerCall('POST', `/api/agent-keys/${encodeURIComponent(id)}/rotate`, {});
+  }
+  public async removeComputer(id: string): Promise<void> {
+    await this.ownerCall('DELETE', `/api/agent-keys/${encodeURIComponent(id)}`);
   }
 
   public async fetchApps(): Promise<{ apps: any[] }> { return this.ownerCall('GET', '/api/apps'); }

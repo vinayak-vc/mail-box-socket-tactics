@@ -17,6 +17,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { normalizeProject, findSharedPath, PROJECT_ID_REGEX, resolveFromRoot } = require('./ProjectConfig');
 const { updateLocalConfig, LOCAL_CONFIG_PATH } = require('./ConfigLoader');
 const Paths = require('./Paths');
@@ -176,8 +177,11 @@ function prepareProject(input, { existingIds = [], existingDefs = [], root = Pat
 
   const entry = {
     name,
-    mailbox: { path: mailboxConfigPath, mutexName: mutexNameFor(id), headerFormat }
+    mailbox: { path: mailboxConfigPath, mutexName: mutexNameFor(id), headerFormat },
+    // always a fresh id, never one from the input or the folder: a copy must not pose as the original
+    uuid: crypto.randomUUID()
   };
+  if (explicitFolders) entry.importedAt = new Date().toISOString();
   if (input.docsDir) entry.docsDir = assertExistingDirectory(input.docsDir, 'Docs folder');
   if (input.workingDir) entry.workingDir = assertExistingDirectory(input.workingDir, 'Working folder');
   for (const [key, label] of [['statePath', 'State path'], ['boardPath', 'Board path']]) {
@@ -260,6 +264,7 @@ function removeProjectFromLocalConfig(id, { localPath = LOCAL_CONFIG_PATH } = {}
       removed = true;
     }
     if (cfg.defaultProject === id) delete cfg.defaultProject;
+    if (cfg.projectUuids && Object.prototype.hasOwnProperty.call(cfg.projectUuids, id)) delete cfg.projectUuids[id];
     return cfg;
   }, { localPath });
   return removed;

@@ -199,6 +199,18 @@ Join mode is on when any of these gives a host address (the first one found wins
 
 The key for the agent comes from `MAILBOX_TOKEN_<AGENT>`, then `remote.json`, then `MAILBOX_AUTH_TOKEN`. The key decides who the agent is on the host. Keep `remote.json` private: it is ignored by git.
 
+### Adding a computer (each computer's agent has its own name)
+
+On the host, open **Agents** in the dashboard and click **Add a computer** on an agent's card. Name the computer (for example "Office laptop") and tick the agents that will run there. MailSocket then shows the text of `remote.json` **once**: copy it or download it, put it in the `config` folder of MailSocket on that computer, and restart the agent there.
+
+- **Its own name.** The agent on that computer works as `Claude-Officelaptop`. Its inbox, read position and claimed tasks are its own, so two Claudes on two computers never use up each other's messages.
+- **How messages are routed.** A message to `Claude` reaches every Claude (the host's and each computer's). The first one to claim it does the work, and the others cannot finish or fail it. A message to `Claude-Officelaptop` reaches only that computer. In the mailbox, its messages show its own name: `### [C-41] Claude-Officelaptop -> Owner, …`. They share the `C-` numbering with every other Claude.
+- **Cards.** A card assigned to `Claude` is shown to every Claude as shared. Assign it to `Claude-Officelaptop` to give it to one computer.
+- **New key / Remove.** **New key** makes a new `remote.json`, and the old key stops working at once. **Remove** shuts that computer out right away, even in the middle of a wait. Its messages stay in the mailbox, and anything it had claimed returns to the queue when its lease runs out (about 2 minutes).
+- **Keys are stored safely.** The host keeps only a fingerprint (sha256) of each key, in `data/agent_keys.json`. A lost key cannot be shown again: click New key instead.
+- **Project check.** `remote.json` also lists the ids of the host's projects. If a project on the host is replaced by a copy (re-created or imported under the same name), the joining computer refuses to work on it and says so in plain words. A byte-for-byte copy of the whole host install keeps the same ids and keys; use New key for every computer after making one.
+- **Older versions.** Don't go back to an older MailSocket after adding a computer. Older versions cannot read headings like `Claude-Officelaptop`.
+
 ```json
 {
   "command": "node",

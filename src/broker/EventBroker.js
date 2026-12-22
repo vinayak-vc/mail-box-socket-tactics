@@ -16,7 +16,9 @@ const {
   PROCESSING_STATUS,
   isRecipientMatch,
   normalizeAgentId,
-  parseMailboxMessages
+  parseMailboxMessages,
+  agentTypeOf,
+  isInstanceId
 } = require('../protocol/MessageProtocol');
 const MailboxWatcher = require('./MailboxWatcher');
 const StateStore = require('./StateStore');
@@ -29,7 +31,9 @@ const { inspectProjectFolder } = require('../config/ProjectScanner');
 const LoopDetector = require('../domain/LoopDetector');
 const { computeMessageChecksum, detectIntegrityViolations } = require('../domain/MailboxIntegrity');
 const { computeFlowMetrics } = require('../domain/FlowMetricsService');
-const { ownedBy: workerBelongsTo } = require('../domain/TaskDomainService');
+const { ownedBy: workerBelongsTo, isHolder } = require('../domain/TaskDomainService');
+const AgentKeyStore = require('./AgentKeyStore');
+const MailboxDomainService = require('../domain/MailboxDomainService');
 const { backupProject } = require('../ops/BackupManager');
 const { runDoctor } = require('../ops/Doctor');
 const AppGateway = require('../gateway/AppGateway');
@@ -117,6 +121,8 @@ class EventBroker {
       limits: config.appGateway || {},
       apps: config.apps || {}
     });
+    // Keys for agents on other computers ("Claude-Officelaptop"), made in the dashboard: only their sha256 is stored
+    this.agentKeys = new AgentKeyStore({ filePath: config.agentKeysPath || path.join(gatewayDataDir, 'agent_keys.json'), logger: this.logger });
     this.appRequestSockets = new Map(); // "app:requestId" -> socket that sent it
     this.appSweepIntervalMs = config.appSweepIntervalMs || 1000;
     this.appSweepTimer = null;
@@ -351,6 +357,8 @@ class EventBroker {
         mailboxPath: ctx.def.mailboxPath,
         exists: ctx.def.mailboxPath ? fs.existsSync(ctx.def.mailboxPath) : false,
         headerFormat: ctx.def.headerFormat || 'broker',
+        uuid: ctx.def.uuid || null,
+        importedAt: ctx.def.importedAt || null,
         watcherRunning: !!(ctx.watcher && ctx.watcher.isWatching),
         watcherError: ctx.watcherError,
         taskCounts: {
@@ -1096,6 +1104,7 @@ class EventBroker {
       return false;
     };
     const agentFor = (body) => {
+      if (identity.instance) return identity.instance; // a computer key acts as its computer, never as the plain type
       if (identity.agent) return normalizeAgentId(identity.agent) || identity.agent;
       const named = body && body.agent ? body.agent : url.searchParams.get('agent');
       return named ? (normalizeAgentId(named) || String(named)) : null;
@@ -1553,7 +1562,9 @@ class EventBroker {
       }
       if (isReplyStatus) {
         for (const [tid, t] of store.tasks.entries()) {
-          if (t.recipientStates && t.recipientStates[replyAgent] && !t.recipientStates[replyAgent].repliedAt) {
+          // a reply from "Claude-Laptop" also answers a message that went to "Claude"
+          const replyKey = t.recipientStates && t.recipientStates[replyAgent] ? replyAgent : agentTypeOf(replyAgent);
+          if (t.recipientStates && t.recipientStates[replyKey] && !t.recipientStates[replyKey].repliedAt) {
             if (isRecipientMatch(t.sender, recipientStr)) {
               store.recordReply(tid, replyAgent, this.now());
             }
@@ -1666,7 +1677,7 @@ class EventBroker {
     // Finishing, running or failing a task is only for the agent that holds it (claiming is decided atomically by the store)
     const isClaim = status === PROCESSING_STATUS.CLAIMED || status === PROCESSING_STATUS.LEASE_ACQUIRED;
     const held = store.getTask(messageId);
-    if (!isClaim && held && held.claimOwner && !workerBelongsTo(held.claimOwner, agentWord)) {
+    if (!isClaim && held && held.claimOwner && !isHolder(held, agentId)) {
       console.warn(`[EventBroker] Ignored ${status} for ${messageId} from ${agentId}: the task is held by ${held.claimOwner}`);
       return { error: `Task ${messageId} is being handled by ${held.claimOwner}, not by ${agentId}.` };
     }
@@ -1681,7 +1692,11 @@ class EventBroker {
       store.markCompleted(messageId, workerId, safeEvidence);
       store.recordReply(messageId, agentId, this.now());
       const t = store.getTask(messageId);
-      if (t && this.loopDetector) this.loopDetector.resume(ctx.id, t.sender, agentId);
+      if (t && this.loopDetector) {
+        this.loopDetector.resume(ctx.id, t.sender, agentId);
+        // a pause between Codex and "Claude" is lifted by whichever Claude finishes the task
+        if (isInstanceId(agentId)) this.loopDetector.resume(ctx.id, t.sender, agentTypeOf(agentId));
+      }
       if (telem) {
         telem.completedCount = (telem.completedCount || 0) + 1;
         // Only clear the current task when it is THIS task in THIS project (telemetry is global per agent)
@@ -1701,7 +1716,7 @@ class EventBroker {
         summary: `Task ${messageId} completed by ${agentId}`
       });
     } else if (status === PROCESSING_STATUS.CLAIMED || status === PROCESSING_STATUS.LEASE_ACQUIRED) {
-      store.claimTask(messageId, workerId, this.leaseTimeoutMs);
+      store.claimTask(messageId, workerId, this.leaseTimeoutMs, agentId);
       store.recordClaim(messageId, agentId, this.now());
       if (telem) {
         telem.status = 'working';
@@ -1793,7 +1808,9 @@ class EventBroker {
     const workerId = msg.workerId && workerBelongsTo(msg.workerId, own) ? msg.workerId : (clientState.workerId || clientState.agentId);
     const store = (projectCtx || this.getProject(msg.project)).stateStore;
     const renewTime = extendMs || 60000;
-    const renewed = store.renewLease(messageId, workerId, renewTime);
+    const heldTask = store.getTask(messageId);
+    // only the agent holding the claim may keep it alive (Phase 3: "Claude" cannot extend Claude-Laptop's claim)
+    const renewed = heldTask && heldTask.claimAgent && !isHolder(heldTask, clientState.agentId) ? false : store.renewLease(messageId, workerId, renewTime);
 
     if (renewed) {
       const task = store.getTask(messageId);
@@ -2040,6 +2057,7 @@ class EventBroker {
         // remote agent's work and presence exactly like a local one's
         brokerSink: (payload) => this._onRemoteAgentEvent(agentId, payload)
       });
+      // agentId may be a computer's own name ("Claude-Officelaptop"): then it has its own inbox, read position and claims
       this._toolServers.set(key, srv);
     }
     return srv;
@@ -2052,13 +2070,19 @@ class EventBroker {
     if (payload.type === EVENT_TYPES.MESSAGE_ACK) {
       let ctx;
       try { ctx = this.getProject(payload.project); } catch (_) { return; }
-      this._guarded('remote ack', () => this.handleMessageAck(agentId, payload, ctx, null));
+      this._guarded('remote ack', () => this.handleMessageAck(agentId, payload, ctx, String(agentId).toLowerCase()));
     }
   }
 
   /** A remote agent counts as online for 2 minutes after its last call (it has no socket the broker could watch) */
   _markRemoteSeen(agentId) {
     if (!this._remoteSeen) this._remoteSeen = new Map();
+    // A computer ("Claude-Officelaptop") also keeps its type ("Claude") shown as online, like a local session would
+    if (isInstanceId(agentId)) {
+      this._remoteSeen.set(String(agentId).toLowerCase(), Date.now());
+      if (this.agentKeys) this.agentKeys.touch(agentId);
+      agentId = agentTypeOf(agentId);
+    }
     const key = String(agentId).toLowerCase();
     const wasOnline = this._remoteSeenRecently(key);
     this._remoteSeen.set(key, Date.now());
@@ -2083,17 +2107,132 @@ class EventBroker {
   _remoteAgentFor(identity, claimedAgent) {
     if (identity.agent) {
       const reg = this.agentRegistry.get(identity.agent);
-      return { agent: (reg && reg.id) || normalizeAgentId(identity.agent) || identity.agent };
+      const agent = (reg && reg.id) || normalizeAgentId(identity.agent) || identity.agent;
+      // instance: who acts. A computer key acts as its computer ("Claude-Officelaptop"); a type token as the type.
+      return { agent, instance: identity.instance || agent };
     }
     if (identity.isShared) {
       const name = String(claimedAgent || '').trim();
       if (!name) return { error: 'Say which agent this is: add "agent" (for example "Claude") to the request.' };
       const norm = normalizeAgentId(name) || name;
-      const reg = this.agentRegistry.get(norm);
+      const reg = this.agentRegistry.get(norm) || this.agentRegistry.get(agentTypeOf(norm));
       if (!reg) return { error: `There is no agent called "${name}" in MailSocket. Add it in the dashboard first.` };
-      return { agent: reg.id };
+      return { agent: reg.id, instance: isInstanceId(norm) ? norm : reg.id };
     }
     return { error: 'Unauthorized' };
+  }
+
+  /** The address another computer uses to reach this one (the remote-access link when it is on), else null */
+  _hostAddress() {
+    try {
+      const u = this.zrokManager ? this.zrokManager.getStatus().publicUrl : null;
+      return u ? String(u).replace(/\/+$/, '') : null;
+    } catch (_) { return null; }
+  }
+
+  /**
+   * Gives every real project a stable id if it has none yet (projects made before Phase 3). Done when a computer is added,
+   * the first moment the id matters, and saved in local.json "projectUuids" so it survives restarts. If it cannot be saved
+   * the project stays without one, which means "not checked" (an id that changes on restart would lock joined computers out).
+   */
+  _ensureProjectUuids() {
+    const { updateLocalConfig } = require('../config/ConfigLoader');
+    for (const c of this.projects.values()) {
+      if (c.def.placeholder || c.def.uuid) continue;
+      const uuid = require('crypto').randomUUID();
+      try {
+        updateLocalConfig((cfg) => {
+          cfg.projectUuids = { ...(cfg.projectUuids || {}), [c.id]: uuid };
+          return cfg;
+        }, { localPath: this.localConfigPath });
+        c.def.uuid = uuid;
+      } catch (err) {
+        console.warn(`[EventBroker] Could not save an id for project '${c.id}': ${err.message}`);
+      }
+    }
+  }
+
+  /** The text of config/remote.json for a joining computer: host address, its keys, and the project ids it may check */
+  _joinFile(keys) {
+    this._ensureProjectUuids();
+    const host = this._hostAddress();
+    const projectUuids = {};
+    for (const c of this.projects.values()) if (!c.def.placeholder && c.def.uuid) projectUuids[c.id] = c.def.uuid;
+    const tokens = {};
+    for (const k of keys) tokens[k.agent] = k.key;
+    // Other helpers already set up on the same computer: their keys cannot be shown again, so the owner must edit
+    // remote.json there instead of replacing it (the dashboard says so)
+    const slugOf = (id) => String(id).split('-').slice(1).join('-').toLowerCase();
+    const slugs = new Set(keys.map(k => slugOf(k.id)));
+    const given = new Set(keys.map(k => String(k.agent).toLowerCase()));
+    const otherAgents = this.agentKeys.list().filter(e => slugs.has(slugOf(e.id)) && !given.has(String(e.agent).toLowerCase())).map(e => e.agent);
+    return {
+      agents: keys.map(k => k.agent),
+      otherAgents,
+      hostAddressKnown: Boolean(host),
+      joinFile: JSON.stringify({ url: host || 'https://PUT-HOST-ADDRESS-HERE', tokens, projectUuids }, null, 2)
+    };
+  }
+
+  /** A removed or replaced computer key stops at once: its tool server, saved answers and online mark go */
+  _forgetInstance(id) {
+    const key = String(id || '').toLowerCase();
+    if (!key) return;
+    if (this._toolServers) {
+      const srv = this._toolServers.get(key);
+      if (srv) { try { srv.close(); } catch (_) { /* nothing to close */ } }
+      this._toolServers.delete(key);
+    }
+    if (this._remoteResults) {
+      for (const k of [...this._remoteResults.keys()]) if (k.startsWith(`${key}:`)) this._remoteResults.delete(k);
+    }
+    if (this._remoteSeen) this._remoteSeen.delete(key);
+  }
+
+  async _handleAgentKeys(req, res, url, readJsonBody) {
+    const send = (status, payload) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    const changed = (type, entry) => {
+      // id and label only: a key never goes to the log or the dashboard
+      try {
+        this.logger.log({ level: 'INFO', type, agentId: entry.id, summary: `${type === 'AGENT_KEY_REMOVED' ? 'Removed' : type === 'AGENT_KEY_ROTATED' ? 'New key for' : 'Added'} ${entry.agent} on ${entry.label}` });
+      } catch (_) { /* logging never blocks */ }
+      this.broadcastDashboardEvent('AGENT_KEYS_CHANGED', {});
+    };
+    const parts = url.pathname.split('/').filter(Boolean); // ['api', 'agent-keys', id?, 'rotate'?]
+    const id = parts[2] ? decodeURIComponent(parts[2]) : null;
+    try {
+      if (!id && req.method === 'GET') {
+        const keys = this.agentKeys.list().map(k => ({ ...k, online: this._remoteSeenRecently(k.id) }));
+        return send(200, { ok: true, keys, problem: this.agentKeys.problem || null });
+      }
+      if (!id && req.method === 'POST') {
+        const body = await readJsonBody();
+        const made = this.agentKeys.createMany({ label: body && body.label, agents: body && body.agents });
+        for (const k of made.keys) changed('AGENT_KEY_CREATED', { id: k.id, agent: k.agent, label: made.computer });
+        return send(200, { ok: true, computer: made.computer, keys: made.keys.map(k => ({ id: k.id, agent: k.agent })), ...this._joinFile(made.keys) });
+      }
+      if (id && parts[3] === 'rotate' && parts.length === 4 && req.method === 'POST') {
+        const { entry, key } = this.agentKeys.rotate(id);
+        this._forgetInstance(entry.id);
+        changed('AGENT_KEY_ROTATED', entry);
+        return send(200, { ok: true, id: entry.id, ...this._joinFile([{ id: entry.id, agent: entry.agent, key }]) });
+      }
+      if (id && parts.length === 3 && req.method === 'DELETE') {
+        const entry = this.agentKeys.get(id);
+        if (!entry) return send(404, { ok: false, error: `There is no computer key called ${id}.` });
+        this.agentKeys.remove(id);
+        this._forgetInstance(entry.id);
+        changed('AGENT_KEY_REMOVED', entry);
+        return send(200, { ok: true });
+      }
+      return send(405, { ok: false, error: 'Not supported' });
+    } catch (err) {
+      // the store's messages are written for people ("You already have Claude on Office laptop.")
+      return send(400, { ok: false, error: err.message });
+    }
   }
 
   async _handleRemoteV1(req, res, url, identity, readJsonBody) {
@@ -2103,7 +2242,7 @@ class EventBroker {
     };
     if (!identity.ok) {
       this.metrics.authFailures++;
-      return send(401, { ok: false, error: { code: 'UNAUTHORIZED', message: 'This computer is not allowed to talk to MailSocket: the token is missing or wrong.' } });
+      return send(401, { ok: false, error: { code: 'UNAUTHORIZED', message: 'This computer is not allowed to talk to MailSocket: its key is missing, wrong, or was removed or replaced. Ask the owner for a new one from the MailSocket app.' } });
     }
 
     if (url.pathname === '/api/v1/hello') {
@@ -2111,15 +2250,16 @@ class EventBroker {
       const who = this._remoteAgentFor(identity, url.searchParams.get('agent'));
       if (who.error) return send(identity.isShared ? 400 : 401, { ok: false, error: { code: 'AGENT', message: who.error } });
       // The remote client asks this every minute, which keeps the agent shown as online while it is idle
-      this._markRemoteSeen(who.agent);
+      this._markRemoteSeen(who.instance);
       const real = Array.from(this.projects.values()).filter(c => !c.def.placeholder);
       return send(200, {
         ok: true,
         protocol: 1,
         agent: who.agent,
+        instance: who.instance,
         server: { name: 'MailSocket', version: this._appVersion() },
         defaultProject: real.length ? this.defaultProjectId : null,
-        projects: real.map(c => ({ id: c.id, name: c.name }))
+        projects: real.map(c => ({ id: c.id, name: c.name, uuid: c.def.uuid || null }))
       });
     }
 
@@ -2147,7 +2287,7 @@ class EventBroker {
     // Retry-safe: a request id seen before (same agent) returns the first answer instead of running the tool again.
     // Matters for reads too: get_pending_messages and wait_for_message move the agent's read position.
     if (!this._remoteResults) this._remoteResults = new Map();
-    const cacheKey = requestId ? `${who.agent.toLowerCase()}:${requestId}` : null;
+    const cacheKey = requestId ? `${who.instance.toLowerCase()}:${requestId}` : null;
     if (cacheKey && this._remoteResults.has(cacheKey)) {
       const prior = this._remoteResults.get(cacheKey);
       const out = await prior.promise;
@@ -2155,10 +2295,14 @@ class EventBroker {
     }
 
     const started = Date.now();
-    this._markRemoteSeen(who.agent);
+    this._markRemoteSeen(who.instance);
     const run = (async () => {
       try {
-        const result = await this._toolServerFor(who.agent).executeTool(tool, args);
+        const result = await this._toolServerFor(who.instance).executeTool(tool, args);
+        // The key may have been removed while the call ran (a long wait_for_message): its answer is not handed out
+        if (identity.instance && !(identity.stillValid ? identity.stillValid() : this.agentKeys.isActive(identity.instance))) {
+          return { ok: false, revoked: true, error: { code: 'UNAUTHORIZED', message: 'This computer\'s key was removed or replaced. Ask the owner for a new one from the MailSocket app.' } };
+        }
         return { ok: true, result };
       } catch (err) {
         return { ok: false, error: { code: 'TOOL_ERROR', message: err.message } };
@@ -2173,15 +2317,19 @@ class EventBroker {
       }
     }
     const out = await run;
+    if (out.revoked) {
+      if (cacheKey) this._remoteResults.delete(cacheKey);
+      return send(401, { ok: false, error: out.error });
+    }
 
     // Audit trail: who, what, which project, result. Never the arguments themselves (message bodies, possible secrets).
     try {
       this.logger.log({
         level: out.ok ? 'INFO' : 'WARN',
         type: 'REMOTE_TOOL_CALL',
-        agentId: who.agent,
+        agentId: who.instance,
         project: args.project ? String(args.project).toLowerCase() : undefined,
-        summary: `${who.agent} ran ${tool} remotely: ${out.ok ? 'ok' : `failed (${out.error.message})`} in ${Date.now() - started} ms`,
+        summary: `${who.instance} ran ${tool} remotely: ${out.ok ? 'ok' : `failed (${out.error.message})`} in ${Date.now() - started} ms`,
         details: { tool, requestId }
       });
     } catch (_) { /* logging never breaks the call */ }
@@ -2245,13 +2393,21 @@ class EventBroker {
     // Helper for auth verification (supports shared token and per-agent tokens)
     const resolveHttpIdentity = () => {
       const authHeader = req.headers['authorization'];
-      if (!authHeader) return { ok: false, isShared: false, agent: null };
+      if (!authHeader) return { ok: false, isShared: false, agent: null, instance: null };
       const token = authHeader.replace(/^Bearer\s+/i, '').trim();
-      if (token && this._tokensEqual(token, this.authToken)) return { ok: true, isShared: true, agent: null };
+      if (token && this._tokensEqual(token, this.authToken)) return { ok: true, isShared: true, agent: null, instance: null };
       for (const [agent, tok] of this.agentTokens.entries()) {
-        if (token && this._tokensEqual(token, tok)) return { ok: true, isShared: false, agent };
+        if (token && this._tokensEqual(token, tok)) return { ok: true, isShared: false, agent, instance: null };
       }
-      return { ok: false, isShared: false, agent: null };
+      // A computer key: the agent type ("claude") for type-level checks, the instance ("Claude-Officelaptop") for who it is
+      const key = token ? this.agentKeys.verify(token) : null;
+      if (key) {
+        const id = { ok: true, isShared: false, agent: String(key.agent).toLowerCase(), instance: key.id };
+        // kept out of JSON and logs: lets a long call check that THIS key is still current when it finishes
+        Object.defineProperty(id, 'stillValid', { enumerable: false, value: () => { const k = this.agentKeys.verify(token); return Boolean(k && k.id === key.id); } });
+        return id;
+      }
+      return { ok: false, isShared: false, agent: null, instance: null };
     };
     const verifyAuth = () => resolveHttpIdentity().ok;
     // Owner actions (projects, agents, service control, deleting cards...) need the owner token, which only the dashboard has.
@@ -2274,6 +2430,7 @@ class EventBroker {
     // name the dashboard sends (or the fallback).
     const actorName = (claimed, fallback) => {
       const id = resolveHttpIdentity();
+      if (id.ok && !id.isShared && id.instance) return id.instance;
       if (id.ok && !id.isShared && id.agent) {
         const reg = this.agentRegistry.get(id.agent);
         return (reg && reg.id) || normalizeAgentId(id.agent) || id.agent;
@@ -2322,6 +2479,16 @@ class EventBroker {
     // POST /api/v1/mcp/call   run one MailSocket tool here, on this computer, as the agent the token belongs to
     if (url.pathname === '/api/v1/hello' || url.pathname === '/api/v1/mcp/call') {
       return this._handleRemoteV1(req, res, url, resolveHttpIdentity(), readJsonBody);
+    }
+
+    // ─── Computer keys (owner only): let an agent on another computer join ─────────────
+    // GET    /api/agent-keys              the computers, never their keys
+    // POST   /api/agent-keys              { label, agents: ['Claude', ...] } -> the join file, shown once
+    // POST   /api/agent-keys/:id/rotate   new key for one computer (the old one stops working at once)
+    // DELETE /api/agent-keys/:id          remove a computer
+    if (url.pathname === '/api/agent-keys' || url.pathname.startsWith('/api/agent-keys/')) {
+      if (denyUnlessOwner()) return;
+      return this._handleAgentKeys(req, res, url, readJsonBody);
     }
 
     // Project scope: ?project=<id> (default project when omitted). POST bodies may
@@ -2749,7 +2916,11 @@ class EventBroker {
             const assigneeNorm = String(normalizeAgentId(t.assignee || '') || t.assignee || '').toLowerCase();
             return assigneeNorm === norm;
           }).length;
-          const readCursor = ctx.stateStore ? (ctx.stateStore.getReadCursor(a.id) || 0) : 0;
+          // read position in file positions ("pos:" key, Phase 3); an install that has not read since the upgrade shows its old value
+          const posKey = MailboxDomainService.cursorKey(a.id);
+          const readCursor = ctx.stateStore
+            ? ((ctx.stateStore.hasReadCursor(posKey) ? ctx.stateStore.getReadCursor(posKey) : ctx.stateStore.getReadCursor(a.id)) || 0)
+            : 0;
 
           return {
             ...a,
@@ -3168,12 +3339,13 @@ class EventBroker {
           return res.end(JSON.stringify({ error: `Unknown agent '${agent}'` }));
         }
         const upTo = Number(parsed.upToPosition || 0);
-        const current = ctx.stateStore.getReadCursor(agent) || 0;
+        const posKey = MailboxDomainService.cursorKey(agent);
+        const current = ctx.stateStore.getReadCursor(posKey) || 0;
         if (Number.isFinite(upTo) && upTo > current) {
-          ctx.stateStore.setReadCursor(agent, upTo);
+          ctx.stateStore.setReadCursor(posKey, upTo);
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ project: ctx.id, agent, readCursor: ctx.stateStore.getReadCursor(agent) || 0 }));
+        return res.end(JSON.stringify({ project: ctx.id, agent, readCursor: ctx.stateStore.getReadCursor(posKey) || 0 }));
       }).catch(err => {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ error: err.message }));
@@ -3243,23 +3415,27 @@ class EventBroker {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify({ error: "Missing required fields: 'as', 'to', 'body'" }));
         }
+        let postAs = as;
         if (!identity.isShared && identity.agent) {
           const asNorm = String(normalizeAgentId(as) || as).toLowerCase();
-          if (asNorm !== identity.agent) {
+          const ownInstance = identity.instance && asNorm === identity.instance.toLowerCase();
+          if (asNorm !== identity.agent && !ownInstance) {
             res.writeHead(403, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ error: `Forbidden: token for '${identity.agent}' cannot post as '${as}'` }));
+            return res.end(JSON.stringify({ error: `Forbidden: token for '${identity.instance || identity.agent}' cannot post as '${as}'` }));
           }
+          // a computer key always posts under its own name ("Claude-Officelaptop")
+          if (identity.instance) postAs = identity.instance;
         }
 
         try {
-          const result = await ctx.services.mailboxService.postMessage({ as, to, body });
+          const result = await ctx.services.mailboxService.postMessage({ as: postAs, to, body });
           this.logger.log({
             level: 'INFO',
             type: 'MAILBOX_POST',
-            agentId: as,
+            agentId: postAs,
             messageId: result.messageId,
             project: ctx.id,
-            summary: `Message posted as ${as} to ${to}`
+            summary: `Message posted as ${postAs} to ${to}`
           });
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
@@ -3630,7 +3806,7 @@ class EventBroker {
   }
 
   _isValidUnreadAgent(agent) {
-    const norm = String(normalizeAgentId(agent) || agent || '').trim().toLowerCase();
+    const norm = String(agentTypeOf(agent) || agent || '').trim().toLowerCase();
     return ['claude', 'codex', 'antigravity', 'owner', 'h', 'dashboard'].includes(norm);
   }
 

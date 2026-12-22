@@ -7,7 +7,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
-const { parseMailboxMessages, isRecipientMatch, normalizeAgentId, isReplyTo } = require('../protocol/MessageProtocol');
+const { parseMailboxMessages, isRecipientMatch, normalizeAgentId, isReplyTo, agentTypeOf, isInstanceId, getPartyCode } = require('../protocol/MessageProtocol');
 const { postMessage: nodePost } = require('./MailboxWriter');
 const Ports = require('../config/Ports');
 const { resolvePowerShellExecutable, powerShellEnvironment } = require('../protocol/PowerShellExecutable');
@@ -54,7 +54,11 @@ class MailboxDomainService {
 
     try {
       const content = await fs.promises.readFile(this.mailboxPath, 'utf8');
-      return parseMailboxMessages(content, { format: this.headerFormat });
+      const messages = parseMailboxMessages(content, { format: this.headerFormat });
+      // seq: 1-based position in the file. Read positions are counted in seq (one unit for every reader); message
+      // numbers are per sender in the broker format (C-40 and X-3), so they cannot say what was read.
+      messages.forEach((m, i) => { m.seq = i + 1; });
+      return messages;
     } catch (err) {
       console.error(`[MailboxDomainService] Error reading mailbox: ${err.message}`);
       return [];
@@ -86,6 +90,8 @@ class MailboxDomainService {
       if (!isRecipientMatch(normId, msg.recipientRaw)) {
         return false;
       }
+      // A computer's own message to its type ("Claude-Laptop -> Claude") is for the other Claudes, not for itself
+      if (MailboxDomainService.isOwnMessage(normId, msg)) return false;
 
       // Check task status if stateStore provided
       if (stateStore) {
@@ -139,7 +145,14 @@ class MailboxDomainService {
     // Normalize party code for 'as'
     const validParties = ['C', 'X', 'A', 'H'];
     let partyCode = as.trim().toUpperCase();
-    if (!validParties.includes(partyCode)) {
+    // An agent on another computer ("Claude-Laptop") posts under its type's party code with its own name in the heading
+    const instanceSender = isInstanceId(normalizeAgentId(as)) ? normalizeAgentId(as) : null;
+    if (instanceSender) {
+      partyCode = getPartyCode(instanceSender);
+      if (this.postWriter === 'powershell') {
+        throw new Error('Posting from another computer needs the built-in mailbox writer (MAILSOCKET_POST_WRITER is set to powershell).');
+      }
+    } else if (!validParties.includes(partyCode)) {
       // normalizeAgentId returns canonical casing ('Claude'), so compare lowercased
       const norm = String(normalizeAgentId(as) || '').toLowerCase();
       if (norm === 'claude') partyCode = 'C';
@@ -153,7 +166,7 @@ class MailboxDomainService {
 
     if (this.postWriter !== 'powershell') {
       const posted = await nodePost({
-        mailboxPath: this.mailboxPath, as: partyCode, to, body,
+        mailboxPath: this.mailboxPath, as: partyCode, to, body, sender: instanceSender,
         format: this.headerFormat === 'tel' ? 'tel' : 'broker',
         status: status ? String(status).trim().toUpperCase() : 'OPEN',
         projectId: this.projectId || '', httpPort: this._httpPort()
@@ -272,10 +285,51 @@ class MailboxDomainService {
    * Returns messages addressed to agentId (or All) after their read cursor.
    * Advances the read cursor only when markRead === true.
    */
+  /** True when an agent on another computer wrote this message itself (it must not come back to it as work) */
+  static isOwnMessage(agentId, msg) {
+    const me = normalizeAgentId(agentId);
+    return Boolean(isInstanceId(me) && msg && msg.sender && normalizeAgentId(msg.sender) === me);
+  }
+
+  /** The state key of an agent's read position (file position, see getAllMessages "seq") */
+  static cursorKey(agentId) {
+    return `pos:${String(normalizeAgentId(agentId) || agentId || '').toLowerCase()}`;
+  }
+
+  /**
+   * An agent's read position in file positions, created on first use (Phase 3). A new computer ("Claude-Laptop") starts
+   * where its type ("Claude") is. Older installs stored message numbers or positions under the bare name; that value is
+   * converted so no unread message is skipped (at worst a few are shown again; claims stop double work).
+   * `messages` must be the WHOLE mailbox (getAllMessages), not a filtered list: positions count every message in the file.
+   */
+  readPosition(agentId, messages, stateStore = this.stateStore) {
+    if (!stateStore) return 0;
+    const key = MailboxDomainService.cursorKey(agentId);
+    if (stateStore.hasReadCursor(key)) return stateStore.getReadCursor(key) || 0;
+    const id = normalizeAgentId(agentId) || agentId;
+    const type = agentTypeOf(id);
+    let seed;
+    if (isInstanceId(id) && stateStore.hasReadCursor(MailboxDomainService.cursorKey(type))) {
+      // start where the type is, but never past a message written to this computer by name (the host's Claude reading
+      // the mailbox moves its position past those, because they are not for it)
+      const typePos = stateStore.getReadCursor(MailboxDomainService.cursorKey(type)) || 0;
+      const lower = String(id).toLowerCase();
+      const firstOwn = (messages || []).find(m => String(m.recipientRaw || '').toLowerCase().split(/[,/&]|\band\b/).map(t => t.trim()).includes(lower));
+      seed = firstOwn ? Math.min(typePos, firstOwn.seq - 1) : typePos;
+    } else {
+      const legacy = stateStore.getReadCursor(id) || stateStore.getReadCursor(type) || 0;
+      // first message to this agent whose number is above the old value: everything from there on stays unread
+      const first = (messages || []).find(m => Number(m.number || 0) > legacy && isRecipientMatch(id, m.recipientRaw));
+      const before = first ? first.seq - 1 : (messages || []).length;
+      seed = Math.min(legacy, before);
+    }
+    return stateStore.seedReadCursor(key, seed);
+  }
+
   async getUnreadSince(agentId, { markRead = false, limit = 50 } = {}) {
     if (!this.stateStore) throw new Error('StateStore is required for getUnreadSince');
-    const cursor = this.stateStore.getReadCursor(agentId);
     const messages = await this.getAllMessages();
+    const cursor = this.readPosition(agentId, messages);
     const max = Math.min(Math.max(1, Number(limit) || 50), 200);
 
     const unread = [];
@@ -283,7 +337,7 @@ class MailboxDomainService {
     for (let i = 0; i < messages.length; i++) {
       const pos = i + 1; // 1-based global position in file (works for both tel and broker formats)
       const m = messages[i];
-      if (pos > cursor && isRecipientMatch(agentId, m.recipientRaw)) {
+      if (pos > cursor && isRecipientMatch(agentId, m.recipientRaw) && !MailboxDomainService.isOwnMessage(agentId, m)) {
         unread.push(m);
         if (unread.length <= max) {
           maxPos = pos;
@@ -294,7 +348,7 @@ class MailboxDomainService {
 
     let newCursor = cursor;
     if (markRead && sliced.length > 0) {
-      newCursor = this.stateStore.setReadCursor(agentId, maxPos);
+      newCursor = this.stateStore.setReadCursor(MailboxDomainService.cursorKey(agentId), maxPos);
     }
 
     return {

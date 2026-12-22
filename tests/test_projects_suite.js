@@ -770,7 +770,8 @@ async function run() {
     // Unread with markRead advances cursor and persists to store2
     const u2 = await svc1.getUnreadSince('Antigravity', { markRead: true, limit: 100 });
     assert.strictEqual(u2.cursor, 100);
-    assert.strictEqual(store2.getReadCursor('Antigravity'), 100, 'second process sees updated cursor');
+    // Read positions live under "pos:<agent>" since Phase 3 (file positions, one unit for every reader)
+    assert.strictEqual(store2.getReadCursor('pos:antigravity'), 100, 'second process sees updated cursor');
 
     const u3 = await svc2.getUnreadSince('Antigravity', { markRead: false, limit: 200 });
     assert.strictEqual(u3.totalUnread, 150);

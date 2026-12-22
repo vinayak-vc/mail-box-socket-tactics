@@ -11,7 +11,7 @@ import {
   FileText,
   X
 } from 'lucide-react';
-import { MailboxMessage, SystemSnapshot } from '../types';
+import { MailboxMessage, SystemSnapshot, AgentKey } from '../types';
 import { client, getProject, onProjectChange } from '../api';
 import { Markdown, markdownToPlainText } from '../components/Markdown';
 
@@ -50,6 +50,15 @@ export const MailboxView: React.FC<MailboxViewProps> = ({ snapshot, onRefresh, f
   const [composeBody, setComposeBody] = useState('');
   const [isPosting, setIsPosting] = useState(false);
   const [postError, setPostError] = useState<string | null>(null);
+
+  // AI helpers on other computers, offered as "To" suggestions. Owner only; anyone else gets no extra hints.
+  const [computerKeys, setComputerKeys] = useState<AgentKey[]>([]);
+  useEffect(() => {
+    const load = () => client.listAgentKeys().then(r => setComputerKeys(r.keys)).catch(() => setComputerKeys([]));
+    load();
+    const off = client.subscribe((eventType) => { if (eventType === 'AGENT_KEYS_CHANGED') load(); });
+    return () => { off(); };
+  }, []);
 
   // Nothing from the previous project may stay open after a project switch
   useEffect(() => onProjectChange(() => {
@@ -391,7 +400,16 @@ export const MailboxView: React.FC<MailboxViewProps> = ({ snapshot, onRefresh, f
                     placeholder="e.g. Claude, Codex, Antigravity, All" 
                     value={composeTo}
                     onChange={(e) => setComposeTo(e.target.value)}
+                    list="compose-to-hints"
                   />
+                  {/* Suggestions: the bare type reaches whichever copy is free; a computer name reaches only that one */}
+                  <datalist id="compose-to-hints">
+                    {['Claude', 'Codex', 'Antigravity'].map(t => (
+                      <option key={t} value={t}>{computerKeys.some(k => k.agent.toLowerCase() === t.toLowerCase()) ? `Any ${t} (whichever is free)` : t}</option>
+                    ))}
+                    {computerKeys.map(k => <option key={k.id} value={k.id}>{k.agent} on {k.label}</option>)}
+                    <option value="All">All</option>
+                  </datalist>
                 </div>
               </div>
 

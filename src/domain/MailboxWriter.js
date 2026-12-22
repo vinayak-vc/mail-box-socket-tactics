@@ -16,6 +16,7 @@ const http = require('http');
 const path = require('path');
 const { withFileLockSync } = require('./FileLock');
 const Paths = require('../config/Paths');
+const { isInstanceId, getPartyCode } = require('../protocol/MessageProtocol');
 
 const PARTY_NAMES = { C: 'Claude', X: 'Codex', A: 'Antigravity', H: 'Owner' };
 const VALID_STATUSES = ['OPEN', 'ACK', 'IN_PROGRESS', 'DONE', 'BLOCKED', 'REVIEW', 'ACCEPTED', 'CHANGES_REQUESTED'];
@@ -30,6 +31,7 @@ function localStamp(date = new Date()) {
 function toPartyCodes(recipients) {
   return String(recipients).split(/\s*[,/&]\s*/).map((t) => t.trim()).filter(Boolean).map((t) => {
     const l = t.toLowerCase();
+    if (isInstanceId(t)) return t; // an agent on another computer ("Claude-Laptop") is addressed by its own name
     if (/^(c|claude.*)$/.test(l)) return 'C';
     if (/^(x|codex.*)$/.test(l)) return 'X';
     if (/^(a|ag|antigravity.*)$/.test(l)) return 'A';
@@ -40,10 +42,17 @@ function toPartyCodes(recipients) {
 
 /**
  * Appends one message. Synchronous and safe across processes.
+ * `sender` (optional): the name written in the heading for an agent on another computer ("Claude-Laptop"). It must
+ * belong to the party `as`; the message still takes the party's next number (C-n), so threading is unchanged.
  * @returns {{ id, party, sender, recipientRaw, timestamp, mailboxPath }}
  */
-function appendMessage({ mailboxPath, as, to, body, format = 'broker', status = 'OPEN', lockTimeoutMs = 15000 }) {
+function appendMessage({ mailboxPath, as, to, body, format = 'broker', status = 'OPEN', lockTimeoutMs = 15000, sender: senderName = null }) {
   if (!PARTY_NAMES[as]) throw new Error(`Invalid party '${as}': must be one of C, X, A, H`);
+  if (senderName != null) {
+    if (!/^[A-Za-z0-9-]{1,32}$/.test(String(senderName)) || getPartyCode(senderName) !== as) {
+      throw new Error(`Invalid sender '${senderName}' for party '${as}'`);
+    }
+  }
   if (!to || !String(to).trim()) throw new Error("Missing recipient ('to')");
   if (!mailboxPath) throw new Error('Missing mailboxPath');
   if (format !== 'broker' && format !== 'tel') throw new Error(`Invalid format '${format}'`);
@@ -69,14 +78,14 @@ function appendMessage({ mailboxPath, as, to, body, format = 'broker', status = 
     if (format === 'tel') {
       for (const m of existing.matchAll(/^##\s+\[MSG-(\d+)\]/gm)) max = Math.max(max, parseInt(m[1], 10));
       id = `MSG-${String(max + 1).padStart(3, '0')}`;
-      sender = as;
+      sender = senderName || as;
       recipient = toPartyCodes(to);
-      message = `\r\n## [${id}] ${as} -> ${recipient} | ${stamp} | ${st}\r\n${crlfBody}\r\n`;
+      message = `\r\n## [${id}] ${sender} -> ${recipient} | ${stamp} | ${st}\r\n${crlfBody}\r\n`;
     } else {
       const re = new RegExp(`^#{2,3} \\[?${as}-(\\d+)\\]?`, 'gm');
       for (const m of existing.matchAll(re)) max = Math.max(max, parseInt(m[1], 10));
       id = `${as}-${max + 1}`;
-      sender = PARTY_NAMES[as];
+      sender = senderName || PARTY_NAMES[as];
       recipient = String(to);
       message = `\r\n### [${id}] ${sender} -> ${recipient}, ${stamp}\r\n${crlfBody}\r\n`;
     }

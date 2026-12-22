@@ -13,6 +13,8 @@
  *      (written by the app when this computer joins a host, so agent configs never need to change)
  *
  * The key (token) for this agent: MAILBOX_TOKEN_<AGENT> env > remote.json "tokens"[agent] or "token" > MAILBOX_AUTH_TOKEN.
+ * Exception: a computer key ("msk_...", made with "Add a computer" on the host) in remote.json wins over the environment
+ * when the host address also comes from remote.json, so a stale environment key cannot hide this computer's identity.
  * Tokens are never printed.
  */
 
@@ -55,14 +57,20 @@ function argValue(argv, name) {
  */
 function resolveRemoteConfig({ argv = process.argv.slice(2), env = process.env, home } = {}) {
   const file = home ? readRemoteFile(home) : null;
-  const rawUrl = argValue(argv, '--remote') || env.MAILBOX_REMOTE_URL || (file && file.url) || '';
+  const argUrl = argValue(argv, '--remote') || env.MAILBOX_REMOTE_URL || '';
+  const rawUrl = argUrl || (file && file.url) || '';
   if (!String(rawUrl).trim()) return null;
 
   const agent = argValue(argv, '--agent') || env.MCP_AGENT_ID || (file && file.agent) || 'Claude';
-  const envKey = `MAILBOX_TOKEN_${String(agent).toUpperCase()}`;
-  const fileToken = file && ((file.tokens && typeof file.tokens === 'object' && file.tokens[agent]) || file.token);
-  const token = env[envKey] || fileToken || env.MAILBOX_AUTH_TOKEN || '';
-  const cfg = { url: '', agent, token: String(token || ''), project: env.MAILBOX_PROJECT || null };
+  const envKey = `MAILBOX_TOKEN_${String(agent).toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
+  const tokens = file && file.tokens && typeof file.tokens === 'object' ? file.tokens : {};
+  // keys are listed by agent type; match "claude" to "Claude" too
+  const tokenKey = Object.keys(tokens).find(k => k.toLowerCase() === String(agent).toLowerCase());
+  const fileToken = file && ((tokenKey && tokens[tokenKey]) || file.token);
+  const computerKey = !argUrl && typeof fileToken === 'string' && fileToken.startsWith('msk_') ? fileToken : null;
+  const token = computerKey || env[envKey] || fileToken || env.MAILBOX_AUTH_TOKEN || '';
+  const projectUuids = file && file.projectUuids && typeof file.projectUuids === 'object' ? { ...file.projectUuids } : {};
+  const cfg = { url: '', agent, token: String(token || ''), project: env.MAILBOX_PROJECT || null, projectUuids };
 
   let parsed;
   try {
@@ -199,6 +207,19 @@ class RemoteMcpServer {
     this.keepAliveMs = options.keepAliveMs || 60000;
     this._keepAlive = null;
     this._online = null; // unknown until the first answer
+    this._projectUuids = { ...(config.projectUuids || {}) }; // project id -> uuid this computer joined (from remote.json)
+    this._mismatched = new Map(); // project id -> its name, for projects the host replaced with a copy
+    this._defaultProject = null;
+  }
+
+  /** Compares the host's project ids with the ones this computer joined (a copy or re-created project gets a new id) */
+  _checkProjects(hello) {
+    this._defaultProject = hello.defaultProject || null;
+    this._mismatched.clear();
+    for (const p of hello.projects || []) {
+      const joined = this._projectUuids[p.id];
+      if (joined && p.uuid && joined !== p.uuid) this._mismatched.set(p.id, p.name || p.id);
+    }
   }
 
   _setOnline(online, detail) {
@@ -214,7 +235,10 @@ class RemoteMcpServer {
     if (!this.client) return { ok: false, error: this.config.error };
     try {
       const hello = await this.client.hello();
-      if (hello.agent) this.canonicalAgent = { ...this.canonicalAgent, id: hello.agent, displayName: hello.agent };
+      // the host decides who this is: the computer's own name ("Claude-Officelaptop") when it joined with a computer key
+      const me = hello.instance || hello.agent;
+      if (me) this.canonicalAgent = { ...this.canonicalAgent, id: me, displayName: me };
+      this._checkProjects(hello);
       this._setOnline(true);
       return hello;
     } catch (err) {
@@ -239,6 +263,11 @@ class RemoteMcpServer {
     const callArgs = { ...(args || {}) };
     // A pinned project on this computer (MAILBOX_PROJECT) is the default here too, like in local mode
     if (!callArgs.project && this.config.project) callArgs.project = this.config.project;
+    // Never work on a copy of the project this computer joined (checked every minute against the host)
+    const target = String(callArgs.project || this._defaultProject || '').toLowerCase();
+    if (target && this._mismatched.has(target)) {
+      throw new Error(`The project "${this._mismatched.get(target)}" on the host is not the one this computer joined (it was copied or re-created). Ask the owner for a new invite from the MailSocket app.`);
+    }
 
     try {
       if (name !== 'wait_for_message') {

@@ -19,7 +19,7 @@ if (!projectId) {
 
 const rootDir = require('../src/config/Paths').home();
 const merged = loadMergedConfig();
-const { projects } = normalizeProjects(merged, rootDir);
+const { projects } = normalizeProjects(merged, { root: rootDir });
 const def = projects.find(p => p.id === projectId);
 if (!def) {
   console.error(`Unknown project '${projectId}'`);

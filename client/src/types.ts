@@ -98,6 +98,52 @@ export interface ProjectSummary {
   watcherRunning: boolean;
   watcherError?: string | null;
   taskCounts: { pending: number; running: number; completed: number; deadLetters: number };
+  /** Stable project id that survives renames; shown only on the details line */
+  uuid?: string | null;
+  /** Set when this project was copied in from somewhere else (shows a small "copy" badge) */
+  importedAt?: string | null;
+}
+
+/** One AI helper on another computer (GET /api/agent-keys). `id` is the name messages go to, e.g. "Claude-Officelaptop". */
+export interface AgentKey {
+  id: string;
+  /** The AI helper type, e.g. "Claude" */
+  agent: string;
+  /** What the owner calls that computer, e.g. "Office laptop" */
+  label: string;
+  createdAt: string;
+  rotatedAt: string | null;
+  /** Seen in the last 2 minutes */
+  online: boolean;
+  lastSeenAt: string | null;
+}
+
+export interface AgentKeysResponse {
+  keys: AgentKey[];
+  problem: string | null;
+}
+
+/** Answer to "Add a computer". joinFile is the remote.json text, shown only once. */
+export interface AddComputerResponse {
+  ok: true;
+  computer: string;
+  keys: { id: string; agent: string }[];
+  joinFile: string;
+  hostAddressKnown: boolean;
+  /** helpers whose keys are in joinFile */
+  agents?: string[];
+  /** helpers already set up on that computer (their keys are not in joinFile) */
+  otherAgents?: string[];
+}
+
+/** Answer to "New key" for one computer key */
+export interface NewComputerKeyResponse {
+  ok: true;
+  id: string;
+  joinFile: string;
+  hostAddressKnown: boolean;
+  agents?: string[];
+  otherAgents?: string[];
 }
 
 export interface CreateProjectInput {

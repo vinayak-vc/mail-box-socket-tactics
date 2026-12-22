@@ -18,7 +18,8 @@ const { createDomainServices, createProjectServices } = require('../domain');
 const StateStore = require('../broker/StateStore');
 const AgentRegistry = require('../broker/AgentRegistry');
 const ActivityLogger = require('../broker/ActivityLogger');
-const { normalizeAgentId, EVENT_TYPES, extractReferences, isRecipientMatch } = require('../protocol/MessageProtocol');
+const { normalizeAgentId, EVENT_TYPES, extractReferences, isRecipientMatch, agentTypeOf, isInstanceId } = require('../protocol/MessageProtocol');
+const MailboxDomainService = require('../domain/MailboxDomainService');
 const { normalizeProjects, readConfigFile, findProjectByMailboxPath, LEGACY_PROJECT_ID } = require('../config/ProjectConfig');
 const { loadMergedConfig } = require('../config/ConfigLoader');
 const Ports = require('../config/Ports');
@@ -318,7 +319,7 @@ class McpServer {
   }
 
   _loadBrokerConfig(options = {}) {
-    const agentEnvKey = `MAILBOX_TOKEN_${String(this.agentId || '').toUpperCase()}`;
+    const agentEnvKey = `MAILBOX_TOKEN_${String(this.agentId || '').toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
     let token = options.authToken || process.env[agentEnvKey] || process.env.MAILBOX_AUTH_TOKEN;
     let wsPort = options.wsPort || (process.env.MAILBOX_WS_PORT ? parseInt(process.env.MAILBOX_WS_PORT, 10) : null);
     let host = options.host || '127.0.0.1';
@@ -539,6 +540,12 @@ class McpServer {
 
   _resolveIdentity(id) {
     const norm = normalizeAgentId(id);
+    // An agent on another computer ("Claude-Laptop") has its type's role and party code but its own name, so its
+    // inbox, read position and claims are its own (Phase 3)
+    if (isInstanceId(norm)) {
+      const typeEntry = this._resolveIdentity(agentTypeOf(norm));
+      return { ...typeEntry, id: norm, displayName: norm, type: typeEntry.id };
+    }
     let canonical = this.agentRegistry.get(norm);
     if (!canonical) {
       // Map party codes
@@ -1015,13 +1022,14 @@ class McpServer {
           // Claim the numbers atomically (file lock) so concurrent processes of the same agent never
           // receive the same message, and only advance the cursor over what is actually returned
           // (messages beyond `limit` stay unread for the next call).
-          const cursor = project.stateStore.getReadCursor(callerId) || 0;
+          // Read positions are file positions ("seq"): message numbers are per sender and cannot say what was read
+          const cursor = project.services.mailboxService.readPosition(callerId, await project.services.mailboxService.getAllMessages(), project.stateStore);
           const candidates = allMsgs
-            .filter(m => Number(m.number || 0) > cursor)
-            .sort((a, b) => Number(a.number || 0) - Number(b.number || 0))
+            .filter(m => Number(m.seq || 0) > cursor)
+            .sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0))
             .slice(0, limit);
-          const claimed = new Set(project.stateStore.claimUnreadNumbers(callerId, candidates.map(m => Number(m.number || 0))));
-          filtered = candidates.filter(m => claimed.has(Number(m.number || 0)));
+          const claimed = new Set(project.stateStore.claimUnreadNumbers(MailboxDomainService.cursorKey(callerId), candidates.map(m => Number(m.seq || 0))));
+          filtered = candidates.filter(m => claimed.has(Number(m.seq || 0)));
         }
         return {
           project: isMulti ? 'all' : project.id,
@@ -1041,7 +1049,7 @@ class McpServer {
         for (const m of allMessages) {
           const st = String(m.status || '').toUpperCase();
           if (st !== 'ACCEPTED' && st !== 'CHANGES_REQUESTED') continue;
-          if (!isRecipientMatch(m.recipientRaw, callerId)) continue;
+          if (!isRecipientMatch(callerId, m.recipientRaw)) continue;
           const firstLine = String(m.body || '').split(/\r?\n/)[0] || '';
           const subjMatch = firstLine.match(/\b(BT-\d+)\b/i);
           let targetCards = [];
@@ -1059,7 +1067,10 @@ class McpServer {
             });
           }
         }
-        const mine = allTasks.filter(t => String(normalizeAgentId(t.assignee || '') || t.assignee || '').toLowerCase() === callerNorm);
+        // An agent on another computer also sees cards assigned to its type ("Claude"): those are shared between computers
+        const typeNorm = isInstanceId(callerId) ? String(agentTypeOf(callerId)).toLowerCase() : null;
+        const assigneeOf = (t) => String(normalizeAgentId(t.assignee || '') || t.assignee || '').toLowerCase();
+        const mine = allTasks.filter(t => assigneeOf(t) === callerNorm || (typeNorm && assigneeOf(t) === typeNorm));
         const priorityRank = { high: 0, medium: 1, low: 2 };
         const cardNum = (id) => {
           const m = String(id || '').match(/(\d+)/);
@@ -1083,7 +1094,10 @@ class McpServer {
             title: t.title,
             priority: t.priority,
             latestVerdict: verdictByCard.get(String(t.id || '').toUpperCase()) || null,
-            nextAction: isReturned(t) ? 'fix returned review' : (t.column === 'in-progress' ? 'continue' : 'start')
+            nextAction: isReturned(t) ? 'fix returned review' : (t.column === 'in-progress' ? 'continue' : 'start'),
+            ...(typeNorm && assigneeOf(t) === typeNorm
+              ? { shared: true, note: `Every ${agentTypeOf(callerId)} can see this card. Set yourself (${callerId}) as assignee before starting.` }
+              : {})
           }));
         const waiting = mine
           .filter(t => t.column === 'review')
@@ -1150,7 +1164,7 @@ class McpServer {
         // Message numbers are per mailbox (C-5 exists in every project): one baseline PER PROJECT, never a shared maximum
         const baselines = new Map();
         for (const m of initialPending) {
-          baselines.set(m.project, Math.max(baselines.get(m.project) || 0, Number(m.number || 0)));
+          baselines.set(m.project, Math.max(baselines.get(m.project) || 0, Number(m.seq || 0)));
         }
         // A wait split into pieces (join mode: the host answers within 25 s) continues from where the previous piece
         // stopped, so a message that arrived between two pieces is still delivered (see RemoteMcpServer)
@@ -1161,17 +1175,17 @@ class McpServer {
           }
         }
         if (!isMulti && project && project.stateStore) {
-          baselines.set(project.id, Math.max(baselines.get(project.id) || 0, project.stateStore.getReadCursor(callerId) || 0));
+          baselines.set(project.id, Math.max(baselines.get(project.id) || 0, project.services.mailboxService.readPosition(callerId, await project.services.mailboxService.getAllMessages(), project.stateStore)));
         }
 
         while (Date.now() - startTime < timeoutMs) {
           const pending = await this._pendingFor(callerId, args.project);
-          const fresh = pending.filter(m => Number(m.number || 0) > (baselines.get(m.project) || 0));
+          const fresh = pending.filter(m => Number(m.seq || 0) > (baselines.get(m.project) || 0));
           if (fresh.length > 0) {
-            fresh.sort((a, b) => Number(a.number || 0) - Number(b.number || 0));
+            fresh.sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0));
             if (!isMulti && project && project.stateStore) {
               // Only the message handed back counts as read; the others stay unread for get_pending_messages.
-              project.stateStore.setReadCursor(callerId, Number(fresh[0].number || 0));
+              project.stateStore.setReadCursor(MailboxDomainService.cursorKey(callerId), Number(fresh[0].seq || 0));
             }
             return {
               timeout: false,
@@ -1231,7 +1245,7 @@ class McpServer {
       case 'send_message': {
         if (!args.to || !args.body) throw new Error("Arguments 'to' and 'body' are required");
         return await project.services.mailboxService.postMessage({
-          as: callerParty,
+          as: isInstanceId(callerId) ? callerId : callerParty,
           to: args.to,
           body: args.body,
           status: args.status || null

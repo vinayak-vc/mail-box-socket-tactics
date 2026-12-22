@@ -102,6 +102,10 @@ function normalizeProject(id, raw = {}, opts = {}) {
     boardPath: resolveFromRoot(raw.boardPath || defaultBoard, root),
     docsDir: raw.docsDir ? resolveFromRoot(raw.docsDir, root) : null,
     workingDir: raw.workingDir || null,
+    // Stable id of this project (Phase 3): an imported or re-created copy gets a new one, so a joined computer can tell
+    // the project it joined from a copy with the same name. Older installs keep theirs in "projectUuids".
+    uuid: raw.uuid || (opts.projectUuids && opts.projectUuids[id]) || null,
+    importedAt: raw.importedAt || null,
     legacy: Boolean(opts.legacy)
   };
 }
@@ -116,7 +120,7 @@ function normalizeProjects(config = {}, opts = {}) {
 
   if (config.projects && typeof config.projects === 'object' && Object.keys(config.projects).length > 0) {
     for (const [id, raw] of Object.entries(config.projects)) {
-      projects.push(normalizeProject(id, raw, { root }));
+      projects.push(normalizeProject(id, raw, { root, projectUuids: config.projectUuids }));
     }
   } else if (config.mailbox && (config.mailbox.path || config.mailbox.mailboxPath)) {
     const id = config.mailbox.projectId || LEGACY_PROJECT_ID;
@@ -126,7 +130,7 @@ function normalizeProjects(config = {}, opts = {}) {
       statePath: config.mailbox.statePath,
       boardPath: config.mailbox.boardPath,
       docsDir: config.mailbox.docsDir
-    }, { root, legacy: true }));
+    }, { root, legacy: true, projectUuids: config.projectUuids }));
   }
 
   const seen = new Set();

@@ -4,7 +4,7 @@
  * Shared by REST API, WebSocket event broker, and MCP server.
  */
 
-const { PROCESSING_STATUS, isRecipientMatch, normalizeAgentId } = require('../protocol/MessageProtocol');
+const { PROCESSING_STATUS, isRecipientMatch, normalizeAgentId, isInstanceId } = require('../protocol/MessageProtocol');
 
 /**
  * True when a claim owner belongs to the agent: the agent's name appears in the worker id as a WHOLE word
@@ -19,6 +19,18 @@ function ownedBy(claimOwner, normAgent) {
   if (o === a || o.startsWith(`${a}-`) || o.startsWith(`${a}_`)) return true;
   // ...or as a whole word inside it ("worker-claude-1")
   return o.split(/[^a-z0-9]+/).includes(a);
+}
+
+/**
+ * True when this agent holds the task's claim. Claims record the claiming agent ("claude", "claude-laptop"); claims made
+ * before that existed fall back to the worker-id test, so an upgrade keeps them working.
+ */
+function isHolder(task, agentId) {
+  if (!task) return false;
+  const me = String(normalizeAgentId(agentId) || agentId || '').toLowerCase();
+  if (!me) return false;
+  if (task.claimAgent) return task.claimAgent === me;
+  return ownedBy(task.claimOwner, me);
 }
 
 class TaskDomainService {
@@ -86,8 +98,13 @@ class TaskDomainService {
       throw new Error(`Unauthorized: Agent ${agentId} is not a designated recipient for task ${messageId} (${task.recipient})`);
     }
 
+    // A computer's own message to its type is for the OTHER agents of that type
+    if (isInstanceId(normAgent) && task.sender && normalizeAgentId(task.sender) === normAgent) {
+      throw new Error(`${messageId} was written by ${normAgent} itself; it is for the other agents it was sent to.`);
+    }
+
     const effectiveWorker = workerId || `${agentId}-${process.pid}-${Date.now()}`;
-    const claimed = this.stateStore.claimTask(messageId, effectiveWorker, leaseMs);
+    const claimed = this.stateStore.claimTask(messageId, effectiveWorker, leaseMs, normAgent);
 
     if (!claimed) {
       if (task.status === PROCESSING_STATUS.COMPLETED) {
@@ -122,8 +139,7 @@ class TaskDomainService {
       throw new Error(`Invalid status '${status}'. Must be one of: ${validStatuses.join(', ')}`);
     }
 
-    const normAgent = normalizeAgentId(agentId).toLowerCase();
-    if (task.claimOwner && !ownedBy(task.claimOwner, normAgent)) {
+    if (task.claimOwner && !isHolder(task, agentId)) {
       throw new Error(`Unauthorized: Task is claimed by ${task.claimOwner}`);
     }
 
@@ -147,8 +163,7 @@ class TaskDomainService {
     const task = await this._ensureTask(messageId);
     if (!task) throw new Error(`Task ${messageId} not found`);
 
-    const normAgent = normalizeAgentId(agentId).toLowerCase();
-    if (task.claimOwner && !ownedBy(task.claimOwner, normAgent)) {
+    if (task.claimOwner && !isHolder(task, agentId)) {
       throw new Error(`Unauthorized: Task completion must be recorded by the claiming agent (claimed by ${task.claimOwner})`);
     }
 
@@ -182,6 +197,10 @@ class TaskDomainService {
     const task = await this._ensureTask(messageId);
     if (!task) throw new Error(`Task ${messageId} not found`);
 
+    // Only the agent holding the claim may fail it (another computer's agent cannot drop someone else's work)
+    if (agentId && task.claimOwner && !isHolder(task, agentId)) {
+      throw new Error(`Unauthorized: Task is claimed by ${task.claimOwner}`);
+    }
     const errorMsg = typeof error === 'string' ? error : (error && error.message ? error.message : 'Unknown execution failure');
     const res = this.stateStore.markFailed(messageId, task.claimOwner || agentId, errorMsg, isPermanent);
     const newStatus = res.retry ? PROCESSING_STATUS.RETRYABLE_FAILED : PROCESSING_STATUS.DEAD_LETTER;
@@ -253,3 +272,4 @@ class TaskDomainService {
 
 module.exports = TaskDomainService;
 module.exports.ownedBy = ownedBy;
+module.exports.isHolder = isHolder;

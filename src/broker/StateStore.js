@@ -13,7 +13,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { PROCESSING_STATUS } = require('../protocol/MessageProtocol');
+const { PROCESSING_STATUS, normalizeAgentId, isInstanceId, agentTypeOf } = require('../protocol/MessageProtocol');
 const { withFileLockSync, writeJsonAtomicSync } = require('../domain/FileLock');
 
 class StateStore {
@@ -238,7 +238,7 @@ class StateStore {
    * Attempts to claim a task for a specific worker. Decided on the freshly read file inside the
    * lock, so of two processes racing for one message exactly one wins.
    */
-  claimTask(messageId, workerId, leaseMs = 120000) {
+  claimTask(messageId, workerId, leaseMs = 120000, agent = null) {
     return this._mutate(() => {
       const t = this._tasks.get(messageId);
       if (!t) return { __noWrite: true, value: false };
@@ -250,14 +250,20 @@ class StateStore {
       const now = Date.now();
       // Allow claim if: PENDING, RETRYABLE_FAILED, or lease genuinely expired
       const isLeaseExpired = t.claimOwner && t.leaseExpiresAt > 0 && now > t.leaseExpiresAt;
+      const agentNorm = agent ? String(normalizeAgentId(agent) || agent).toLowerCase() : null;
+      // Re-claiming with the same worker id is only for the agent that holds it: another Claude naming the
+      // laptop's worker id must not take the laptop's task over
+      const sameHolder = t.claimOwner === workerId && (!t.claimAgent || !agentNorm || t.claimAgent === agentNorm);
       const canClaim = t.status === PROCESSING_STATUS.PENDING ||
                        t.status === PROCESSING_STATUS.RETRYABLE_FAILED ||
                        isLeaseExpired ||
-                       t.claimOwner === workerId;
+                       sameHolder;
       if (!canClaim) return { __noWrite: true, value: false };
 
       t.status = PROCESSING_STATUS.CLAIMED;
       t.claimOwner = workerId;
+      // Which agent holds the claim ("claude", "claude-laptop"): worker ids alone cannot tell Claude from Claude-Laptop
+      t.claimAgent = agent ? String(normalizeAgentId(agent) || agent).toLowerCase() : null;
       t.leaseExpiresAt = now + leaseMs;
       t.lastAttemptAt = new Date().toISOString();
       t.attemptCount++;
@@ -319,6 +325,7 @@ class StateStore {
       t.completedAt = new Date().toISOString();
       t.resultEvidence = evidence;
       t.claimOwner = null;
+      t.claimAgent = null;
       t.leaseExpiresAt = 0;
       return true;
     });
@@ -334,6 +341,7 @@ class StateStore {
 
       t.lastError = error ? String(error) : 'Unknown failure';
       t.claimOwner = null;
+      t.claimAgent = null;
       t.leaseExpiresAt = 0;
 
       const canRetry = !isPermanentFailure && (t.attemptCount < t.maxAttempts);
@@ -397,6 +405,7 @@ class StateStore {
             });
           }
           t.claimOwner = null;
+          t.claimAgent = null;
           t.leaseExpiresAt = 0;
           reconciledCount++;
         }
@@ -405,11 +414,16 @@ class StateStore {
     });
   }
 
-  _ensureRecipientState(t, agentId) {
+  _ensureRecipientState(t, agentId, { exact = false } = {}) {
     if (!t.recipientStates || typeof t.recipientStates !== 'object') {
       t.recipientStates = {};
     }
-    const key = String(agentId);
+    let key = String(agentId);
+    // A message to "Claude" is handled by whichever Claude claims it: a reply or claim from another computer's Claude
+    // ("Claude-Laptop") counts for the "Claude" entry, so the message never looks stalled (Phase 3)
+    if (!exact && !t.recipientStates[key] && isInstanceId(key) && t.recipientStates[agentTypeOf(key)]) {
+      key = agentTypeOf(key);
+    }
     if (!t.recipientStates[key]) {
       t.recipientStates[key] = {
         deliveredAt: null,
@@ -426,7 +440,7 @@ class StateStore {
 
   recordDelivery(messageId, agentId, nowMs = Date.now()) {
     return this.updateTask(messageId, (t) => {
-      const rs = this._ensureRecipientState(t, agentId);
+      const rs = this._ensureRecipientState(t, agentId, { exact: true });
       if (!rs.deliveredAt) rs.deliveredAt = nowMs;
     });
   }
@@ -465,6 +479,23 @@ class StateStore {
     this._refreshIfChanged();
     const key = String(agentId || '').toLowerCase();
     return this._readCursors.get(key) || 0;
+  }
+
+  /** True when a read position is stored under this key (Phase 3: "pos:<agent>" keys are created on first use) */
+  hasReadCursor(agentId) {
+    this._refreshIfChanged();
+    return this._readCursors.has(String(agentId || '').toLowerCase());
+  }
+
+  /** Stores a starting read position only if none exists yet (atomic under the state lock). Returns the stored value. */
+  seedReadCursor(agentId, number) {
+    const key = String(agentId || '').toLowerCase();
+    const num = Math.max(0, Number(number) || 0);
+    return this._mutate(() => {
+      if (this._readCursors.has(key)) return { __noWrite: true, value: this._readCursors.get(key) || 0 };
+      this._readCursors.set(key, num);
+      return num;
+    });
   }
 
   setReadCursor(agentId, number) {

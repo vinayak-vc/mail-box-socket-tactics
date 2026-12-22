@@ -19,7 +19,7 @@ import {
   Archive,
   ArchiveRestore
 } from 'lucide-react';
-import { SystemSnapshot, BoardTask, BoardColumn, BoardPriority, BoardComment } from '../types';
+import { SystemSnapshot, BoardTask, BoardColumn, BoardPriority, BoardComment, AgentKey } from '../types';
 import { client, getProject, getActiveProjectId, onProjectChange } from '../api';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Markdown } from '../components/Markdown';
@@ -137,6 +137,15 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
   const [newAssignee, setNewAssignee] = useState('');
   const [newLabels, setNewLabels] = useState('');
   const [newCreatedBy, setNewCreatedBy] = useState('Lead');
+
+  // AI helpers on other computers, for the assignee picker. Owner only; anyone else just sees the plain list.
+  const [computerKeys, setComputerKeys] = useState<AgentKey[]>([]);
+  useEffect(() => {
+    const load = () => client.listAgentKeys().then(r => setComputerKeys(r.keys)).catch(() => setComputerKeys([]));
+    load();
+    const off = client.subscribe((eventType) => { if (eventType === 'AGENT_KEYS_CHANGED') load(); });
+    return () => { off(); };
+  }, []);
 
   const board = snapshot?.board;
   const tasks: BoardTask[] = board?.tasks || [];
@@ -1233,9 +1242,17 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
                   <div className="form-label">Assignee</div>
                   <select className="select-filter" value={newAssignee} onChange={(e) => setNewAssignee(e.target.value)} style={{ width: '100%' }}>
                     <option value="">Unassigned</option>
-                    {agents.map(a => (
-                      <option key={a.id} value={a.id}>{a.id}</option>
-                    ))}
+                    {agents.map(a => {
+                      // A type with joined computers: the bare name means "any of them", then one option per computer
+                      const remote = computerKeys.filter(k => k.agent.toLowerCase() === a.id.toLowerCase());
+                      if (remote.length === 0) return <option key={a.id} value={a.id}>{a.id}</option>;
+                      return (
+                        <React.Fragment key={a.id}>
+                          <option value={a.id}>Any {a.id} (whichever is free)</option>
+                          {remote.map(k => <option key={k.id} value={k.id}>{a.id} on {k.label}</option>)}
+                        </React.Fragment>
+                      );
+                    })}
                   </select>
                 </div>
                 <div>

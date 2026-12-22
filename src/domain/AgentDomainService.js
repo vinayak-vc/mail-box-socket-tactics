@@ -4,7 +4,7 @@
  * Shared by REST API, WebSocket event broker, and MCP server.
  */
 
-const { normalizeAgentId } = require('../protocol/MessageProtocol');
+const { normalizeAgentId, agentTypeOf } = require('../protocol/MessageProtocol');
 const PromptGenerator = require('../broker/PromptGenerator');
 
 class AgentDomainService {
@@ -64,7 +64,8 @@ class AgentDomainService {
   getAgent(id) {
     if (!this.agentRegistry || !id) return null;
     const norm = normalizeAgentId(id);
-    return this.agentRegistry.get(norm);
+    // an agent on another computer ("Claude-Laptop") shares its type's registry entry
+    return this.agentRegistry.get(norm) || this.agentRegistry.get(agentTypeOf(norm));
   }
 
   /**

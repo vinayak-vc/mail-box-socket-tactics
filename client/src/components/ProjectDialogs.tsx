@@ -330,7 +330,10 @@ export const ProjectsCard: React.FC<{ projects: ProjectSummary[]; onNewProject: 
         <div key={p.id} className="setup-file" style={{ justifyContent: 'space-between' }}>
           <div style={{ minWidth: 0 }}>
             <strong style={{ color: 'var(--text-primary)' }}>{p.name}</strong>{' '}
-            <span style={{ color: 'var(--text-muted)', fontSize: '11px' }}>({p.id}, {p.headerFormat}{p.isDefault ? ', default' : ''})</span>
+            {p.importedAt && (
+              <span className="status-pill status-idle" style={{ fontSize: '10px', marginRight: '4px' }} title="This project was copied in from somewhere else">copy</span>
+            )}
+            <span style={{ color: 'var(--text-muted)', fontSize: '11px' }}>({p.id}, {p.headerFormat}{p.isDefault ? ', default' : ''}{p.uuid ? `, ${p.uuid}` : ''})</span>
             <div><code style={{ overflowWrap: 'anywhere' }}>{p.mailboxPath}{p.exists ? '' : ' (missing)'}</code></div>
           </div>
           <button className="btn btn-secondary btn-sm" onClick={() => setPendingRemove(p)} title="Stop watching this project (files are kept)" aria-label={`Remove ${p.name}`}>
