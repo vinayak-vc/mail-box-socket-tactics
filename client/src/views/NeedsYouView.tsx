@@ -23,18 +23,20 @@ const ACTION_KINDS = new Set(['loop_suspected', 'mailbox_edited', 'app_unanswere
 
 interface NeedsYouViewProps {
   projectId: string;
+  /** Changes whenever the broker's Needs You count changes: reloads the open list (it used to go stale until a manual refresh) */
+  refreshKey?: number;
   onRefresh?: () => void;
 }
 
-export const NeedsYouView: React.FC<NeedsYouViewProps> = ({ projectId, onRefresh }) => {
+export const NeedsYouView: React.FC<NeedsYouViewProps> = ({ projectId, refreshKey, onRefresh }) => {
   const [items, setItems] = useState<NeedsYouItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [replyText, setReplyText] = useState<Record<string, string>>({});
   const [sending, setSending] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
 
-  const load = async () => {
-    setLoading(true);
+  const load = async (quiet = false) => {
+    if (!quiet) setLoading(true);
     try {
       const data = await client.fetchNeedsYou();
       setItems(data.items || []);
@@ -49,6 +51,13 @@ export const NeedsYouView: React.FC<NeedsYouViewProps> = ({ projectId, onRefresh
   useEffect(() => {
     load();
   }, [projectId]);
+
+  // The sidebar count moved: reload quietly (no spinner flash, drafts and typed replies stay)
+  const firstKey = React.useRef(true);
+  useEffect(() => {
+    if (firstKey.current) { firstKey.current = false; return; }
+    load(true);
+  }, [refreshKey]);
 
   const [acting, setActing] = useState<Record<string, boolean>>({});
   const actionKey = (item: NeedsYouItem) => `${item.kind}-${item.app || item.ids?.join(',') || `${item.agentA}-${item.agentB}`}`;
@@ -87,7 +96,7 @@ export const NeedsYouView: React.FC<NeedsYouViewProps> = ({ projectId, onRefresh
     <div style={{ padding: '12px', maxWidth: '720px', margin: '0 auto' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
         <h2 style={{ margin: 0, fontSize: '1.2rem' }}>Needs You ({items.length})</h2>
-        <button className="btn btn-secondary" onClick={load} disabled={loading}>
+        <button className="btn btn-secondary" onClick={() => load()} disabled={loading}>
           {loading ? 'Refreshing...' : 'Refresh'}
         </button>
       </div>

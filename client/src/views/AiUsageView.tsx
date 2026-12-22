@@ -8,6 +8,7 @@ import {
   Info
 } from 'lucide-react';
 import { SystemSnapshot, AgentQuota, UsageSummary } from '../types';
+import { formatDateTime } from '../format';
 
 interface AiUsageViewProps {
   snapshot: SystemSnapshot | null;
@@ -45,6 +46,20 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ snapshot, onRefresh })
     const remSec = sec % 60;
     return `${min}m ${remSec}s`;
   };
+
+  if (!snapshot) {
+    return (
+      <div className="panel" role="alert" style={{ padding: '24px', textAlign: 'center' }}>
+        <h2 style={{ marginTop: 0 }}>AI Usage &amp; Quota Monitor</h2>
+        <p style={{ opacity: 0.75, marginBottom: '12px' }}>
+          Usage data is not available: the dashboard has no snapshot from the broker yet (it may be offline or still loading).
+        </p>
+        <button className="btn btn-secondary" onClick={handleManualRefresh} disabled={refreshing}>
+          {refreshing ? 'Retrying...' : 'Retry'}
+        </button>
+      </div>
+    );
+  }
 
   if (!usage || usage.aggregated.totalTasks === 0) {
     return (
@@ -286,7 +301,7 @@ export const AiUsageView: React.FC<AiUsageViewProps> = ({ snapshot, onRefresh })
                     <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                       <span style={{ color: 'var(--text-muted)' }}>Last Active:</span>
                       <strong style={{ color: 'var(--text-secondary)' }}>
-                        {agentQuota.taskMetrics.lastActiveAt ? new Date(agentQuota.taskMetrics.lastActiveAt).toLocaleString() : 'Never'}
+                        {agentQuota.taskMetrics.lastActiveAt ? formatDateTime(agentQuota.taskMetrics.lastActiveAt) : 'Never'}
                       </strong>
                     </div>
                   </div>

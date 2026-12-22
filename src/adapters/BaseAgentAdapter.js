@@ -31,7 +31,8 @@ class BaseAgentAdapter {
     this.mutexName = options.mutexName || null; // Mailbox mutex, used only to tell the agent the exact post command
     this.workingDir = options.workingDir || process.cwd();
     this.reconnectIntervalMs = options.reconnectIntervalMs || 3000;
-    this.maxReconnectIntervalMs = options.maxReconnectIntervalMs || 30000;
+    this.maxReconnectIntervalMs = options.maxReconnectIntervalMs || 60000;
+    this.reconnectTimer = null;
     this.currentReconnectDelay = this.reconnectIntervalMs;
     this.leaseTimeoutMs = options.leaseTimeoutMs || 120000;
     this.leaseRenewalIntervalMs = options.leaseRenewalIntervalMs || 30000;
@@ -42,11 +43,20 @@ class BaseAgentAdapter {
     this.isStopping = false;
 
     // Local lock manager with unique worker ID
-    this.lockManager = new LockManager(this.agentId, options.lockDir);
+    this.lockManager = new LockManager(this.agentId, options.lockDir, this.projectId);
     this.workerId = this.lockManager.workerId;
 
     // Deduplication and active tracking
-    this.processedMessageIds = new Set(options.processedMessageIds || []);
+    // Ids are project-scoped (`<projectId>:<messageId>`): C-12 exists in every project's mailbox. Un-prefixed ids (old state
+    // files, options) are migrated: they belong to this adapter's configured project.
+    this.processedMessageIds = new Set();
+    for (const id of options.processedMessageIds || []) this.processedMessageIds.add(this._normalizeProcessedId(id));
+    // Acks that could not be sent (socket closed / not authenticated) wait here and are flushed after re-authentication
+    this.pendingAcks = [];
+    this.maxPendingAcks = options.maxPendingAcks || 500;
+    // Local cap on re-running a FAILED message (catch-up would otherwise re-run it on every reconnect, forever)
+    this.maxRetries = options.maxRetries !== undefined ? options.maxRetries : 3;
+    this.failureCounts = new Map();
     this.activeProcessing = new Set();
     this.activeRenewalTimers = new Map(); // messageId -> intervalTimer
     this.lastSeenNumber = options.initialSeenNumber || 0;
@@ -59,6 +69,17 @@ class BaseAgentAdapter {
     this.loadState();
   }
 
+  _normalizeProcessedId(id) {
+    const s = String(id);
+    if (!this.projectId || s.includes(':')) return s;
+    return `${this.projectId}:${s}`;
+  }
+
+  /** Key of a message in processedMessageIds / failureCounts. */
+  _pkey(messageId) {
+    return this.projectId ? `${this.projectId}:${messageId}` : String(messageId);
+  }
+
   /**
    * Loads the durable set of handled message IDs so a restart/reconnect never re-runs history
    */
@@ -66,7 +87,7 @@ class BaseAgentAdapter {
     if (!this.statePath || !fs.existsSync(this.statePath)) return;
     try {
       const data = JSON.parse(fs.readFileSync(this.statePath, 'utf8'));
-      for (const id of data.processedMessageIds || []) this.processedMessageIds.add(id);
+      for (const id of data.processedMessageIds || []) this.processedMessageIds.add(this._normalizeProcessedId(id));
       this.hasPersistedState = true;
     } catch (err) {
       console.warn(`[${this.agentId}Adapter] Could not read adapter state ${this.statePath}: ${err.message}`);
@@ -124,7 +145,7 @@ class BaseAgentAdapter {
       this.ws.on('open', () => {
         console.log(`[${this.agentId}Adapter] Connected to broker at ${this.brokerUrl} (Worker: ${this.workerId})`);
         this.isConnected = true;
-        this.currentReconnectDelay = this.reconnectIntervalMs;
+        // The backoff is reset only after a successful authentication (a broker that accepts sockets but rejects us must not be hammered)
 
         // Authenticate with workerId
         this.ws.send(JSON.stringify({
@@ -168,13 +189,14 @@ class BaseAgentAdapter {
    * Schedules reconnection with exponential backoff
    */
   scheduleReconnect() {
-    if (this.isStopping) return;
-    setTimeout(() => {
+    if (this.isStopping || this.reconnectTimer) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
       console.log(`[${this.agentId}Adapter] Attempting reconnect to ${this.brokerUrl}...`);
       this.connect();
     }, this.currentReconnectDelay);
 
-    this.currentReconnectDelay = Math.min(this.currentReconnectDelay * 1.5, this.maxReconnectIntervalMs);
+    this.currentReconnectDelay = Math.min(this.currentReconnectDelay * 2, this.maxReconnectIntervalMs);
   }
 
   /**
@@ -185,6 +207,7 @@ class BaseAgentAdapter {
       case EVENT_TYPES.AUTH_RESPONSE: {
         if (msg.success) {
           this.isAuthenticated = true;
+          this.currentReconnectDelay = this.reconnectIntervalMs;
           console.log(`[${this.agentId}Adapter] Authenticated successfully with broker.`);
 
           // Subscribe strictly to own channel
@@ -192,6 +215,9 @@ class BaseAgentAdapter {
             type: EVENT_TYPES.SUBSCRIBE,
             channels: [this.agentId]
           }));
+
+          // Acks produced while disconnected go out first
+          this.flushPendingAcks();
 
           // Run catch-up discovery from durable mailbox
           await this.performCatchup();
@@ -254,13 +280,13 @@ class BaseAgentAdapter {
     // Broadcast messages are not auto-run by headless CLIs unless explicitly enabled (token/usage burn)
     if (!this.dispatchBroadcast && this.isBroadcast(notify.recipientRaw)) {
       console.log(`[${this.agentId}Adapter] ${messageId} is a multi-recipient broadcast (${notify.recipientRaw}); not auto-dispatching.`);
-      this.processedMessageIds.add(messageId);
+      this.processedMessageIds.add(this._pkey(messageId));
       this.saveState();
       return;
     }
 
     // Check duplicate in-memory
-    if (this.processedMessageIds.has(messageId)) {
+    if (this.processedMessageIds.has(this._pkey(messageId))) {
       console.log(`[${this.agentId}Adapter] Message ${messageId} already completed. Ignoring duplicate.`);
       return;
     }
@@ -300,7 +326,8 @@ class BaseAgentAdapter {
       const result = await this.dispatchMessage(authoritativeMessage);
 
       // Processing complete
-      this.processedMessageIds.add(messageId);
+      this.processedMessageIds.add(this._pkey(messageId));
+      this.failureCounts.delete(this._pkey(messageId));
       this.saveState();
       if (authoritativeMessage.number > this.lastSeenNumber) {
         this.lastSeenNumber = authoritativeMessage.number;
@@ -313,6 +340,15 @@ class BaseAgentAdapter {
     } catch (err) {
       console.error(`[${this.agentId}Adapter] Processing error for ${messageId}: ${err.message}`);
       this.sendAck(messageId, PROCESSING_STATUS.FAILED, err.message);
+      const key = this._pkey(messageId);
+      const failures = (this.failureCounts.get(key) || 0) + 1;
+      this.failureCounts.set(key, failures);
+      if (failures >= this.maxRetries) {
+        // Give up locally: remembered as handled so catch-up / reconnects do not run it again (the broker still sees FAILED)
+        console.error(`[${this.agentId}Adapter] ${messageId} failed ${failures} times; not retrying it locally any more.`);
+        this.processedMessageIds.add(key);
+        this.saveState();
+      }
     } finally {
       this.stopLeaseRenewal(messageId);
       this.activeProcessing.delete(messageId);
@@ -377,14 +413,14 @@ class BaseAgentAdapter {
       // First ever run with durable state: treat existing history as already handled.
       // Otherwise every restart would re-run the whole mailbox through the headless CLI.
       if (this.statePath && !this.hasPersistedState) {
-        for (const msg of messages) this.processedMessageIds.add(msg.id);
+        for (const msg of messages) this.processedMessageIds.add(this._pkey(msg.id));
         this.saveState();
         console.log(`[${this.agentId}Adapter] Catch-up baseline: ${messages.length} existing messages marked handled.`);
         return;
       }
 
       for (const msg of messages) {
-        if (!this.processedMessageIds.has(msg.id) &&
+        if (!this.processedMessageIds.has(this._pkey(msg.id)) &&
             isRecipientMatch(this.agentId, msg.recipientRaw) &&
             msg.sender.toLowerCase() !== this.agentId.toLowerCase()) {
           console.log(`[${this.agentId}Adapter] Catch-up: discovered pending message ${msg.id}`);
@@ -410,22 +446,40 @@ class BaseAgentAdapter {
    * Sends acknowledgement to broker
    */
   sendAck(messageId, status, error = null, evidence = null) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      try {
-        this.ws.send(JSON.stringify({
-          type: EVENT_TYPES.MESSAGE_ACK,
-          messageId,
-          ...(this.projectId ? { project: this.projectId } : {}),
-          agentId: this.agentId,
-          workerId: this.workerId,
-          status,
-          error,
-          evidence,
-          timestamp: new Date().toISOString()
-        }));
-      } catch (err) {
-        console.error(`[${this.agentId}Adapter] Failed to send ACK: ${err.message}`);
-      }
+    const payload = {
+      type: EVENT_TYPES.MESSAGE_ACK,
+      messageId,
+      ...(this.projectId ? { project: this.projectId } : {}),
+      agentId: this.agentId,
+      workerId: this.workerId,
+      status,
+      error,
+      evidence,
+      timestamp: new Date().toISOString()
+    };
+    if (!this._trySendAck(payload)) {
+      // Not delivered (socket down): keep it, the broker would otherwise never learn the outcome and re-dispatch
+      this.pendingAcks.push(payload);
+      while (this.pendingAcks.length > this.maxPendingAcks) this.pendingAcks.shift();
+    }
+  }
+
+  _trySendAck(payload) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      this.ws.send(JSON.stringify(payload));
+      return true;
+    } catch (err) {
+      console.error(`[${this.agentId}Adapter] Failed to send ACK: ${err.message}`);
+      return false;
+    }
+  }
+
+  /** Sends acks queued while disconnected (called after re-authentication). Stops at the first failure and keeps the rest. */
+  flushPendingAcks() {
+    while (this.pendingAcks.length) {
+      if (!this._trySendAck(this.pendingAcks[0])) break;
+      this.pendingAcks.shift();
     }
   }
 
@@ -441,6 +495,7 @@ class BaseAgentAdapter {
    */
   stop() {
     this.isStopping = true;
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     for (const [msgId] of this.activeRenewalTimers.entries()) {
       this.stopLeaseRenewal(msgId);
     }

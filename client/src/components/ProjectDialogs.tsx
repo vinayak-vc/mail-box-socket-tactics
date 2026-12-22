@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, FolderPlus, FolderOpen, X, Plug, Trash2, Plus } from 'lucide-react';
+import { Check, Copy, FolderPlus, FolderOpen, Plug, Trash2, Plus } from 'lucide-react';
 import { client } from '../api';
+import { Modal } from './Modal';
+import { ConfirmDialog } from './ConfirmDialog';
 import { AgentSetupResponse, CreateProjectResponse, ProjectSummary, ProjectInspection } from '../types';
 
 /** Small "copy to clipboard" button that confirms for two seconds */
@@ -95,6 +97,23 @@ export const AgentSetupPanel: React.FC = () => {
   );
 };
 
+/** Docs folder taken from where the scanner actually found progress files / the mailbox (works with any separator or folder name) */
+function findDocsDir(found: ProjectInspection): string {
+  const candidates = [...(found.progress?.files || []), found.mailbox?.path || ''];
+  for (const f of candidates) {
+    const m = /^(.*?[\\/](?:documentation|docs))[\\/]/i.exec(f);
+    if (m) return m[1];
+  }
+  return '';
+}
+
+function friendlyInspectError(msg?: string): string {
+  const m = msg || '';
+  if (/ENOENT|not found|no such|does not exist|404/i.test(m)) return 'That folder was not found on the machine running MailSocket. Check the path and try again.';
+  if (/EACCES|EPERM|permission|denied|unreadable|not readable/i.test(m)) return 'That folder cannot be read (permission denied). Pick a folder this computer can open.';
+  return m || 'Could not inspect that folder.';
+}
+
 interface NewProjectModalProps {
   onClose: () => void;
   /** Called as soon as the project exists, so the dashboard can switch to it */
@@ -119,8 +138,21 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({ onClose, onCre
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<CreateProjectResponse | null>(null);
 
+  // Anything typed that would be lost by an accidental backdrop click
+  const dirty = !result && !!(name.trim() || folderPath.trim() || mailboxPath.trim() || docsDir.trim() || workingDir.trim() || statePath.trim() || boardPath.trim());
+
+  // Close first, then switch project, so the dialog never sits open over the project change
+  const closeDialog = () => {
+    onClose();
+    if (result) onCreated(result.project);
+  };
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (inspection && !inspection.mailbox) {
+      setError('No mailbox file was found in that folder, so it cannot be resumed. Clear the scan or pick another folder.');
+      return;
+    }
     if (!name.trim()) {
       setError('Give the project a name.');
       return;
@@ -138,8 +170,8 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({ onClose, onCre
         boardPath: boardPath.trim() || undefined,
         welcome: inspection ? false : welcome
       });
+      // The dashboard switches to the new project only once this dialog is closed (see closeDialog)
       setResult(res);
-      onCreated(res.project);
     } catch (err: any) {
       setError(err.message || 'Could not create the project.');
     } finally {
@@ -154,23 +186,19 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({ onClose, onCre
       setInspection(found);
       setName(found.suggestedName);
       setHeaderFormat(found.headerFormat as 'tel' | 'broker');
-      setMailboxPath(found.mailbox?.path || ''); setDocsDir(found.progress.files.find(f => /documentation|docs/i.test(f)) ? folder + '\\Documentation' : '');
+      setMailboxPath(found.mailbox?.path || ''); setDocsDir(findDocsDir(found));
       setWorkingDir(found.folder); setStatePath(found.progress.statePath || ''); setBoardPath(found.board?.path || '');
-    } catch (err: any) { setInspection(null); setError(err.message || 'Could not inspect that folder.'); }
+    } catch (err: any) { setInspection(null); setError(friendlyInspectError(err?.message)); }
     finally { setScanBusy(false); }
   };
 
   return (
-    <div className="modal-backdrop overlay-scroll" onClick={onClose}>
-      <div className="modal-dialog" style={{ maxWidth: '640px' }} onClick={(e) => e.stopPropagation()} role="dialog" aria-label="New project">
-        <div className="modal-header">
-          <h3 style={{ fontSize: '16px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <FolderPlus size={18} />
-            <span>{result ? 'Project ready' : firstRun ? 'Create your first project' : 'New project'}</span>
-          </h3>
-          <button className="btn btn-secondary btn-sm" onClick={onClose} aria-label="Close"><X size={16} /></button>
-        </div>
-
+    <Modal
+      title={<><FolderPlus size={18} /><span>{result ? 'Project ready' : firstRun ? 'Create your first project' : 'New project'}</span></>}
+      onClose={closeDialog}
+      maxWidth="640px"
+      dismissOnBackdrop={!dirty}
+    >
         {!result ? (
           <form onSubmit={submit}>
             <div className="modal-body">
@@ -190,12 +218,15 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({ onClose, onCre
               <div className="form-group" style={{ marginTop: '14px' }}>
                 <label className="form-label" htmlFor="np-folder">Resume an existing project</label>
                 <div style={{ display: 'flex', gap: '8px' }}>
-                  <input id="np-folder" className="form-input" value={folderPath} onChange={(e) => setFolderPath(e.target.value)} placeholder="Paste the copied project folder path" />
+                  <input id="np-folder" className="form-input" value={folderPath} onChange={(e) => { setFolderPath(e.target.value); setInspection(null); }} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); if (folderPath.trim() && !scanBusy) inspect(folderPath.trim()); } }} placeholder="Paste the copied project folder path" />
                   {window.mailSocket?.selectProjectFolder && <button type="button" className="btn btn-secondary" onClick={async () => { const p = await window.mailSocket?.selectProjectFolder?.(); if (p) inspect(p); }}><FolderOpen size={14} /> Browse</button>}
                   <button type="button" className="btn btn-secondary" disabled={scanBusy || !folderPath.trim()} onClick={() => inspect(folderPath.trim())}><FolderOpen size={14} /> {scanBusy ? 'Scanning...' : 'Scan'}</button>
                 </div>
                 {inspection && <div className="setup-note" style={{ marginTop: '8px' }}>
                   {inspection.mailbox ? `Mailbox found (${inspection.mailbox.messageCount ?? 'existing'} messages)` : 'No mailbox found'}; {inspection.board ? `kanban board found${inspection.board.taskCount == null ? '' : ` (${inspection.board.taskCount} tasks)`}` : 'no board found'}; {inspection.progress.files.length ? `${inspection.progress.files.length} progress file(s)` : 'no progress files'}. Existing files will be linked in place and never overwritten.
+                </div>}
+                {inspection && !inspection.mailbox && <div className="setup-note" role="alert" style={{ color: 'var(--color-warning)' }}>
+                  Resuming needs a mailbox file, and none was found in this folder. Pick a different folder, or clear the folder field and create a new project instead.
                 </div>}
               </div>
 
@@ -238,8 +269,8 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({ onClose, onCre
               </details>
             </div>
             <div className="modal-footer">
-              <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
-              <button type="submit" className="btn btn-primary" disabled={busy}>
+              <button type="button" className="btn btn-secondary" onClick={closeDialog}>Cancel</button>
+              <button type="submit" className="btn btn-primary" disabled={busy || (!!inspection && !inspection.mailbox)}>
                 <Plus size={14} />
                 <span>{busy ? 'Working...' : inspection ? 'Resume existing project' : 'Create project'}</span>
               </button>
@@ -249,7 +280,7 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({ onClose, onCre
           <>
             <div className="modal-body">
               <p style={{ fontSize: '13px', color: 'var(--text-secondary)', margin: '0 0 10px' }}>
-                <strong style={{ color: 'var(--text-primary)' }}>{result.project.name}</strong> is live and selected. Mailbox:{' '}
+                <strong style={{ color: 'var(--text-primary)' }}>{result.project.name}</strong> is live and will be selected when you press Done. Mailbox:{' '}
                 <code style={{ overflowWrap: 'anywhere' }}>{result.project.mailboxPath}</code>
               </p>
               <p className="setup-note" style={{ marginTop: 0 }}>
@@ -266,22 +297,22 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({ onClose, onCre
               <AgentSetupPanel />
             </div>
             <div className="modal-footer">
-              <button className="btn btn-primary" onClick={onClose}>Done</button>
+              <button className="btn btn-primary" onClick={closeDialog}>Done</button>
             </div>
           </>
         )}
-      </div>
-    </div>
+    </Modal>
   );
 };
 
 /** Settings card: every project with remove, plus "New project" */
 export const ProjectsCard: React.FC<{ projects: ProjectSummary[]; onNewProject: () => void; onChanged: () => void }> = ({ projects, onNewProject, onChanged }) => {
   const [error, setError] = useState<string | null>(null);
+  const [pendingRemove, setPendingRemove] = useState<ProjectSummary | null>(null);
   const real = projects.filter(p => !p.placeholder);
 
   const remove = async (p: ProjectSummary) => {
-    if (!confirm(`Remove "${p.name}" from MailSocket?\n\nIts mailbox, board and task files are kept on disk; it just stops being watched. You can add it again later.`)) return;
+    setPendingRemove(null);
     try {
       await client.deleteProject(p.id);
       setError(null);
@@ -302,11 +333,21 @@ export const ProjectsCard: React.FC<{ projects: ProjectSummary[]; onNewProject: 
             <span style={{ color: 'var(--text-muted)', fontSize: '11px' }}>({p.id}, {p.headerFormat}{p.isDefault ? ', default' : ''})</span>
             <div><code style={{ overflowWrap: 'anywhere' }}>{p.mailboxPath}{p.exists ? '' : ' (missing)'}</code></div>
           </div>
-          <button className="btn btn-secondary btn-sm" onClick={() => remove(p)} title="Stop watching this project (files are kept)" aria-label={`Remove ${p.name}`}>
+          <button className="btn btn-secondary btn-sm" onClick={() => setPendingRemove(p)} title="Stop watching this project (files are kept)" aria-label={`Remove ${p.name}`}>
             <Trash2 size={12} />
           </button>
         </div>
       ))}
+      {pendingRemove && (
+        <ConfirmDialog
+          title={`Remove "${pendingRemove.name}"?`}
+          message={<>Its mailbox, board and task files are kept on disk; it just stops being watched. You can add it again later.</>}
+          confirmLabel="Remove project"
+          danger
+          onConfirm={() => remove(pendingRemove)}
+          onCancel={() => setPendingRemove(null)}
+        />
+      )}
       <div style={{ marginTop: '10px' }}>
         <button className="btn btn-primary btn-sm" onClick={onNewProject}><Plus size={12} /><span>New project</span></button>
       </div>

@@ -28,7 +28,10 @@ class BoardDomainService {
       require('../config/Paths').dataPath('board.json');
     this.onEvent = options.onEvent || (() => {});
     this.logger = options.logger || null;
-    this.lockTimeoutMs = options.lockTimeoutMs || 10000;
+    // Tags every activity-log event with its project: untagged events count as global and would show in ALL projects' logs
+    this.projectId = options.projectId || null;
+    // Broker-side: the lock wait is a synchronous spin, so keep it short (a stuck holder must not freeze the broker for long)
+    this.lockTimeoutMs = options.lockTimeoutMs || 3000;
 
     // Last good copy read from disk; only a fallback if the file is briefly unreadable
     this._data = this._emptyBoard();
@@ -349,7 +352,7 @@ class BoardDomainService {
   _log(level, type, summary) {
     if (this.logger) {
       try {
-        this.logger.log({ level, type, summary });
+        this.logger.log({ level, type, summary, ...(this.projectId ? { project: this.projectId } : {}) });
       } catch (_) {}
     }
   }

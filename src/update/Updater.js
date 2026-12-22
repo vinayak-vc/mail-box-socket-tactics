@@ -39,6 +39,16 @@ async function readAll(stream, maxBytes) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+/** rm that survives Windows holding a just-destroyed write stream's file for a moment (EPERM / EBUSY). */
+async function rmRetry(file) {
+  for (let i = 0; ; i++) {
+    try { fs.rmSync(file, { force: true }); return; } catch (err) {
+      if (i >= 20 || !['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) throw err;
+      await new Promise(r => setTimeout(r, 50));
+    }
+  }
+}
+
 class Updater extends EventEmitter {
   /**
    * @param {{ appVersion: string, platform: 'windows'|'macos-arm64'|'macos-x64', config: {baseUrl:string, channel?:string, keys:Array},
@@ -107,18 +117,19 @@ class Updater extends EventEmitter {
 
   /** Downloads and verifies. Resolves with the installer path. On ANY failure or cancel nothing is left behind. */
   async download(manifest) {
+    // Busy guard: two downloads would write the same installer.part concurrently
+    if (this._abort) throw new Error('a download is already running');
     const dir = path.join(this.updatesDir(), manifest.version);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     try { fs.chmodSync(dir, 0o700); } catch (_) { /* windows */ }
     const final = path.join(dir, `installer${this.installerExt()}`);
     const part = `${final}.part`;
-    fs.rmSync(part, { force: true });
-    fs.rmSync(final, { force: true });
-
     const abort = { cancelled: false, req: null };
-    this._abort = abort;
-    const cleanup = () => { try { fs.rmSync(part, { force: true }); } catch (_) { /* gone */ } };
+    this._abort = abort; // set before the first await: the busy guard above sees it immediately
+    const cleanup = async () => { try { await rmRetry(part); } catch (_) { /* gone */ } };
     try {
+      await rmRetry(part);
+      await rmRetry(final);
       const res = await this.httpGet(manifest.installerUrl, { timeoutMs: 30000 });
       if (res.status !== 200) { res.body.resume && res.body.resume(); throw new Error(`download failed: HTTP ${res.status}`); }
       const hash = crypto.createHash('sha256');
@@ -147,7 +158,7 @@ class Updater extends EventEmitter {
       fs.renameSync(part, final);
       return final;
     } catch (err) {
-      cleanup();
+      await cleanup();
       throw err;
     } finally {
       this._abort = null;

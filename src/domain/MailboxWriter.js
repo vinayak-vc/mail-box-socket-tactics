@@ -55,6 +55,8 @@ function appendMessage({ mailboxPath, as, to, body, format = 'broker', status = 
   if (/^###\s*\[/m.test(text)) throw new Error('the body must not contain a "### [id]" heading line: the writer adds it');
   if (format === 'tel' && /^##\s*\[/m.test(text)) throw new Error('the body must not contain a "## [MSG-###]" heading line: the writer adds it');
 
+  // The mailbox lock is shared with the PowerShell writer's mutex semantics and is mostly taken from the per-agent
+  // MCP processes (not the broker event loop), so it keeps the longer 15s wait; broker-side callers may pass less.
   return withFileLockSync(mailboxPath, () => {
     let existing = '';
     try { existing = fs.readFileSync(mailboxPath, 'utf8'); } catch (err) { if (err.code !== 'ENOENT') throw err; }

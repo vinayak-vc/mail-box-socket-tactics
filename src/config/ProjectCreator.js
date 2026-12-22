@@ -17,7 +17,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { normalizeProject, PROJECT_ID_REGEX, resolveFromRoot } = require('./ProjectConfig');
+const { normalizeProject, findSharedPath, PROJECT_ID_REGEX, resolveFromRoot } = require('./ProjectConfig');
 const { updateLocalConfig, LOCAL_CONFIG_PATH } = require('./ConfigLoader');
 const Paths = require('./Paths');
 const { HEADER_FORMATS } = require('../protocol/MessageProtocol');
@@ -113,12 +113,21 @@ function buildAgentBrief(def, { agents = ['Claude', 'Codex', 'Antigravity'] } = 
  * Validates `input` and returns the raw local.json entry (not yet saved) plus the id.
  * input: { name, id?, headerFormat?, mailboxPath?, docsDir?, workingDir?, statePath?, boardPath? }
  */
-function prepareProject(input, { existingIds = [], root = Paths.home(), allowExternal = false } = {}) {
+/** True when data/projects/<id> exists and holds anything: leftovers of a deleted project */
+function hasLeftoverProjectData(id, root) {
+  try {
+    const dir = path.join(root, 'data', 'projects', id);
+    return fs.statSync(dir).isDirectory() && fs.readdirSync(dir).length > 0;
+  } catch (_) { return false; }
+}
+
+function prepareProject(input, { existingIds = [], existingDefs = [], root = Paths.home(), allowExternal = false } = {}) {
   const name = String(input.name || '').trim();
   if (!name || name.length > 80) throw new ProjectInputError('Project name is required (1-80 characters).');
   if (/[\r\n\0]/.test(name)) throw new ProjectInputError('Project name must be a single line.');
 
   const taken = new Set(existingIds);
+  const explicitFolders = Boolean(input.mailboxPath || input.statePath || input.boardPath);
   let id;
   if (input.id) {
     id = String(input.id).trim().toLowerCase();
@@ -126,8 +135,21 @@ function prepareProject(input, { existingIds = [], root = Paths.home(), allowExt
       throw new ProjectInputError(`Invalid project id '${id}': use 1-64 lowercase letters, digits, '-' or '_', starting with a letter or digit.`);
     }
     if (taken.has(id)) throw new ProjectInputError(`Project id '${id}' already exists.`, 409);
+    // A deleted project leaves its files behind: reusing the id would resurrect its old cards and tasks.
+    // Resuming on purpose goes through the explicit folder import (mailbox/state/board paths).
+    if (!explicitFolders && hasLeftoverProjectData(id, root)) {
+      throw new ProjectInputError(`Project id '${id}' has leftover data from a deleted project (data/projects/${id}). Choose another id, or move/delete that folder, or import it explicitly as a project folder.`, 409);
+    }
   } else {
-    id = uniqueProjectId(slugifyProjectId(name), taken);
+    const base = slugifyProjectId(name);
+    const avoid = new Set(taken);
+    if (!explicitFolders) {
+      for (let n = 1; n < 1000; n++) {
+        const cand = n === 1 ? base : `${base.slice(0, 60)}-${n}`;
+        if (hasLeftoverProjectData(cand, root)) avoid.add(cand);
+      }
+    }
+    id = uniqueProjectId(base, avoid);
   }
 
   const headerFormat = String(input.headerFormat || 'tel').toLowerCase();
@@ -170,6 +192,8 @@ function prepareProject(input, { existingIds = [], root = Paths.home(), allowExt
 
   // Make sure the result is a valid project definition before anything is written
   const def = normalizeProject(id, entry, { root });
+  const clash = findSharedPath(def, existingDefs);
+  if (clash) throw new ProjectInputError(clash, 409);
   return { id, entry, def };
 }
 
@@ -202,7 +226,11 @@ function createProject(input, options = {}) {
   updateLocalConfig((cfg) => {
     cfg.projects = cfg.projects && typeof cfg.projects === 'object' ? cfg.projects : {};
     const ids = new Set([...Object.keys(cfg.projects), ...(options.existingIds || [])]);
-    prepared = prepareProject(input, { ...options, existingIds: ids, root });
+    const existingDefs = [...(options.existingDefs || [])];
+    for (const [pid, raw] of Object.entries(cfg.projects)) {
+      try { existingDefs.push(normalizeProject(pid, raw, { root })); } catch (_) { /* invalid entry: ignore here */ }
+    }
+    prepared = prepareProject(input, { ...options, existingIds: ids, existingDefs, root });
     cfg.projects[prepared.id] = prepared.entry;
     if (!cfg.defaultProject && (options.existingIds || []).length === 0) {
       cfg.defaultProject = prepared.id;

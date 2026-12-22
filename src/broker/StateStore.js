@@ -22,6 +22,8 @@ class StateStore {
     this.maxRetries = options.maxRetries !== undefined ? options.maxRetries : 3;
     this.projectId = options.projectId || null; // Project these tasks belong to; tagged onto every record
     this.lockTimeoutMs = options.lockTimeoutMs || 10000;
+    // Finished tasks are history: keep only the newest N so the file (rewritten under the lock on every change) stays small
+    this.maxCompletedTasks = Number.isFinite(options.maxCompletedTasks) && options.maxCompletedTasks >= 0 ? options.maxCompletedTasks : 2000;
     this._tasks = new Map(); // messageId -> TaskState (copy of the file; use the `tasks` getter)
     this._deadLetters = new Map(); // messageId -> DeadLetterRecord
     this._readCursors = new Map(); // normalizedAgentId -> lastReadNumber
@@ -125,7 +127,22 @@ class StateStore {
     }
   }
 
+  /** Drops the oldest COMPLETED tasks beyond maxCompletedTasks. Pending/running/claimed/failed/dead-letter are never touched. */
+  _pruneCompleted() {
+    const completed = [];
+    for (const [id, t] of this._tasks) {
+      if (t && t.status === PROCESSING_STATUS.COMPLETED && !this._deadLetters.has(id)) completed.push([id, t]);
+    }
+    const excess = completed.length - this.maxCompletedTasks;
+    if (excess <= 0) return 0;
+    const stamp = (t) => Date.parse(t.completedAt || t.firstSeenAt || '') || 0;
+    completed.sort((a, b) => stamp(a[1]) - stamp(b[1]));
+    for (let i = 0; i < excess; i++) this._tasks.delete(completed[i][0]);
+    return excess;
+  }
+
   _writeDisk() {
+    this._pruneCompleted();
     writeJsonAtomicSync(this.statePath, {
       version: 1,
       lastUpdated: new Date().toISOString(),

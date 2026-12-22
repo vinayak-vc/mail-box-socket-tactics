@@ -5,6 +5,7 @@
  * itself in node mode (ELECTRON_RUN_AS_NODE=1); in tests it is plain node.
  */
 const { fork } = require('child_process');
+const fs = require('fs');
 const EventEmitter = require('events');
 const http = require('http');
 const net = require('net');
@@ -52,6 +53,8 @@ class BrokerProcess extends EventEmitter {
     this.preferredWsPort = o.wsPort;
     this.stopTimeoutMs = o.stopTimeoutMs || 8000;
     this.authToken = o.authToken || '';
+    // Optional: every line the broker prints is also appended here (the in-memory tail is lost when the app exits)
+    this.logPath = o.logPath || null;
     this.child = null;
     this.logTail = [];
     this.exited = null;
@@ -70,7 +73,18 @@ class BrokerProcess extends EventEmitter {
   }
 
   /** Starts the broker and resolves when it reports ready (IPC) and answers /health. Rejects if it exits first. */
-  start({ readyTimeoutMs = 30000 } = {}) {
+  start(opts = {}) {
+    // A second call while the first is still waiting for 'ready' (double-clicked tray item) joins it: returning early would
+    // let the caller read the PREFERRED ports before the broker reported the real ones.
+    if (this._starting) return this._starting;
+    const p = this._start(opts);
+    this._starting = p;
+    const clear = () => { if (this._starting === p) this._starting = null; };
+    p.then(clear, clear);
+    return p;
+  }
+
+  _start({ readyTimeoutMs = 30000 } = {}) {
     if (this.running) return Promise.resolve();
     this.exited = null;
     this.logTail = [];
@@ -82,15 +96,24 @@ class BrokerProcess extends EventEmitter {
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       windowsHide: true
     });
+    this._rotateLog();
     const keep = (d) => {
-      for (const l of String(d).split(/\r?\n/)) if (l) { this.logTail.push(l); if (this.logTail.length > 60) this.logTail.shift(); }
+      const lines = String(d).split(/\r?\n/).filter(Boolean);
+      for (const l of lines) { this.logTail.push(l); if (this.logTail.length > 60) this.logTail.shift(); }
+      if (this.logPath && lines.length) {
+        try { fs.appendFileSync(this.logPath, lines.map((l) => `${new Date().toISOString()} ${l}`).join('\n') + '\n'); } catch (_) { /* a full disk must not stop the broker */ }
+      }
     };
     this.child.stdout.on('data', keep);
     this.child.stderr.on('data', keep);
     this.child.on('exit', (code, signal) => { this.exited = { code, signal }; this.emit('exit', this.exited); });
 
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => done(new Error(`broker did not become ready within ${readyTimeoutMs} ms`)), readyTimeoutMs);
+      const timer = setTimeout(() => {
+        // Never leave a half-started broker behind: it would keep the pid file and the ports
+        try { this.child.kill(); } catch (_) { /* gone */ }
+        done(new Error(`broker did not become ready within ${readyTimeoutMs} ms. ${this.failureSummary()}`));
+      }, readyTimeoutMs);
       const done = (err) => {
         clearTimeout(timer);
         this.child.removeListener('message', onMsg);
@@ -103,10 +126,29 @@ class BrokerProcess extends EventEmitter {
         if (Number.isInteger(m.wsPort)) this.wsPort = m.wsPort;
         done();
       };
-      const onExit = (code) => done(new Error(`broker exited during start (code ${code}). ${this.logTail.slice(-5).join(' | ')}`));
+      const onExit = (code) => done(new Error(`broker exited during start (code ${code}). ${this.failureSummary()}`));
       this.child.on('message', onMsg);
       this.child.on('exit', onExit);
     });
+  }
+
+  /**
+   * The reason a failed start gave, for an error dialog: the last non-stack lines of the broker's output. The raw tail ends
+   * in "at ..." stack frames, which hide the actual message (the old dialog showed only those).
+   */
+  failureSummary(maxLines = 3) {
+    const lines = this.logTail.filter((l) => !/^\s+at\s/.test(l));
+    return lines.slice(-maxLines).join(' | ');
+  }
+
+  /** Keeps one previous log (broker.log.1) so the file cannot grow forever. */
+  _rotateLog() {
+    if (!this.logPath) return;
+    try {
+      fs.mkdirSync(path.dirname(this.logPath), { recursive: true });
+      if (fs.existsSync(this.logPath) && fs.statSync(this.logPath).size > 2 * 1024 * 1024) fs.renameSync(this.logPath, this.logPath + '.1');
+      fs.appendFileSync(this.logPath, `${new Date().toISOString()} --- broker start ---\n`);
+    } catch (_) { /* logging is best effort */ }
   }
 
   /** Clean stop: ask the child to shut down (watchers stopped, state saved), kill only after the timeout. */

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   ListTodo, 
   RotateCw, 
@@ -13,7 +13,8 @@ import {
   X
 } from 'lucide-react';
 import { Task, SystemSnapshot } from '../types';
-import { client } from '../api';
+import { client, onProjectChange } from '../api';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 
 interface TaskQueueViewProps {
   snapshot: SystemSnapshot | null;
@@ -24,7 +25,13 @@ export const TaskQueueView: React.FC<TaskQueueViewProps> = ({ snapshot, onRefres
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [agentFilter, setAgentFilter] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState<string>('');
-  const [selectedTask, setSelectedTask] = useState<Task | null>(null);
+  // Only the id is stored; the drawer shows the live task from the snapshot, never a stale copy
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedTask: Task | null = selectedId ? ((snapshot?.tasks?.all || []).find(t => t.messageId === selectedId) || null) : null;
+  const setSelectedTask = (t: Task | null) => setSelectedId(t ? t.messageId : null);
+  const [errorText, setErrorText] = useState<string | null>(null);
+  const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
+  useEffect(() => onProjectChange(() => { setSelectedId(null); setErrorText(null); setConfirmCancelId(null); }), []);
   const [copied, setCopied] = useState(false);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
 
@@ -55,20 +62,20 @@ export const TaskQueueView: React.FC<TaskQueueViewProps> = ({ snapshot, onRefres
       await client.retryTask(taskId);
       onRefresh();
     } catch (err: any) {
-      alert(`Retry error: ${err.message}`);
+      setErrorText(`Retry failed for ${taskId}: ${err.message}`);
     } finally {
       setActionLoading(null);
     }
   };
 
   const handleCancel = async (taskId: string) => {
-    if (!confirm(`Are you sure you want to cancel task ${taskId}?`)) return;
+    setConfirmCancelId(null);
     setActionLoading(taskId);
     try {
       await client.cancelTask(taskId);
       onRefresh();
     } catch (err: any) {
-      alert(`Cancel error: ${err.message}`);
+      setErrorText(`Cancel failed for ${taskId}: ${err.message}`);
     } finally {
       setActionLoading(null);
     }
@@ -126,6 +133,16 @@ export const TaskQueueView: React.FC<TaskQueueViewProps> = ({ snapshot, onRefres
           </p>
         </div>
       </div>
+
+      {errorText && (
+        <div role="alert" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', padding: '8px 14px', marginBottom: '12px', borderRadius: 'var(--radius-md)', border: '1px solid var(--color-danger)', background: 'var(--color-danger-bg)', color: 'var(--color-danger)', fontSize: '12px', overflowWrap: 'anywhere' }}>
+          <span>{errorText}</span>
+          <span style={{ display: 'flex', gap: '6px' }}>
+            <button className="btn btn-secondary btn-sm" onClick={() => { setErrorText(null); onRefresh(); }}>Retry</button>
+            <button className="btn btn-secondary btn-sm" onClick={() => setErrorText(null)} aria-label="Dismiss"><X size={12} /></button>
+          </span>
+        </div>
+      )}
 
       {/* Filter Bar */}
       <div className="filter-bar">
@@ -220,7 +237,7 @@ export const TaskQueueView: React.FC<TaskQueueViewProps> = ({ snapshot, onRefres
                       {(t.status === 'PENDING' || t.status === 'CLAIMED') && (
                         <button 
                           className="btn btn-danger btn-sm"
-                          onClick={() => handleCancel(t.messageId)}
+                          onClick={() => setConfirmCancelId(t.messageId)}
                           disabled={actionLoading === t.messageId}
                           title="Cancel Task"
                         >
@@ -236,6 +253,17 @@ export const TaskQueueView: React.FC<TaskQueueViewProps> = ({ snapshot, onRefres
           </tbody>
         </table>
       </div>
+
+      {confirmCancelId && (
+        <ConfirmDialog
+          title="Cancel task"
+          message={`Are you sure you want to cancel task ${confirmCancelId}?`}
+          confirmLabel="Cancel task"
+          danger
+          onConfirm={() => handleCancel(confirmCancelId)}
+          onCancel={() => setConfirmCancelId(null)}
+        />
+      )}
 
       {/* Task Lifecycle Detail Drawer */}
       {selectedTask && (
@@ -291,7 +319,7 @@ export const TaskQueueView: React.FC<TaskQueueViewProps> = ({ snapshot, onRefres
             {selectedTask.lastError && (
               <div>
                 <div className="form-label" style={{ color: 'var(--color-danger)' }}>Error Diagnostics</div>
-                <div style={{ background: 'var(--color-danger-bg)', padding: '10px', borderRadius: '6px', color: 'var(--color-danger)', fontSize: '12px' }}>
+                <div style={{ background: 'var(--color-danger-bg)', padding: '10px', borderRadius: '6px', color: 'var(--color-danger)', fontSize: '12px', overflowWrap: 'anywhere' }}>
                   {selectedTask.lastError}
                 </div>
               </div>

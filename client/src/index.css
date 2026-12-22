@@ -9,7 +9,7 @@
   
   --text-primary: #f8fafc;
   --text-secondary: #94a3b8;
-  --text-muted: #64748b;
+  --text-muted: #8b9bb4;
   
   --accent-primary: #38bdf8;
   --accent-primary-hover: #0284c7;
@@ -982,3 +982,31 @@ button.pv-chip { cursor: pointer; }
 .empty-state { max-width: 560px; margin: 8vh auto; text-align: center; padding: 28px 20px; }
 .empty-state h2 { font-size: 20px; color: var(--text-primary); margin-bottom: 8px; }
 .empty-state p { font-size: 13px; color: var(--text-secondary); line-height: 1.6; margin-bottom: 18px; }
+
+/* ===== Accessibility ===== */
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible,
+summary:focus-visible, [tabindex]:focus-visible, .nav-item:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+.modal-dialog:focus { outline: none; }
+
+.stale-marker { color: var(--color-warning); font-weight: 600; }
+.alert-banner {
+  padding: 10px 24px; background: var(--color-warning-bg); color: var(--color-warning); font-size: 13px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  border-bottom: 1px solid rgba(245, 158, 11, 0.3);
+}
+.two-col-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; }
+
+/* Bottom tab bar on phones: eight tabs scroll sideways instead of being crushed */
+@media (max-width: 768px) {
+  .sidebar-nav { overflow-x: auto !important; overflow-y: hidden; justify-content: flex-start !important; scrollbar-width: thin; scroll-snap-type: x proximity; }
+  .nav-item { flex: 0 0 auto !important; min-width: 64px !important; padding: 6px 8px !important; font-size: 10.5px !important; scroll-snap-align: start; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}

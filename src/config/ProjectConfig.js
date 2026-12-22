@@ -93,7 +93,9 @@ function normalizeProject(id, raw = {}, opts = {}) {
     configuredMailboxPath: configuredPath,
     fallbackPath: fallbackPath ? resolveFromRoot(fallbackPath, root) : null,
     usingFallback,
-    mutexName: mb.mutexName || raw.mutexName || DEFAULT_MUTEX_NAME,
+    // Legacy single-mailbox installs keep the old shared default (existing PowerShell scripts use it);
+    // every other project gets its own mutex so unrelated projects never serialize on one lock.
+    mutexName: mb.mutexName || raw.mutexName || (opts.legacy ? DEFAULT_MUTEX_NAME : `Global\\MailSocket-${id}`),
     headerFormat,
     pollFallbackMs: mb.pollFallbackMs || raw.pollFallbackMs || undefined,
     statePath: resolveFromRoot(raw.statePath || defaultState, root),
@@ -133,12 +135,43 @@ function normalizeProjects(config = {}, opts = {}) {
     seen.add(p.id);
   }
 
+  assertNoSharedPaths(projects);
+
   let defaultProject = config.defaultProject || (projects[0] ? projects[0].id : null);
   if (defaultProject && projects.length > 0 && !seen.has(defaultProject)) {
     throw new Error(`defaultProject '${defaultProject}' is not defined in "projects" (known: ${[...seen].join(', ')}).`);
   }
 
   return { defaultProject, projects };
+}
+
+/**
+ * Two projects must never share a mailbox, state file or board file: their cards and tasks would bleed
+ * into each other. Returns a description of the first clash between `def` and `others`, or null.
+ */
+function findSharedPath(def, others) {
+  const fields = [
+    ['mailbox', (p) => [p.mailboxPath, p.configuredMailboxPath]],
+    ['state file', (p) => [p.statePath]],
+    ['board file', (p) => [p.boardPath]]
+  ];
+  for (const other of others) {
+    if (!other || other.id === def.id) continue;
+    for (const [label, get] of fields) {
+      const mine = get(def).map(pathKey).filter(Boolean);
+      const theirs = new Set(get(other).map(pathKey).filter(Boolean));
+      const hit = mine.find(k => theirs.has(k));
+      if (hit) return `Projects '${def.id}' and '${other.id}' share the same ${label} (${hit}). Each project needs its own.`;
+    }
+  }
+  return null;
+}
+
+function assertNoSharedPaths(projects) {
+  for (let i = 1; i < projects.length; i++) {
+    const clash = findSharedPath(projects[i], projects.slice(0, i));
+    if (clash) throw new Error(clash);
+  }
 }
 
 /** Reads and parses a JSON config file; returns {} when missing. Throws on invalid JSON. */
@@ -164,6 +197,7 @@ module.exports = {
   normalizeProjects,
   readConfigFile,
   findProjectByMailboxPath,
+  findSharedPath,
   pathKey,
   resolveFromRoot,
   validateProjectId

@@ -32,7 +32,22 @@ export function getProject(): string {
   return currentProject;
 }
 
+// Real id of the project the last snapshot described (set by fetchSnapshot or setResolvedProject).
+// When no project is explicitly selected the broker serves its default one; this is that id.
+let resolvedProject = '';
+export function setResolvedProject(id: string): void { resolvedProject = id || ''; }
+/** Stable id of the project in use: explicit selection, else the resolved default, else 'default' */
+export function getActiveProjectId(): string { return currentProject || resolvedProject || 'default'; }
+
+// One-shot notice when a remembered project vanished and the client fell back to the default
+const fallbackListeners: Set<(removedProjectId: string) => void> = new Set();
+export function onProjectFallback(cb: (removedProjectId: string) => void): () => void {
+  fallbackListeners.add(cb);
+  return () => { fallbackListeners.delete(cb); };
+}
+
 export function setProject(projectId: string): void {
+  if ((projectId || '') !== currentProject) resolvedProject = '';
   currentProject = projectId || '';
   try {
     if (currentProject) localStorage.setItem(PROJECT_STORAGE_KEY, currentProject);
@@ -47,10 +62,12 @@ export function onProjectChange(cb: (projectId: string) => void): () => void {
 }
 
 /** Builds a broker URL scoped to the selected project */
-function apiUrl(pathAndQuery: string): string {
-  if (!currentProject) return `${API_BASE}${pathAndQuery}`;
+function apiUrl(pathAndQuery: string, project?: string): string {
+  // An explicit project (captured before an await) wins over whatever is selected now
+  const target = project !== undefined ? project : currentProject;
+  if (!target) return `${API_BASE}${pathAndQuery}`;
   const sep = pathAndQuery.includes('?') ? '&' : '?';
-  return `${API_BASE}${pathAndQuery}${sep}project=${encodeURIComponent(currentProject)}`;
+  return `${API_BASE}${pathAndQuery}${sep}project=${encodeURIComponent(target)}`;
 }
 
 export function getAuthToken(): string {
@@ -198,7 +215,9 @@ class ControlCenterClient {
 
           if (msg.type === 'DASHBOARD_EVENT') {
             const evProject = msg.data && msg.data.project;
-            if (evProject && currentProject && evProject !== currentProject) return;
+            // Ignore other projects' events, also when the default project is shown without an explicit selection
+            const known = [currentProject, resolvedProject].filter(Boolean);
+            if (evProject && known.length > 0 && !known.includes(evProject)) return;
             this.listeners.forEach(cb => cb(msg.eventType, msg.data));
           }
         } catch (_) {}
@@ -219,6 +238,7 @@ class ControlCenterClient {
   }
 
   public async fetchSnapshot(): Promise<SystemSnapshot> {
+    const requestedProject = currentProject;
     const res = await fetch(apiUrl(`/api/snapshot`), {
       headers: { 'Authorization': `Bearer ${getAuthToken()}` }
     });
@@ -227,13 +247,20 @@ class ControlCenterClient {
         localStorage.removeItem('mst_auth_token');
       }
       if (res.status === 404 && currentProject) {
-        // Remembered project was removed from config: fall back to the broker default
-        setProject('');
-        return this.fetchSnapshot();
+        // Only an "Unknown project" answer means the remembered project was removed from config
+        const body = await res.text().catch(() => '');
+        if (/unknown project/i.test(body)) {
+          const removed = currentProject;
+          setProject('');
+          fallbackListeners.forEach(cb => cb(removed));
+          return this.fetchSnapshot();
+        }
       }
       throw new Error(`Snapshot request failed with status ${res.status}`);
     }
-    return res.json();
+    const snap: SystemSnapshot = await res.json();
+    if (snap && snap.project && snap.project.id && requestedProject === currentProject) setResolvedProject(snap.project.id);
+    return snap;
   }
 
   public async fetchProgress(): Promise<ProgressData> {
@@ -345,7 +372,8 @@ class ControlCenterClient {
       },
       body: JSON.stringify(agentConfig)
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || typeof data.prompt !== 'string') throw new Error(data.error || `Prompt generation failed (${res.status})`);
     return data.prompt;
   }
 
@@ -445,8 +473,8 @@ class ControlCenterClient {
     return res.json();
   }
 
-  public async fetchMailboxByCard(cardId: string): Promise<any> {
-    const res = await fetch(apiUrl(`/api/mailbox/by-card/${encodeURIComponent(cardId)}`), {
+  public async fetchMailboxByCard(cardId: string, project?: string): Promise<any> {
+    const res = await fetch(apiUrl(`/api/mailbox/by-card/${encodeURIComponent(cardId)}`, project), {
       headers: { 'Authorization': `Bearer ${getAuthToken()}` }
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -521,8 +549,8 @@ class ControlCenterClient {
 
   // ─── Kanban Board API ─────────────────────────────────────────
 
-  public async fetchBoard(): Promise<BoardData> {
-    const res = await fetch(apiUrl(`/api/board`), {
+  public async fetchBoard(project?: string): Promise<BoardData> {
+    const res = await fetch(apiUrl(`/api/board`, project), {
       headers: { 'Authorization': `Bearer ${getAuthToken()}` }
     });
     if (!res.ok) throw new Error(`Board fetch failed (${res.status})`);
@@ -537,8 +565,8 @@ class ControlCenterClient {
     priority?: string;
     labels?: string[];
     createdBy?: string;
-  }): Promise<BoardTask> {
-    const res = await fetch(apiUrl(`/api/board/tasks`), {
+  }, project?: string): Promise<BoardTask> {
+    const res = await fetch(apiUrl(`/api/board/tasks`, project), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -578,8 +606,8 @@ class ControlCenterClient {
     return data.tasks;
   }
 
-  public async updateBoardTask(taskId: string, updates: Partial<BoardTask> & { updatedBy?: string }): Promise<BoardTask> {
-    const res = await fetch(apiUrl(`/api/board/tasks/${encodeURIComponent(taskId)}`), {
+  public async updateBoardTask(taskId: string, updates: Partial<BoardTask> & { updatedBy?: string }, project?: string): Promise<BoardTask> {
+    const res = await fetch(apiUrl(`/api/board/tasks/${encodeURIComponent(taskId)}`, project), {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
@@ -595,8 +623,8 @@ class ControlCenterClient {
     return data.task;
   }
 
-  public async moveBoardTask(taskId: string, column: string, movedBy?: string): Promise<BoardTask> {
-    const res = await fetch(apiUrl(`/api/board/tasks/${encodeURIComponent(taskId)}/move`), {
+  public async moveBoardTask(taskId: string, column: string, movedBy?: string, project?: string): Promise<BoardTask> {
+    const res = await fetch(apiUrl(`/api/board/tasks/${encodeURIComponent(taskId)}/move`, project), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -612,8 +640,8 @@ class ControlCenterClient {
     return data.task;
   }
 
-  public async addBoardTaskComment(taskId: string, text: string, author?: string): Promise<BoardComment> {
-    const res = await fetch(apiUrl(`/api/board/tasks/${encodeURIComponent(taskId)}/comment`), {
+  public async addBoardTaskComment(taskId: string, text: string, author?: string, project?: string): Promise<BoardComment> {
+    const res = await fetch(apiUrl(`/api/board/tasks/${encodeURIComponent(taskId)}/comment`, project), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -653,8 +681,8 @@ class ControlCenterClient {
   public async resumeLoop(agentA: string, agentB: string): Promise<any> { return this.ownerCall('POST', '/api/loops/resume', { agentA, agentB }); }
   public async acceptIntegrity(): Promise<any> { return this.ownerCall('POST', '/api/integrity/accept', {}); }
 
-  public async deleteBoardTask(taskId: string): Promise<void> {
-    const res = await fetch(apiUrl(`/api/board/tasks/${encodeURIComponent(taskId)}`), {
+  public async deleteBoardTask(taskId: string, project?: string): Promise<void> {
+    const res = await fetch(apiUrl(`/api/board/tasks/${encodeURIComponent(taskId)}`, project), {
       method: 'DELETE',
       headers: { 'Authorization': `Bearer ${getAuthToken()}` }
     });

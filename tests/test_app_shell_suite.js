@@ -144,13 +144,13 @@ function mcpSession(entry, env) {
   });
 
   await test('App settings: defaults, round trip, invalid values fall back', () => {
-    assert.deepStrictEqual(settings.load(path.join(HOME, 'fresh')), { openIn: 'window', startOnLogin: false });
+    assert.deepStrictEqual(settings.load(path.join(HOME, 'fresh')), { openIn: 'window', startOnLogin: false, skippedVersions: [] });
     settings.save(HOME, { openIn: 'browser', startOnLogin: true });
-    assert.deepStrictEqual(settings.load(HOME), { openIn: 'browser', startOnLogin: true });
+    assert.deepStrictEqual(settings.load(HOME), { openIn: 'browser', startOnLogin: true, skippedVersions: [] });
     fs.writeFileSync(settings.settingsPath(HOME), '{"openIn":"evil","startOnLogin":"yes"}');
-    assert.deepStrictEqual(settings.load(HOME), { openIn: 'window', startOnLogin: false });
+    assert.deepStrictEqual(settings.load(HOME), { openIn: 'window', startOnLogin: false, skippedVersions: [] });
     fs.writeFileSync(settings.settingsPath(HOME), 'not json');
-    assert.deepStrictEqual(settings.load(HOME), { openIn: 'window', startOnLogin: false });
+    assert.deepStrictEqual(settings.load(HOME), { openIn: 'window', startOnLogin: false, skippedVersions: [] });
   });
 
   await test('electron/main.js security settings (static check)', () => {

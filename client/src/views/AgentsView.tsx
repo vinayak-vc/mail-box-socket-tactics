@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Bot, 
   Play, 
@@ -15,7 +15,7 @@ import {
   X
 } from 'lucide-react';
 import { Agent, SystemSnapshot } from '../types';
-import { client } from '../api';
+import { client, onProjectChange } from '../api';
 
 interface AgentsViewProps {
   snapshot: SystemSnapshot | null;
@@ -23,7 +23,11 @@ interface AgentsViewProps {
 }
 
 export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) => {
-  const [selectedAgent, setSelectedAgent] = useState<Agent | null>(null);
+  // Only the id is stored; the drawer always shows the live agent from the snapshot (never a stale copy)
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const selectedAgent: Agent | null = selectedAgentId ? ((snapshot?.agents || []).find(a => a.id === selectedAgentId) || null) : null;
+  const setSelectedAgent = (a: Agent | null) => setSelectedAgentId(a ? a.id : null);
+  useEffect(() => onProjectChange(() => { setSelectedAgentId(null); setTestResult(null); }), []);
   const [testResult, setTestResult] = useState<any | null>(null);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [setupStatus, setSetupStatus] = useState<string | null>(null);
@@ -53,7 +57,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
       await client.updateAgent(agent.id, { paused: !agent.paused });
       onRefresh();
     } catch (err: any) {
-      alert(`Error updating agent: ${err.message}`);
+      setSetupStatus(`Error updating agent ${agent.id}: ${err.message}`);
     } finally {
       setActionLoading(null);
     }
@@ -111,7 +115,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
             <span>{actionLoading === 'auto-setup' ? 'Setting up...' : 'Set up agents automatically'}</span>
           </button>
           {setupStatus && (
-            <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>{setupStatus}</span>
+            <span role="status" style={{ fontSize: '12px', color: 'var(--text-secondary)', overflowWrap: 'anywhere' }}>{setupStatus}</span>
           )}
         </div>
       </div>
@@ -177,7 +181,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
               </div>
 
               {/* Metrics */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '14px', fontSize: '12px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '8px', marginBottom: '14px', fontSize: '12px', overflowWrap: 'anywhere' }}>
                 <div>
                   <span style={{ color: 'var(--text-muted)' }}>Completed Tasks: </span>
                   <strong style={{ color: 'var(--color-success)', fontFamily: 'var(--font-mono)' }}>{agent.completedCount}</strong>

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Bot, Mail, Activity, Settings, TrendingUp, LayoutGrid, Plug } from 'lucide-react';
+import { Bot, Mail, BellRing, Activity, Settings, TrendingUp, LayoutGrid, Plug } from 'lucide-react';
 import { SystemSnapshot } from '../types';
 
 export type NavTab = 
@@ -33,7 +33,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, onTabChange, snapsh
   // in the codebase but are not offered here.
   const navItems = [
     { id: 'progress', label: 'Progress', icon: TrendingUp },
-    { id: 'needs-you', label: 'Needs You', icon: Mail, badge: needsYouCount > 0 ? `${needsYouCount}` : undefined },
+    { id: 'needs-you', label: 'Needs You', icon: BellRing, badge: needsYouCount > 0 ? `${needsYouCount}` : undefined },
     { id: 'board', label: 'Board', icon: LayoutGrid, badge: (snapshot?.board?.taskCount || 0) > 0 ? `${snapshot?.board?.taskCount}` : undefined },
     { id: 'mailbox', label: 'Mailbox', icon: Mail, badge: totalMessagesCount ? `${totalMessagesCount}` : undefined },
     { id: 'agents', label: 'AI Agents', icon: Bot, badge: connectedAgentsCount ? `${connectedAgentsCount}` : undefined },
@@ -48,7 +48,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, onTabChange, snapsh
         <div className="brand-icon">MST</div>
         <div className="brand-text">
           <h1>Control Center</h1>
-          <span>v1.0.0 · Localhost</span>
+          <span>Localhost</span>
         </div>
       </div>
 
@@ -59,6 +59,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, onTabChange, snapsh
           return (
             <button
               key={item.id}
+              aria-current={isActive ? 'page' : undefined}
               className={`nav-item ${isActive ? 'active' : ''}`}
               onClick={() => onTabChange(item.id as NavTab)}
             >
@@ -71,8 +72,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, onTabChange, snapsh
       </nav>
 
       <div className="sidebar-footer">
-        <div>Broker: ws://127.0.0.1:{snapshot?.broker.port || 8765}</div>
-        <div>HTTP API: :{snapshot?.broker.httpPort || window.location.port}</div>
+        {snapshot?.broker.port ? <div>Broker: ws://{snapshot.broker.host || '127.0.0.1'}:{snapshot.broker.port}</div> : null}
+        {(snapshot?.broker.httpPort || window.location.port) ? <div>HTTP API: :{snapshot?.broker.httpPort || window.location.port}</div> : null}
       </div>
     </aside>
   );

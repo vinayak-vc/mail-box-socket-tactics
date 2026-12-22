@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { formatDateTime, fullDateTime } from '../format';
 import { 
   Server, 
   Users, 
@@ -308,7 +309,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ snapshot, onRefresh 
                           </span>
                         )}
                       </div>
-                      <span className="timeline-time">{new Date(evt.timestamp).toLocaleTimeString()}</span>
+                      <span className="timeline-time" title={fullDateTime(evt.timestamp)}>{formatDateTime(evt.timestamp)}</span>
                     </div>
                     <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
                       {evt.summary}

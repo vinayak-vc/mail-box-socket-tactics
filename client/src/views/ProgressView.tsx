@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { RefreshCw, MessageSquare, AlertCircle, FileText } from 'lucide-react';
 import { ProgressData, TaskBucket } from '../types';
-import { client } from '../api';
+import { client, getProject, onProjectChange } from '../api';
+import { formatDateTime } from '../format';
 
 const BUCKETS: TaskBucket[] = ['done', 'built', 'doing', 'blocked', 'todo', 'other'];
 const BUCKET_LABEL: Record<TaskBucket, string> = {
@@ -44,12 +45,16 @@ export const ProgressView: React.FC = () => {
   const [query, setQuery] = useState('');
 
   const load = useCallback(async () => {
+    const project = getProject();
     setLoading(true);
     try {
-      setData(await client.fetchProgress());
+      const result = await client.fetchProgress();
+      // A response that belongs to the previously selected project must never be shown in the new one
+      if (getProject() !== project) return;
+      setData(result);
       setError(null);
     } catch (err: any) {
-      setError(err.message || 'Failed to load progress');
+      if (getProject() === project) setError(err.message || 'Failed to load progress');
     } finally {
       setLoading(false);
     }
@@ -58,6 +63,7 @@ export const ProgressView: React.FC = () => {
   useEffect(() => {
     load();
     const timer = setInterval(load, 15000);
+    const offProject = onProjectChange(() => { setData(null); setError(null); load(); });
     // New mailbox/task events change the conversation and doc state; reload on them (throttled by the browser)
     let pending: any = null;
     const unsubscribe = client.subscribe(() => {
@@ -66,6 +72,7 @@ export const ProgressView: React.FC = () => {
     });
     return () => {
       clearInterval(timer);
+      offProject();
       if (pending) clearTimeout(pending);
       unsubscribe();
     };
@@ -268,7 +275,7 @@ export const ProgressView: React.FC = () => {
           </div>
         ))}
       </div>
-      <p className="pv-muted" style={{ marginTop: 12 }}>Read-only view generated {new Date(data.generatedAt).toLocaleTimeString()} from the markdown docs; nothing here edits them.</p>
+      <p className="pv-muted" style={{ marginTop: 12 }}>Read-only view generated {formatDateTime(data.generatedAt)} from the markdown docs; nothing here edits them.</p>
     </div>
   );
 };

@@ -40,6 +40,7 @@ let httpPort = 0; // real ports: set from the broker's 'ready' message (they dif
 let wsPort = 0;
 let statusText = 'Starting...';
 let updaterCtl = null;
+let trayHintShown = false;
 
 const log = (...a) => console.log('[MailSocket app]', ...a);
 
@@ -66,15 +67,31 @@ function csp(httpPort, wsPort, authToken) {
 
 function createWindow() {
   win = new BrowserWindow({
-    width: 1280, height: 820, show: false, title: 'MailSocket', icon: ICON, backgroundColor: '#0f1115',
+    width: 1280, height: 820, minWidth: 900, minHeight: 600, show: false, title: 'MailSocket', icon: ICON, backgroundColor: '#0f1115',
     webPreferences: { contextIsolation: true, nodeIntegration: false, preload: path.join(CODE_ROOT, 'electron', 'preload.js'), sandbox: true, webSecurity: true, spellcheck: false }
   });
   win.removeMenu();
   // Pin navigation to the local dashboard; everything else opens in the system browser
   win.webContents.on('will-navigate', (e, url) => { if (!url.startsWith(origin)) { e.preventDefault(); openExternal(url); } });
   win.webContents.setWindowOpenHandler(({ url }) => { openExternal(url); return { action: 'deny' }; });
-  win.on('close', (e) => { if (!quitting) { e.preventDefault(); win.hide(); } }); // keep running in the tray
+  win.on('close', (e) => {
+    if (quitting) return;
+    e.preventDefault();
+    win.hide(); // keep running in the tray
+    if (!trayHintShown && tray && typeof tray.displayBalloon === 'function') {
+      trayHintShown = true;
+      tray.displayBalloon({ title: 'MailSocket is still running', content: 'It keeps working in the system tray. Use the tray icon to open or quit it.' });
+    }
+  });
   win.once('ready-to-show', () => { if (!FLAGS.hidden && settings.openIn === 'window') win.show(); });
+  // Broker slow, restarting or on another port: a message and an automatic retry instead of a blank dark window
+  win.webContents.on('did-fail-load', (_e, code, desc, url, isMainFrame) => {
+    if (!isMainFrame || quitting || code === -3) return; // -3: navigation aborted on purpose
+    const page = '<body style="margin:0;background:#0f1115;color:#e5e7eb;font:15px system-ui;display:flex;align-items:center;justify-content:center;height:100vh">' +
+      '<div style="text-align:center"><h2>MailSocket is starting...</h2><p style="color:#9ca3af">The broker is not reachable yet. Retrying automatically.</p></div></body>';
+    win.webContents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(page)).catch(() => {});
+    setTimeout(() => { if (win && !win.isDestroyed() && !quitting) win.loadURL(origin + '/').catch(() => {}); }, 2500);
+  });
   win.loadURL(origin + '/');
 }
 
@@ -91,6 +108,7 @@ function openExternal(url) {
 }
 
 function openDashboard() {
+  if (!settings || !broker) return; // a second launch during startup: the first instance opens its window when it is ready
   if (settings.openIn === 'browser') return openExternal(origin + '/');
   if (!win) createWindow();
   if (win.isMinimized()) win.restore();
@@ -119,6 +137,9 @@ function setSetting(patch) {
   settings = appSettings.save(Paths.home(), { ...settings, ...patch });
   if (patch.startOnLogin !== undefined) {
     app.setLoginItemSettings({ openAtLogin: settings.startOnLogin, args: ['--hidden'] });
+    if (settings.startOnLogin) {
+      dialog.showMessageBox({ type: 'info', message: 'MailSocket will start when you sign in', detail: 'It starts hidden in the system tray. Use the tray icon to open the dashboard.', buttons: ['OK'] });
+    }
   }
   refreshTray();
 }
@@ -145,38 +166,90 @@ function applyBrokerPorts() {
   if (broker.portsMoved) log(`preferred ports were busy; using HTTP ${httpPort}, WebSocket ${wsPort}`);
 }
 
+/** Native error dialog with a way out. Returns 'retry' or 'quit'. */
+function showStartFailure(title, text) {
+  const logsDir = path.dirname(brokerLogPath());
+  const choice = dialog.showMessageBoxSync({
+    type: 'error', title: 'MailSocket', message: title, detail: text + `\n\nDetails are saved in:\n${brokerLogPath()}`,
+    buttons: ['Retry', 'Open log folder', 'Quit'], defaultId: 0, cancelId: 2, noLink: true
+  });
+  if (choice === 1) { shell.openPath(logsDir); return showStartFailure(title, text); }
+  return choice === 0 ? 'retry' : 'quit';
+}
+
+function brokerLogPath() { return path.join(Paths.home(), 'logs', 'broker.log'); }
+
+/** Starts the broker; on failure asks the user (Retry / open logs / Quit). Resolves false only when the user quits. */
 async function startBroker() {
-  try {
-    // No "port in use" stop: a busy preferred port is skipped for the next free one inside the broker
-    await broker.start();
-    applyBrokerPorts();
-    return true;
-  } catch (err) {
-    const msg = String(err.message);
-    if (/already running with PID/i.test(msg)) {
-      dialog.showErrorBox('MailSocket is already running',
-        'Another MailSocket broker (for example "npm start") is already running for this data folder. Close it, then start MailSocket again.\n\n' + msg.slice(0, 400));
-      return false;
+  for (;;) {
+    try {
+      // No "port in use" stop: a busy preferred port is skipped for the next free one inside the broker
+      await broker.start();
+      applyBrokerPorts();
+      return true;
+    } catch (err) {
+      const msg = String(err.message);
+      let title = 'MailSocket broker did not start';
+      let extra = '';
+      if (/already running with PID/i.test(msg)) {
+        title = 'MailSocket is already running';
+        extra = 'Another MailSocket broker (for example "npm start") is already running for this data folder. Close it, then retry.\n\n';
+      } else if (/EADDRINUSE|already in use/i.test(msg)) {
+        title = 'MailSocket cannot start';
+        extra = 'A port that is fixed in your settings (MAILBOX_WS_PORT / MAILBOX_HTTP_PORT in config/.env, or "strictPorts") is already in use. ' +
+          'Close the program using it, or remove the fixed port so MailSocket can pick a free one.\n\n';
+      }
+      log('broker start failed:', msg);
+      if (showStartFailure(title, extra + msg.slice(0, 800)) === 'quit') return false;
     }
-    const pinned = /EADDRINUSE|already in use/i.test(msg);
-    dialog.showErrorBox(pinned ? 'MailSocket cannot start' : 'MailSocket broker did not start',
-      (pinned
-        ? 'A port that is fixed in your settings (MAILBOX_WS_PORT / MAILBOX_HTTP_PORT in config/.env, or "strictPorts") is already in use. ' +
-          'Close the program using it, or remove the fixed port so MailSocket can pick a free one.\n\n'
-        : '') + msg.slice(0, 800));
-    return false;
   }
 }
 
+let restarting = false;
+const restartTimes = [];
+
 async function restartBroker() {
-  statusText = 'Restarting broker...';
-  refreshTray();
-  const before = origin;
-  await broker.stop();
-  await startBroker();
-  // The new broker may have landed on other ports: point the open window at it
-  if (origin !== before && win && !win.isDestroyed()) win.loadURL(origin + '/');
+  if (restarting) return;
+  restarting = true;
+  try {
+    statusText = 'Restarting broker...';
+    refreshTray();
+    const before = origin;
+    await broker.stop();
+    await startBroker();
+    // The new broker may have landed on other ports: point the open window at it
+    if (origin !== before && win && !win.isDestroyed()) win.loadURL(origin + '/');
+    else if (win && !win.isDestroyed()) win.webContents.reload();
+  } finally {
+    restarting = false;
+  }
   pollStatus();
+}
+
+/** The broker died after it had started: restart it (at most 3 times in 5 minutes), then ask the user. */
+async function recoverBroker(exitInfo) {
+  if (quitting || restarting) return;
+  const now = Date.now();
+  while (restartTimes.length && now - restartTimes[0] > 5 * 60 * 1000) restartTimes.shift();
+  if (restartTimes.length < 3) {
+    restartTimes.push(now);
+    log(`broker died (${JSON.stringify(exitInfo)}); restarting (${restartTimes.length}/3)`);
+    statusText = 'Broker stopped unexpectedly - restarting...';
+    refreshTray();
+    await new Promise((r) => setTimeout(r, 1000 * restartTimes.length));
+    if (!quitting) await restartBroker();
+    return;
+  }
+  statusText = 'Broker stopped unexpectedly';
+  refreshTray();
+  const choice = dialog.showMessageBoxSync({
+    type: 'error', title: 'MailSocket', message: 'The MailSocket broker keeps stopping',
+    detail: `${broker.failureSummary()}\n\nDetails are saved in:\n${brokerLogPath()}`,
+    buttons: ['Restart broker', 'Open log folder', 'Quit'], defaultId: 0, cancelId: 2, noLink: true
+  });
+  if (choice === 0) { restartTimes.length = 0; restartBroker(); }
+  else if (choice === 1) { shell.openPath(path.dirname(brokerLogPath())); }
+  else app.quit();
 }
 
 async function main() {
@@ -207,17 +280,18 @@ async function main() {
   session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
 
   broker = new BrokerProcess({
-    codeRoot: CODE_ROOT, httpPort: preferredHttp, wsPort: preferredWs, authToken: readEnvToken(home),
+    codeRoot: CODE_ROOT, httpPort: preferredHttp, wsPort: preferredWs, authToken: readEnvToken(home), logPath: brokerLogPath(),
     env: { MAILSOCKET_HOME: process.env.MAILSOCKET_HOME || '', MAILSOCKET_PACKAGED: process.env.MAILSOCKET_PACKAGED || '' }
   });
+  let brokerStarted = false; // exits before the first successful start are handled by startBroker (dialog with Retry)
   broker.on('exit', (e) => {
-    if (quitting) return;
-    statusText = 'Broker stopped unexpectedly';
-    refreshTray();
-    log('broker exited', e, broker.logTail.slice(-5));
+    if (quitting || restarting || !brokerStarted) return;
+    log('broker exited', e, broker.failureSummary());
+    recoverBroker(e);
   });
 
   if (!(await startBroker())) { app.exit(1); return; }
+  brokerStarted = true;
 
   try {
     const r = installLauncher({ codeRoot: CODE_ROOT, home, version: app.getVersion() });
@@ -252,6 +326,8 @@ app.on('before-quit', (e) => {
   if (quitting || !broker) return;
   e.preventDefault();
   quitting = true;
+  statusText = 'Quitting...'; // stopping the broker cleanly can take a few seconds
+  refreshTray();
   broker.stop().then((r) => { log('broker stopped', r); app.exit(0); });
 });
 

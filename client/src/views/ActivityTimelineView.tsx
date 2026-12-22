@@ -1,6 +1,7 @@
 import React from 'react';
 import { Activity, Radio, AlertCircle, CheckCircle2, Clock } from 'lucide-react';
 import { SystemSnapshot } from '../types';
+import { formatDateTime, fullDateTime } from '../format';
 
 interface ActivityTimelineViewProps {
   snapshot: SystemSnapshot | null;
@@ -55,7 +56,7 @@ export const ActivityTimelineView: React.FC<ActivityTimelineViewProps> = ({ snap
                         </span>
                       )}
                     </div>
-                    <span className="timeline-time">{new Date(evt.timestamp).toLocaleString()}</span>
+                    <span className="timeline-time" title={fullDateTime(evt.timestamp)}>{formatDateTime(evt.timestamp)}</span>
                   </div>
                   <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
                     {evt.summary}

@@ -175,10 +175,14 @@ const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
       const oldExe = path.join(installDir, 'MailSocket.exe');
       fs.copyFileSync(process.execPath, oldExe);                       // stands in for the running app (node.exe copy)
       fs.copyFileSync(installerExe, path.join(dir, 'installer.exe'));  // stands in for the NSIS installer
-      const waiter = spawn(oldExe, ['-e', 'setTimeout(()=>{}, 1800)'], { stdio: 'ignore' }); // holds the exe open for ~1.8 s
+      // The helper script ends with `start "" "<newExe>"`. The "new version" must NOT be a node.exe copy: node without a script is an
+      // interactive REPL, which opened a console window that never closed on every run of this suite. attrib.exe exits at once.
+      const newExe = path.join(installDir, 'MailSocketNew.exe');
+      fs.copyFileSync(path.join(sys32, 'attrib.exe'), newExe);
+      const waiter = spawn(oldExe, ['-e', 'setTimeout(()=>{}, 1800)'], { stdio: 'ignore', windowsHide: true }); // holds the exe open for ~1.8 s
       const t0 = Date.now();
       const { logPath } = S.launchHelper({ platform: 'windows', workDir: path.join(dir, 'work'), pid: waiter.pid,
-        installerPath: path.join(dir, 'installer.exe'), installDir, newExe: oldExe, oldExe });
+        installerPath: path.join(dir, 'installer.exe'), installDir, newExe, oldExe });
       for (let i = 0; i < 100 && !(fs.existsSync(logPath) && /starting|new version not found/.test(fs.readFileSync(logPath, 'utf8'))); i++) await new Promise(r => setTimeout(r, 200));
       return { log: fs.readFileSync(logPath, 'utf8'), waitedMs: Date.now() - t0, installDir };
     };

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Sidebar, NavTab } from './components/Sidebar';
 import { TopNav } from './components/TopNav';
 import { ProgressView } from './views/ProgressView';
@@ -16,8 +16,9 @@ import { AddAgentWizard } from './views/AddAgentWizard';
 import { SettingsView } from './views/SettingsView';
 import { KanbanBoardView } from './views/KanbanBoardView';
 import { SystemSnapshot } from './types';
-import { client, promptNewAuthToken, getProject, setProject, onProjectChange } from './api';
+import { client, promptNewAuthToken, getProject, setProject, onProjectChange, onProjectFallback } from './api';
 import { NewProjectModal } from './components/ProjectDialogs';
+import { Modal } from './components/Modal';
 
 export const App: React.FC = () => {
   const getInitialTab = (): NavTab => {
@@ -44,6 +45,8 @@ export const App: React.FC = () => {
   const [setupPrompt, setSetupPrompt] = useState<any | null>(null);
   const [setupApplying, setSetupApplying] = useState(false);
   const [setupApplyResult, setSetupApplyResult] = useState<any | null>(null);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
+  const [setupError, setSetupError] = useState<string | null>(null);
 
   useEffect(() => {
     client.fetchSetupAgents().then((data) => {
@@ -56,17 +59,30 @@ export const App: React.FC = () => {
     }).catch(() => {});
   }, []);
 
+  // Every snapshot request gets a number; only the newest one, for the project still selected, may be applied. Without this a
+  // slow response for project A that lands after the switch to B would show A's board under B (and B's next click would act on A's ids).
+  const snapshotSeq = useRef(0);
+
   const handleProjectChange = useCallback((projectId: string) => {
+    snapshotSeq.current++; // drop responses still in flight for the previous project
     setSnapshot(null); // never show one project's data under another project's name
+    setFocusCardId(null);
+    setFocusMessageId(null);
     setProject(projectId);
   }, []);
 
   const refreshSnapshot = useCallback(async () => {
+    const seq = ++snapshotSeq.current;
+    const requestedProject = getProject();
     try {
       const data = await client.fetchSnapshot();
+      // fetchSnapshot may itself fall back to the default project (404): then getProject() changed on purpose
+      if (seq !== snapshotSeq.current) return;
+      if (requestedProject && getProject() && getProject() !== requestedProject) return;
       setSnapshot(data);
       setError(null);
     } catch (err: any) {
+      if (seq !== snapshotSeq.current) return;
       setError(err.message || 'Failed to fetch snapshot');
     }
   }, []);
@@ -98,9 +114,16 @@ export const App: React.FC = () => {
       refreshSnapshot();
     });
 
+    // The remembered project was removed: the client already fell back to the default one, tell the user
+    const offFallback = onProjectFallback((removedId) => {
+      setProjectState(getProject());
+      setFallbackNotice(`The project "${removedId}" no longer exists, so the default project is shown instead.`);
+    });
+
     return () => {
       unsubscribe();
       offProject();
+      offFallback();
       clearInterval(interval);
     };
   }, [refreshSnapshot]);
@@ -116,7 +139,7 @@ export const App: React.FC = () => {
       case 'apps':
         return <AppsView />;
       case 'needs-you':
-        return <NeedsYouView projectId={snapshot?.project?.id || 'default'} onRefresh={refreshSnapshot} />;
+        return <NeedsYouView projectId={snapshot?.project?.id || 'default'} refreshKey={snapshot?.needsYouCount} onRefresh={refreshSnapshot} />;
       case 'overview':
         return <OverviewView snapshot={snapshot} onRefresh={refreshSnapshot} />;
       case 'agents':
@@ -170,6 +193,17 @@ export const App: React.FC = () => {
           onProjectChange={handleProjectChange}
           onNewProject={() => setShowNewProject(true)}
         />
+        {fallbackNotice && (
+          <div role="status" className="alert-banner">
+            <span>{fallbackNotice}</span>
+            <button className="btn btn-secondary btn-sm" onClick={() => setFallbackNotice(null)}>Dismiss</button>
+          </div>
+        )}
+        {error && snapshot && (
+          <div role="alert" style={{ padding: '8px 24px', background: 'var(--color-danger-bg)', color: 'var(--color-danger)', fontSize: '13px' }}>
+            Broker not reachable: the data below may be out of date. Retrying automatically. ({error})
+          </div>
+        )}
         {error && !snapshot && (
           <div style={{ padding: '12px 24px', background: 'var(--color-danger-bg)', color: 'var(--color-danger)', fontSize: '13px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
             <span>Connection error: {error}.</span>
@@ -206,44 +240,56 @@ export const App: React.FC = () => {
         />
       )}
       {setupPrompt && !showNewProject && (
-        <div className="modal-backdrop" style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '16px' }}>
-          <div className="panel" style={{ maxWidth: '460px', width: '100%', padding: '20px' }}>
-            <h3 style={{ marginTop: 0 }}>Set up agents automatically?</h3>
-            <p style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>
+        <Modal
+          title="Set up agents automatically?"
+          maxWidth="460px"
+          onClose={() => { localStorage.setItem(setupPrompt.dismissKey, '1'); setSetupPrompt(null); setSetupError(null); }}
+        >
+          <div className="modal-body">
+            <p style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: 0 }}>
               Unconfigured AI coding apps detected: {(setupPrompt.unconfigured || []).map((u: any) => u.label).join(', ')}.
             </p>
+            {setupError && (
+              <div role="alert" style={{ padding: '10px', background: 'var(--color-danger-bg)', color: 'var(--color-danger)', borderRadius: '6px', fontSize: '12px', marginBottom: '12px' }}>
+                Setup failed: {setupError}
+              </div>
+            )}
             <SetupResult result={setupApplyResult} />
-            <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end' }}>
+          </div>
+          <div className="modal-footer">
+            <button
+              className="btn btn-secondary btn-sm"
+              onClick={() => {
+                localStorage.setItem(setupPrompt.dismissKey, '1');
+                setSetupPrompt(null);
+                setSetupError(null);
+              }}
+            >
+              {setupApplyResult ? 'Close' : 'Not now'}
+            </button>
+            {!setupApplyResult && (
               <button
-                className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  localStorage.setItem(setupPrompt.dismissKey, '1');
-                  setSetupPrompt(null);
+                className="btn btn-primary btn-sm"
+                disabled={setupApplying}
+                onClick={async () => {
+                  setSetupApplying(true);
+                  setSetupError(null);
+                  try {
+                    const res = await client.setupAgentsAuto();
+                    setSetupApplyResult(res);
+                    refreshSnapshot();
+                  } catch (err: any) {
+                    setSetupError(err?.message || 'Could not set up the agents. You can run the setup command from Settings instead.');
+                  } finally {
+                    setSetupApplying(false);
+                  }
                 }}
               >
-                {setupApplyResult ? 'Close' : 'Not now'}
+                {setupError ? 'Try again' : setupApplying ? 'Setting up...' : 'Set up now'}
               </button>
-              {!setupApplyResult && (
-                <button
-                  className="btn btn-primary btn-sm"
-                  disabled={setupApplying}
-                  onClick={async () => {
-                    setSetupApplying(true);
-                    try {
-                      const res = await client.setupAgentsAuto();
-                      setSetupApplyResult(res);
-                      refreshSnapshot();
-                    } finally {
-                      setSetupApplying(false);
-                    }
-                  }}
-                >
-                  {setupApplying ? 'Setting up...' : 'Set up now'}
-                </button>
-              )}
-            </div>
+            )}
           </div>
-        </div>
+        </Modal>
       )}
     </div>
   );

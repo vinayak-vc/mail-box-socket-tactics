@@ -15,10 +15,19 @@ interface SettingsViewProps {
 export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProject, onRefresh }) => {
   const [showToken, setShowToken] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [tokenCopied, setTokenCopied] = useState(false);
+  const [urlCopied, setUrlCopied] = useState(false);
 
-  if (!snapshot) return null;
+  const copyText = async (text: string, done: (v: boolean) => void) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      done(true);
+      setTimeout(() => done(false), 2000);
+    } catch (_) { /* clipboard blocked: text stays selectable on screen */ }
+  };
 
   const copySnapshot = () => {
+    if (!snapshot) return;
     navigator.clipboard.writeText(JSON.stringify(snapshot, null, 2));
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
@@ -29,13 +38,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
   const [autoSetupError, setAutoSetupError] = useState<string | null>(null);
   const [doctorReport, setDoctorReport] = useState<any | null>(null);
   const [doctorBusy, setDoctorBusy] = useState(false);
+  const [doctorError, setDoctorError] = useState<string | null>(null);
 
   const runHealthChecks = async () => {
     setDoctorBusy(true);
+    setDoctorError(null);
     try {
       const res = await client.fetchDoctor();
       setDoctorReport(res);
-    } catch (_) {
+    } catch (err: any) {
+      setDoctorError(err?.message || 'The health check could not be run.');
     } finally {
       setDoctorBusy(false);
     }
@@ -51,13 +63,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
     try {
       const res = await client.setupAgentsAuto();
       setAutoSetupResult(res);
-      onRefresh();
+      onRefresh && onRefresh();
     } catch (err: any) {
       setAutoSetupError(err.message || 'Setup failed');
     } finally {
       setAutoSetupBusy(false);
     }
   };
+
+  // Hooks above must run on every render (snapshot is null right after a project switch): guard only here
+  if (!snapshot) return null;
 
   return (
     <div className="content-view">
@@ -77,9 +92,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
         </button>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px', maxWidth: '900px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '20px', maxWidth: '900px' }}>
         {/* Projects */}
-        <div className="metric-card" style={{ gridColumn: 'span 2' }}>
+        <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
           <div className="metric-title">
             <span>Projects</span>
             <FolderKanban size={16} color="var(--accent-primary)" />
@@ -92,7 +107,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
         </div>
 
         {/* Connect agents */}
-        <div className="metric-card" style={{ gridColumn: 'span 2' }}>
+        <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
           <div className="metric-title">
             <span>Connect agents (MCP)</span>
             <Plug size={16} color="var(--color-info)" />
@@ -114,13 +129,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
         </div>
 
         {/* Health (Doctor) */}
-        <div className="metric-card" style={{ gridColumn: 'span 2' }}>
+        <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
           <div className="metric-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span>Health</span>
             <button className="btn btn-secondary btn-sm" onClick={runHealthChecks} disabled={doctorBusy}>
               {doctorBusy ? 'Checking...' : 'Re-run'}
             </button>
           </div>
+          {doctorError && (
+            <div role="alert" style={{ marginTop: '10px', fontSize: '12px', color: 'var(--color-danger)', display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <span>Health check failed: {doctorError}</span>
+              <button className="btn btn-secondary btn-sm" onClick={runHealthChecks} disabled={doctorBusy}>Retry</button>
+            </div>
+          )}
           {doctorReport && Array.isArray(doctorReport.checks) && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '10px', fontSize: '12px' }}>
               {doctorReport.checks.map((c: any, idx: number) => (
@@ -160,14 +181,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
                 The preferred ports ({snapshot.broker.preferredPort} / {snapshot.broker.preferredHttpPort}) were busy, so a free port was chosen automatically. Agents and scripts find the real ports on their own.
               </div>
             ) : null}
-            <div>
-              <span style={{ color: 'var(--text-muted)' }}>Heartbeat Interval: </span>
-              <strong>15,000 ms (15s)</strong>
-            </div>
-            <div>
-              <span style={{ color: 'var(--text-muted)' }}>Client Timeout: </span>
-              <strong>35,000 ms (35s)</strong>
-            </div>
+            <details>
+              <summary style={{ cursor: 'pointer', fontSize: '12px', color: 'var(--accent-primary)' }}>Advanced</summary>
+              <div style={{ marginTop: '8px' }}>
+                <span style={{ color: 'var(--text-muted)' }}>Heartbeat interval (default): </span>
+                <strong>15,000 ms</strong>
+              </div>
+              <div style={{ marginTop: '6px' }}>
+                <span style={{ color: 'var(--text-muted)' }}>Client timeout (default): </span>
+                <strong>35,000 ms</strong>
+              </div>
+            </details>
           </div>
         </div>
 
@@ -180,21 +204,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '10px', fontSize: '13px' }}>
             <div>
               <span style={{ color: 'var(--text-muted)' }}>Binding: </span>
-              <strong>127.0.0.1 (Strict Localhost Only)</strong>
-            </div>
-            <div>
-              <span style={{ color: 'var(--text-muted)' }}>Execution Security: </span>
-              <strong style={{ color: 'var(--color-success)' }}>shell: false (No Command Injection)</strong>
+              <strong>{snapshot.broker.host || '127.0.0.1'}</strong>
             </div>
             <div>
               <span style={{ color: 'var(--text-muted)' }}>Bearer Auth Token: </span>
               <span className="mono-cell" style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
                 {showToken ? getAuthToken() : '••••••••••••••••••••••••'}
-                <button 
+                <button
+                  type="button"
                   style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer' }}
                   onClick={() => setShowToken(!showToken)}
+                  aria-label={showToken ? 'Hide token' : 'Show token'}
+                  aria-pressed={showToken}
                 >
                   {showToken ? <EyeOff size={14} /> : <Eye size={14} />}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => copyText(getAuthToken() || '', setTokenCopied)}
+                  disabled={!getAuthToken()}
+                  aria-label="Copy token"
+                >
+                  {tokenCopied ? <Check size={12} color="var(--color-success)" /> : <Copy size={12} />}
+                  <span>{tokenCopied ? 'Copied' : 'Copy'}</span>
                 </button>
               </span>
             </div>
@@ -202,14 +235,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
         </div>
 
         {/* Public Internet Tunnel (zrok) */}
-        <div className="metric-card" style={{ gridColumn: 'span 2' }}>
+        <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
           <div className="metric-title">
             <span>Public Internet Tunnel (zrok)</span>
             <span className={`status-pill ${snapshot.zrok?.status === 'CONNECTED' ? 'status-online' : (snapshot.zrok?.status === 'STARTING' ? 'status-working' : 'status-stopped')} btn-sm`}>
               {snapshot.zrok?.status || 'DISABLED'}
             </span>
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '15px', marginTop: '12px', fontSize: '13px' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '15px', marginTop: '12px', fontSize: '13px' }}>
             <div>
               <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>Public Internet URL:</div>
               {snapshot.zrok?.publicUrl ? (
@@ -226,12 +259,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
                   <button 
                     className="btn btn-secondary btn-sm"
                     onClick={() => {
-                      if (snapshot.zrok?.publicUrl) {
-                        navigator.clipboard.writeText(snapshot.zrok.publicUrl);
-                      }
+                      if (snapshot.zrok?.publicUrl) copyText(snapshot.zrok.publicUrl, setUrlCopied);
                     }}
                   >
-                    Copy
+                    {urlCopied ? 'Copied' : 'Copy'}
                   </button>
                 </div>
               ) : (
@@ -254,7 +285,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
         </div>
 
         {/* Mailbox Storage */}
-        <div className="metric-card" style={{ gridColumn: 'span 2' }}>
+        <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
           <div className="metric-title">
             <span>Authoritative Mailbox & Locking</span>
             <FileText size={16} color="var(--color-info)" />
@@ -265,21 +296,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
               <strong className="mono-cell">{snapshot.mailbox.path || 'Documentation/TEAM_MAILBOX.md'}</strong>
             </div>
             <div>
-              <span style={{ color: 'var(--text-muted)' }}>Windows Mutex Name: </span>
-              <strong className="mono-cell">{snapshot.mailbox.mutexName || 'Global\\OneBossFightMailbox'}</strong>
-            </div>
-            <div>
               <span style={{ color: 'var(--text-muted)' }}>Header Format: </span>
               <strong className="mono-cell">{snapshot.mailbox.headerFormat || 'broker'}</strong>
             </div>
-            <div>
-              <span style={{ color: 'var(--text-muted)' }}>StateStore: </span>
-              <strong className="mono-cell">per project (atomic replace)</strong>
-            </div>
-            <div>
-              <span style={{ color: 'var(--text-muted)' }}>Agent Registry Path: </span>
-              <strong className="mono-cell">data/agent_registry.json</strong>
-            </div>
+            <details>
+              <summary style={{ cursor: 'pointer', fontSize: '12px', color: 'var(--accent-primary)' }}>Advanced</summary>
+              {snapshot.mailbox.mutexName && (
+                <div style={{ marginTop: '8px' }}>
+                  <span style={{ color: 'var(--text-muted)' }}>Lock name: </span>
+                  <strong className="mono-cell">{snapshot.mailbox.mutexName}</strong>
+                </div>
+              )}
+              <div style={{ marginTop: '6px' }}>
+                <span style={{ color: 'var(--text-muted)' }}>State store: </span>
+                <strong className="mono-cell">per project (atomic replace)</strong>
+              </div>
+              <div style={{ marginTop: '6px' }}>
+                <span style={{ color: 'var(--text-muted)' }}>Agent registry path: </span>
+                <strong className="mono-cell">data/agent_registry.json</strong>
+              </div>
+            </details>
           </div>
         </div>
       </div>

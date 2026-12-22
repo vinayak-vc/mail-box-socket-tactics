@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   LayoutGrid,
   Search,
@@ -20,7 +20,8 @@ import {
   ArchiveRestore
 } from 'lucide-react';
 import { SystemSnapshot, BoardTask, BoardColumn, BoardPriority, BoardComment } from '../types';
-import { client, getProject } from '../api';
+import { client, getProject, getActiveProjectId, onProjectChange } from '../api';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Markdown } from '../components/Markdown';
 
 interface KanbanBoardViewProps {
@@ -71,10 +72,12 @@ const DONE_LIMIT_OPTIONS: { value: DoneLimit; label: string }[] = [
 ];
 
 // Settings are remembered per browser and per project
-const settingsKey = () => `mst_board_settings_${getProject() || 'default'}`;
-const loadSettings = (): BoardSettings => {
+// (keyed by the real project id, so an alias or the implicit default maps to the same settings)
+const settingsKey = (projectId: string) => `mst_board_settings_${projectId}`;
+const searchKey = (projectId: string) => `mst_board_search_${projectId}`;
+const loadSettings = (projectId: string): BoardSettings => {
   try {
-    const raw = JSON.parse(localStorage.getItem(settingsKey()) || 'null');
+    const raw = JSON.parse(localStorage.getItem(settingsKey(projectId)) || 'null');
     const limit = DONE_LIMIT_OPTIONS.some(o => o.value === raw?.doneLimit) ? raw.doneLimit : DEFAULT_SETTINGS.doneLimit;
     return { doneLimit: limit, showArchived: raw?.showArchived === true };
   } catch (_) {
@@ -83,10 +86,11 @@ const loadSettings = (): BoardSettings => {
 };
 
 export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardId, onClearFocusCard, onOpenMessage }) => {
-  const [settings, setSettings] = useState<BoardSettings>(loadSettings);
+  const activeProjectId: string = snapshot?.project?.id || getActiveProjectId();
+  const [settings, setSettings] = useState<BoardSettings>(() => loadSettings(activeProjectId));
   const [showSettings, setShowSettings] = useState(false);
   // The search text survives switching tabs inside the session (sessionStorage), not across sessions
-  const searchStorageKey = `mst_board_search_${getProject() || 'default'}`;
+  const searchStorageKey = searchKey(activeProjectId);
   const [searchQuery, setSearchQueryState] = useState<string>(() => {
     try { return sessionStorage.getItem(searchStorageKey) || ''; } catch (_) { return ''; }
   });
@@ -94,8 +98,21 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
     setSearchQueryState(value);
     try { sessionStorage.setItem(searchStorageKey, value); } catch (_) { /* storage unavailable: keep in memory only */ }
   };
+  // Settings and search follow the project: reload them when the project id changes
+  const shownProjectRef = useRef(activeProjectId);
+  useEffect(() => {
+    if (shownProjectRef.current === activeProjectId) return;
+    shownProjectRef.current = activeProjectId;
+    setSettings(loadSettings(activeProjectId));
+    try { setSearchQueryState(sessionStorage.getItem(searchKey(activeProjectId)) || ''); } catch (_) { setSearchQueryState(''); }
+  }, [activeProjectId]);
   const [descExpanded, setDescExpanded] = useState(false);
-  const [selectedTask, setSelectedTask] = useState<BoardTask | null>(null);
+  // Only the ID is stored; the card shown is always derived from the live board so it never goes stale
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [dragOverCol, setDragOverCol] = useState<string | null>(null);
+  const [confirmState, setConfirmState] = useState<{ title: string; message: React.ReactNode; confirmLabel: string; danger?: boolean; onConfirm: () => void } | null>(null);
+  const dragProjectRef = useRef<string>('');
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [createColumn, setCreateColumn] = useState<BoardColumn>('backlog');
   const [commentText, setCommentText] = useState('');
@@ -114,21 +131,32 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
   const [newCreatedBy, setNewCreatedBy] = useState('Lead');
 
   const board = snapshot?.board;
+  const tasks: BoardTask[] = board?.tasks || [];
+  const tasksRef = useRef<BoardTask[]>(tasks);
+  tasksRef.current = tasks;
+  const selectedTask: BoardTask | null = selectedId ? (tasks.find(t => t.id === selectedId) || null) : null;
+  const setSelectedTask = (t: BoardTask | null) => setSelectedId(t ? t.id : null);
+
+  // Close the drawer if its card disappeared (deleted by an agent) or the project changed
+  useEffect(() => {
+    if (selectedId && board && !selectedTask) setSelectedId(null);
+  }, [selectedId, board, selectedTask]);
+  useEffect(() => onProjectChange(() => { setSelectedId(null); setNotice(null); setConfirmState(null); }), []);
 
   useEffect(() => {
     let cancelled = false;
+    const project = getProject();
     client.fetchBoardMetrics(settings.showArchived)
-      .then((m) => { if (!cancelled) setFlowMetrics(m); })
-      .catch(() => {});
+      .then((m) => { if (!cancelled && getProject() === project) setFlowMetrics(m); })
+      .catch(() => { if (!cancelled && getProject() === project) setFlowMetrics(null); });
     return () => { cancelled = true; };
-  }, [(board?.tasks || []).length, settings.showArchived]);
+  }, [(board?.tasks || []).length, settings.showArchived, activeProjectId]);
   useEffect(() => {
     if (!focusCardId) return;
     const found = (board?.tasks || []).find((t: any) => String(t.id).toUpperCase() === String(focusCardId).toUpperCase());
-    if (found) {
-      setSelectedTask(found);
-      onClearFocusCard?.();
-    }
+    if (found) setSelectedId(found.id);
+    // Clear the request also when the card does not exist (once the board is loaded), so it cannot linger
+    if (found || board) onClearFocusCard?.();
   }, [focusCardId, board?.tasks]);
 
   useEffect(() => {
@@ -137,7 +165,7 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
       return;
     }
     let cancelled = false;
-    client.fetchMailboxByCard(selectedTask.id)
+    client.fetchMailboxByCard(selectedTask.id, getProject())
       .then((res) => { if (!cancelled) setLinkedMessages(res.messages || []); })
       .catch(() => { if (!cancelled) setLinkedMessages([]); });
     return () => { cancelled = true; };
@@ -146,13 +174,12 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
   // Descriptions longer than this are collapsed in the detail panel
   const isLongDescription = !!selectedTask && (selectedTask.description.length > 500 || selectedTask.description.split('\n').length > 10);
   const columns = board?.columns || ['backlog', 'todo', 'in-progress', 'review', 'done'];
-  const tasks = board?.tasks || [];
   const agents = snapshot?.agents || [];
 
   const updateSettings = (patch: Partial<BoardSettings>) => {
     const next = { ...settings, ...patch };
     setSettings(next);
-    try { localStorage.setItem(settingsKey(), JSON.stringify(next)); } catch (_) { /* storage unavailable: keep in memory only */ }
+    try { localStorage.setItem(settingsKey(activeProjectId), JSON.stringify(next)); } catch (_) { /* storage unavailable: keep in memory only */ }
   };
 
   // ── Search (id, title, labels, assignee) ──
@@ -201,43 +228,68 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
   }, 0);
 
   // ── Archive / Unarchive (adds or removes the "archive" label) ──
+  // The project is captured before any await, and the labels are re-read from the live board right before the
+  // write, so an edit made by an agent in the meantime is not overwritten with stale data.
   const handleToggleArchive = async (task: BoardTask) => {
-    const labels = isArchived(task)
-      ? task.labels.filter(l => l.trim().toLowerCase() !== ARCHIVE_LABEL)
-      : [...task.labels, ARCHIVE_LABEL];
+    const project = getProject();
     try {
-      const updated = await client.updateBoardTask(task.id, { labels, updatedBy: 'Dashboard' });
-      if (selectedTask?.id === task.id) setSelectedTask(updated);
+      const fresh = (await client.fetchBoard(project)).tasks.find(t => t.id === task.id);
+      if (!fresh) { setNotice(`Card ${task.id} no longer exists.`); return; }
+      if (getProject() !== project) return;
+      const labels = isArchived(fresh)
+        ? fresh.labels.filter(l => l.trim().toLowerCase() !== ARCHIVE_LABEL)
+        : [...fresh.labels, ARCHIVE_LABEL];
+      await client.updateBoardTask(task.id, { labels, updatedBy: 'Dashboard' }, project);
       onRefresh();
     } catch (err: any) {
-      alert(`Archive failed: ${err.message}`);
+      setNotice(`Archive failed: ${err.message}`);
     }
   };
 
   // Labels every Done card not touched for N days as "archive" (one request per card)
-  const handleArchiveOldDone = async (days: number) => {
+  const handleArchiveOldDone = (days: number) => {
     const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
-    const old = tasks.filter(t => t.column === 'done' && !isArchived(t) && new Date(t.updatedAt).getTime() < cutoff);
-    if (old.length === 0) {
-      alert(`No Done cards older than ${days} days.`);
+    const isOld = (t: BoardTask) => t.column === 'done' && !isArchived(t) && new Date(t.updatedAt).getTime() < cutoff;
+    const count = tasksRef.current.filter(isOld).length;
+    if (count === 0) {
+      setNotice(`No Done cards older than ${days} days.`);
       return;
     }
-    if (!confirm(`Label ${old.length} Done card(s) older than ${days} days as "${ARCHIVE_LABEL}"?\nThey stay on the board and can be shown again with "Show archived".`)) return;
-    let failed = 0;
-    for (const t of old) {
-      try {
-        await client.updateBoardTask(t.id, { labels: [...t.labels, ARCHIVE_LABEL], updatedBy: 'Dashboard' });
-      } catch (_) {
-        failed++;
+    const project = getProject();
+    setConfirmState({
+      title: 'Archive old Done cards',
+      message: `Label ${count} Done card(s) older than ${days} days as "${ARCHIVE_LABEL}"? They stay on the board and can be shown again with "Show archived".`,
+      confirmLabel: 'Archive',
+      onConfirm: async () => {
+        setConfirmState(null);
+        if (getProject() !== project) return;
+        let failed = 0;
+        try {
+          // Re-read the live board so labels changed meanwhile are kept
+          const live = (await client.fetchBoard(project)).tasks.filter(isOld);
+          for (const t of live) {
+            // Stop if the user switched project: never write to another project
+            if (getProject() !== project) return;
+            try {
+              await client.updateBoardTask(t.id, { labels: [...t.labels, ARCHIVE_LABEL], updatedBy: 'Dashboard' }, project);
+            } catch (_) {
+              failed++;
+            }
+          }
+        } catch (err: any) {
+          setNotice(`Archive failed: ${err.message}`);
+          return;
+        }
+        if (failed > 0) setNotice(`${failed} card(s) could not be archived.`);
+        onRefresh();
       }
-    }
-    if (failed > 0) alert(`${failed} card(s) could not be archived.`);
-    onRefresh();
+    });
   };
 
   // ── Create Task ──────────────────────────────────────────
   const handleCreate = async () => {
     if (!newTitle.trim()) return;
+    const project = getProject();
     setIsSubmitting(true);
     try {
       await client.createBoardTask({
@@ -248,7 +300,7 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
         assignee: newAssignee || undefined,
         labels: newLabels ? newLabels.split(',').map(l => l.trim()).filter(Boolean) : [],
         createdBy: newCreatedBy || 'Lead'
-      });
+      }, project);
       setNewTitle('');
       setNewDesc('');
       setNewPriority('medium');
@@ -257,7 +309,7 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
       setShowCreateModal(false);
       onRefresh();
     } catch (err: any) {
-      alert(`Create failed: ${err.message}`);
+      setNotice(`Create failed: ${err.message}`);
     } finally {
       setIsSubmitting(false);
     }
@@ -265,65 +317,77 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
 
   // ── Move Task (column navigation) ───────────────────────
   const handleMove = async (taskId: string, targetColumn: string) => {
+    const project = getProject();
     try {
-      await client.moveBoardTask(taskId, targetColumn, 'Dashboard');
+      await client.moveBoardTask(taskId, targetColumn, 'Dashboard', project);
       onRefresh();
-      if (selectedTask?.id === taskId) {
-        setSelectedTask({ ...selectedTask, column: targetColumn as BoardColumn });
-      }
     } catch (err: any) {
-      alert(`Move failed: ${err.message}`);
+      setNotice(`Could not move ${taskId} to ${COLUMN_CONFIG[targetColumn as BoardColumn]?.label || targetColumn}: ${err.message}`);
+      onRefresh();
     }
   };
 
   // ── Add Comment ─────────────────────────────────────────
   const handleAddComment = async () => {
     if (!selectedTask || !commentText.trim()) return;
+    const project = getProject();
     setIsSubmitting(true);
     try {
-      await client.addBoardTaskComment(selectedTask.id, commentText.trim(), commentAuthor || 'Lead');
+      await client.addBoardTaskComment(selectedTask.id, commentText.trim(), commentAuthor || 'Lead', project);
       setCommentText('');
-      onRefresh();
-      // Re-fetch the task detail
-      const board = await client.fetchBoard();
-      const updated = board.tasks.find(t => t.id === selectedTask.id);
-      if (updated) setSelectedTask(updated);
+      onRefresh(); // the drawer re-renders from the refreshed board
     } catch (err: any) {
-      alert(`Comment failed: ${err.message}`);
+      setNotice(`Comment failed: ${err.message}`);
     } finally {
       setIsSubmitting(false);
     }
   };
 
   // ── Delete Task ─────────────────────────────────────────
-  const handleDelete = async (taskId: string) => {
-    if (!confirm(`Delete task ${taskId}?`)) return;
-    try {
-      await client.deleteBoardTask(taskId);
-      setSelectedTask(null);
-      onRefresh();
-    } catch (err: any) {
-      alert(`Delete failed: ${err.message}`);
-    }
+  // The broker has no restore endpoint, so deletion is permanent: ask first (no undo is offered)
+  const handleDelete = (taskId: string) => {
+    const project = getProject();
+    setConfirmState({
+      title: `Delete ${taskId}`,
+      message: `Delete task ${taskId}? This cannot be undone.`,
+      confirmLabel: 'Delete',
+      danger: true,
+      onConfirm: async () => {
+        setConfirmState(null);
+        try {
+          await client.deleteBoardTask(taskId, project);
+          setSelectedId(null);
+          onRefresh();
+        } catch (err: any) {
+          setNotice(`Delete failed: ${err.message}`);
+        }
+      }
+    });
   };
 
   // ── Drag-and-Drop ───────────────────────────────────────
   const handleDragStart = (e: React.DragEvent, taskId: string) => {
     setDraggedTaskId(taskId);
+    dragProjectRef.current = getProject();
     e.dataTransfer.effectAllowed = 'move';
   };
 
-  const handleDragOver = (e: React.DragEvent) => {
+  const handleDragEnd = () => { setDraggedTaskId(null); setDragOverCol(null); };
+
+  const handleDragOver = (e: React.DragEvent, col: string) => {
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
+    if (dragOverCol !== col) setDragOverCol(col);
   };
 
   const handleDrop = async (e: React.DragEvent, targetColumn: string) => {
     e.preventDefault();
-    if (draggedTaskId) {
-      await handleMove(draggedTaskId, targetColumn);
-      setDraggedTaskId(null);
-    }
+    const id = draggedTaskId;
+    const sameProject = dragProjectRef.current === getProject();
+    setDraggedTaskId(null);
+    setDragOverCol(null);
+    // A card dragged in one project must never be dropped into another project's board
+    if (id && sameProject) await handleMove(id, targetColumn);
   };
 
   // ── Helpers ─────────────────────────────────────────────
@@ -391,7 +455,7 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Escape') { setSearchQuery(''); }
-                if (e.key === 'Enter' && exactIdMatch) { setSelectedTask(exactIdMatch); }
+                if (e.key === 'Enter' && exactIdMatch) { setSelectedId(exactIdMatch.id); }
               }}
               style={{
                 padding: '7px 30px 7px 30px',
@@ -536,6 +600,13 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
         </div>
       )}
 
+      {notice && (
+        <div role="alert" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', padding: '8px 14px', marginBottom: '12px', borderRadius: 'var(--radius-md)', border: '1px solid var(--color-danger, #ef4444)', background: 'rgba(239,68,68,0.1)', color: 'var(--text-primary)', fontSize: '12px', overflowWrap: 'anywhere' }}>
+          <span>{notice}</span>
+          <button className="btn btn-secondary btn-sm" onClick={() => setNotice(null)} aria-label="Dismiss message"><X size={12} /></button>
+        </div>
+      )}
+
       {/* Board */}
       <div className="kanban-scroller" style={{
         display: 'flex',
@@ -553,7 +624,8 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
             <div
               key={col}
               className="kanban-col"
-              onDragOver={handleDragOver}
+              onDragOver={(e) => handleDragOver(e, col)}
+              onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOverCol(c => (c === col ? null : c)); }}
               onDrop={(e) => handleDrop(e, col)}
               style={{
                 flex: '1 0 220px',
@@ -561,9 +633,9 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
                 maxWidth: '320px',
                 display: 'flex',
                 flexDirection: 'column',
-                background: 'var(--bg-card)',
                 borderRadius: '10px',
-                border: draggedTaskId ? '2px dashed var(--border-subtle)' : '1px solid var(--border-subtle)',
+                border: draggedTaskId && dragOverCol === col ? `2px solid ${config.color}` : draggedTaskId ? '2px dashed var(--border-subtle)' : '1px solid var(--border-subtle)',
+                background: draggedTaskId && dragOverCol === col ? config.color + '14' : 'var(--bg-card)',
               }}
             >
               {/* Column header */}
@@ -635,8 +707,16 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
                     <div
                       key={task.id}
                       draggable
+                      tabIndex={0}
+                      role="button"
+                      aria-label={`${task.id}: ${task.title}`}
                       onDragStart={(e) => handleDragStart(e, task.id)}
-                      onClick={() => { setSelectedTask(task); setDescExpanded(false); }}
+                      onDragEnd={handleDragEnd}
+                      onClick={() => { setSelectedId(task.id); setDescExpanded(false); }}
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return; // keys inside the card's own buttons stay theirs
+                        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelectedId(task.id); setDescExpanded(false); }
+                      }}
                       style={{
                         background: 'var(--bg-secondary)',
                         borderRadius: '8px',
@@ -699,6 +779,7 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
                         lineHeight: '1.3',
                         marginBottom: '8px',
                         wordBreak: 'break-word',
+                        overflowWrap: 'anywhere',
                       }}>
                         {task.title}
                       </div>
@@ -830,7 +911,7 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid var(--border-subtle)', paddingBottom: '14px' }}>
               <div>
                 <span style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>{selectedTask.id}</span>
-                <h3 style={{ fontSize: '16px', color: '#fff', marginTop: '4px', lineHeight: '1.3' }}>{selectedTask.title}</h3>
+                <h3 style={{ fontSize: '16px', color: '#fff', marginTop: '4px', lineHeight: '1.3', overflowWrap: 'anywhere' }}>{selectedTask.title}</h3>
               </div>
               <div style={{ display: 'flex', gap: '6px' }}>
                 <button
@@ -851,7 +932,7 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
             </div>
 
             {/* Meta grid */}
-            <div className="meta-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', padding: '14px 0', borderBottom: '1px solid var(--border-subtle)' }}>
+            <div className="meta-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px', padding: '14px 0', borderBottom: '1px solid var(--border-subtle)' }}>
               <div>
                 <div className="form-label">Column</div>
                 <select
@@ -1051,6 +1132,17 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
         </div>
       )}
 
+      {confirmState && (
+        <ConfirmDialog
+          title={confirmState.title}
+          message={confirmState.message}
+          confirmLabel={confirmState.confirmLabel}
+          danger={confirmState.danger}
+          onConfirm={confirmState.onConfirm}
+          onCancel={() => setConfirmState(null)}
+        />
+      )}
+
       {/* ── Create Task Modal ── */}
       {showCreateModal && (
         <div className="drawer-backdrop" onClick={() => setShowCreateModal(false)}>
@@ -1088,7 +1180,7 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
                 />
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px' }}>
                 <div>
                   <div className="form-label">Column</div>
                   <select className="select-filter" value={createColumn} onChange={(e) => setCreateColumn(e.target.value as BoardColumn)} style={{ width: '100%' }}>
@@ -1108,7 +1200,7 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
                 </div>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px' }}>
                 <div>
                   <div className="form-label">Assignee</div>
                   <select className="select-filter" value={newAssignee} onChange={(e) => setNewAssignee(e.target.value)} style={{ width: '100%' }}>

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { Radio, Clock, Globe, Mail, Send, X, AlertCircle, CheckCircle, Key, FolderKanban } from 'lucide-react';
+import { Radio, Clock, Globe, Mail, Send, AlertCircle, CheckCircle, Key, FolderKanban, Plus } from 'lucide-react';
+import { Modal } from './Modal';
 import { SystemSnapshot, ProjectSummary } from '../types';
 import { client, promptNewAuthToken } from '../api';
 
@@ -38,8 +39,22 @@ export const TopNav: React.FC<TopNavProps> = ({ snapshot, wsConnected, onRefresh
   const [sending, setSending] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  // The draft belongs to one project: never carry it over to another
+  useEffect(() => {
+    setSubject(''); setMessage(''); setTaskReference(''); setUrgency('DECISION_NEEDED');
+    setStatusMessage(null); setModalOpen(false);
+  }, [activeProjectId]);
+
+  // Re-render every 5s so the "stale" marker appears even if no snapshot arrives
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 5000);
+    return () => clearInterval(t);
+  }, []);
+  const updatedMs = snapshot?.timestamp ? new Date(snapshot.timestamp).getTime() : NaN;
+  const isStale = Number.isFinite(updatedMs) && now - updatedMs > 30000;
   const formatLastUpdate = (iso?: string) => {
-    if (!iso) return 'Waiting...';
+    if (!iso || !Number.isFinite(updatedMs)) return 'no data yet';
     return new Date(iso).toLocaleTimeString();
   };
 
@@ -100,30 +115,33 @@ export const TopNav: React.FC<TopNavProps> = ({ snapshot, wsConnected, onRefresh
           )}
 
           {realProjects.length > 0 && (
-            <label
-              className="project-picker"
-              title={activeProject ? `${activeProject.mailboxPath || ''}${activeProject.exists ? '' : ' (mailbox missing)'}` : 'Project'}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-            >
-              <FolderKanban size={14} aria-hidden="true" />
-              <span className="sr-only" style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}>Project</span>
-              <select
-                className="select-filter"
-                aria-label="Project"
-                value={activeProjectId || ''}
-                onChange={(e) => {
-                  if (e.target.value === '__new__') { onNewProject && onNewProject(); return; }
-                  onProjectChange && onProjectChange(e.target.value);
-                }}
+            <>
+              <label
+                className="project-picker"
+                title={activeProject ? `${activeProject.mailboxPath || ''}${activeProject.exists ? '' : ' (mailbox missing)'}` : 'Project'}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
               >
-                {realProjects.map(p => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}{p.exists ? '' : ' (missing)'}{p.taskCounts && p.taskCounts.pending > 0 ? ` · ${p.taskCounts.pending} pending` : ''}
-                  </option>
-                ))}
-                {onNewProject && <option value="__new__">+ New project...</option>}
-              </select>
-            </label>
+                <FolderKanban size={14} aria-hidden="true" />
+                <span className="sr-only">Project</span>
+                <select
+                  className="select-filter"
+                  aria-label="Project"
+                  value={activeProjectId || ''}
+                  onChange={(e) => onProjectChange && onProjectChange(e.target.value)}
+                >
+                  {realProjects.map(p => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}{p.exists ? '' : ' (missing)'}{p.taskCounts && p.taskCounts.pending > 0 ? ` · ${p.taskCounts.pending} pending` : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {onNewProject && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={onNewProject} title="Create a new project" aria-label="New project">
+                  <Plus size={13} /><span>New project</span>
+                </button>
+              )}
+            </>
           )}
 
           {snapshot?.zrok?.status === 'CONNECTED' && (
@@ -135,7 +153,7 @@ export const TopNav: React.FC<TopNavProps> = ({ snapshot, wsConnected, onRefresh
 
           <div className="top-updated">
             <Clock size={13} />
-            <span>Updated: {formatLastUpdate(snapshot?.timestamp)}</span>
+            <span>Updated {formatLastUpdate(snapshot?.timestamp)}{isStale && <> <span className="stale-marker" title="No fresh data for over 30 seconds">(stale)</span></>}</span>
           </div>
         </div>
 
@@ -164,67 +182,31 @@ export const TopNav: React.FC<TopNavProps> = ({ snapshot, wsConnected, onRefresh
         </div>
       </header>
 
+      {activeProject && !activeProject.placeholder && activeProject.exists === false && (
+        <div className="alert-banner" role="alert">
+          <span>
+            The mailbox file for <strong>{activeProject.name}</strong> was not found at <code style={{ overflowWrap: 'anywhere' }}>{activeProject.mailboxPath || '(no path set)'}</code>. Agents cannot read or write messages until it exists.
+            {' '}If the file moved, the path can be fixed in <code>config/local.json</code>.
+          </span>
+          {onNewProject && <button className="btn btn-secondary btn-sm" onClick={onNewProject}>Create a new project instead</button>}
+        </div>
+      )}
+
       {/* Notify Owner Modal Dialog */}
       {modalOpen && (
-        <div className="overlay-scroll" style={{
-          position: 'fixed',
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-          backgroundColor: 'rgba(5, 9, 20, 0.75)',
-          backdropFilter: 'blur(4px)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          zIndex: 1000,
-          padding: '16px'
-        }}>
-          <div className="metric-card" style={{
-            width: '100%',
-            maxWidth: '540px',
-            background: 'var(--bg-card)',
-            border: '1px solid var(--border-subtle)',
-            borderRadius: '12px',
-            boxShadow: '0 20px 40px rgba(0,0,0,0.5)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '16px',
-            padding: '24px'
-          }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border-subtle)', paddingBottom: '14px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <div style={{
-                  width: '32px',
-                  height: '32px',
-                  borderRadius: '8px',
-                  background: 'var(--accent-glow)',
-                  border: '1px solid rgba(56, 189, 248, 0.3)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center'
-                }}>
-                  <Mail size={16} color="var(--accent-primary)" />
-                </div>
-                <div>
-                  <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 700, color: '#fff' }}>Notify Human Owner</h3>
-                  <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-muted)' }}>
-                    Dispatches transactional email directly via Brevo API
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setModalOpen(false)}
-                style={{ background: 'transparent', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: '4px' }}
-              >
-                <X size={18} />
-              </button>
-            </div>
-
-            <form onSubmit={handleSend} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+        <Modal
+          title={<><Mail size={16} color="var(--accent-primary)" /><span>Notify Human Owner{activeProject ? ` · ${activeProject.name}` : ''}</span></>}
+          onClose={() => setModalOpen(false)}
+          maxWidth="540px"
+          dismissOnBackdrop={!(subject.trim() || message.trim() || taskReference.trim())}
+        >
+          <form onSubmit={handleSend}>
+            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-muted)' }}>
+                Dispatches a transactional email directly via the Brevo API
+              </p>
               {statusMessage && (
-                <div style={{
+                <div role={statusMessage.type === 'error' ? 'alert' : 'status'} style={{
                   padding: '10px 14px',
                   borderRadius: '6px',
                   fontSize: '12.5px',
@@ -241,15 +223,8 @@ export const TopNav: React.FC<TopNavProps> = ({ snapshot, wsConnected, onRefresh
               )}
 
               <div>
-                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '6px' }}>
-                  Urgency Level
-                </label>
-                <select
-                  value={urgency}
-                  onChange={(e) => setUrgency(e.target.value)}
-                  className="select-filter"
-                  style={{ width: '100%', padding: '8px 12px', borderRadius: '6px', background: 'var(--bg-input)', border: '1px solid var(--border-subtle)', color: '#fff' }}
-                >
+                <label htmlFor="no-urgency" style={labelStyle}>Urgency Level</label>
+                <select id="no-urgency" value={urgency} onChange={(e) => setUrgency(e.target.value)} className="select-filter" style={fieldStyle}>
                   <option value="DECISION_NEEDED">Decision Needed (Amber)</option>
                   <option value="URGENT_BLOCKER">Urgent Blocker (Red Alert)</option>
                   <option value="MILESTONE_REACHED">Milestone Reached (Green)</option>
@@ -259,79 +234,37 @@ export const TopNav: React.FC<TopNavProps> = ({ snapshot, wsConnected, onRefresh
               </div>
 
               <div>
-                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '6px' }}>
-                  Subject
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. Decision Needed: Boss Arena Lighting Optimization"
-                  value={subject}
-                  onChange={(e) => setSubject(e.target.value)}
-                  className="search-input"
-                  style={{ width: '100%', padding: '8px 12px', borderRadius: '6px', background: 'var(--bg-input)', border: '1px solid var(--border-subtle)', color: '#fff' }}
-                />
+                <label htmlFor="no-subject" style={labelStyle}>Subject</label>
+                <input id="no-subject" type="text" placeholder="e.g. Decision Needed: Boss Arena Lighting Optimization" value={subject}
+                  onChange={(e) => setSubject(e.target.value)} className="search-input" style={fieldStyle} />
               </div>
 
               <div>
-                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '6px' }}>
-                  Task Reference (Optional)
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. X-280 or DECISION-2026-10-31"
-                  value={taskReference}
-                  onChange={(e) => setTaskReference(e.target.value)}
-                  className="search-input"
-                  style={{ width: '100%', padding: '8px 12px', borderRadius: '6px', background: 'var(--bg-input)', border: '1px solid var(--border-subtle)', color: '#fff' }}
-                />
+                <label htmlFor="no-ref" style={labelStyle}>Task Reference (Optional)</label>
+                <input id="no-ref" type="text" placeholder="e.g. X-280 or DECISION-2026-10-31" value={taskReference}
+                  onChange={(e) => setTaskReference(e.target.value)} className="search-input" style={fieldStyle} />
               </div>
 
               <div>
-                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '6px' }}>
-                  Message Content
-                </label>
-                <textarea
-                  rows={4}
-                  placeholder="Describe the blocker, decision alternatives, or summary for the human owner..."
-                  value={message}
-                  onChange={(e) => setMessage(e.target.value)}
-                  style={{
-                    width: '100%',
-                    padding: '10px 12px',
-                    borderRadius: '6px',
-                    background: 'var(--bg-input)',
-                    border: '1px solid var(--border-subtle)',
-                    color: '#fff',
-                    fontFamily: 'inherit',
-                    fontSize: '13px',
-                    resize: 'vertical'
-                  }}
-                />
+                <label htmlFor="no-message" style={labelStyle}>Message Content</label>
+                <textarea id="no-message" rows={4} placeholder="Describe the blocker, decision alternatives, or summary for the human owner..."
+                  value={message} onChange={(e) => setMessage(e.target.value)}
+                  style={{ ...fieldStyle, padding: '10px 12px', fontFamily: 'inherit', fontSize: '13px', resize: 'vertical' }} />
               </div>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '6px' }}>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => setModalOpen(false)}
-                  disabled={sending}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="btn btn-primary btn-sm"
-                  disabled={sending}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-                >
-                  <Send size={13} />
-                  <span>{sending ? 'Sending...' : 'Send Notification'}</span>
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setModalOpen(false)} disabled={sending}>Cancel</button>
+              <button type="submit" className="btn btn-primary btn-sm" disabled={sending} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                <Send size={13} />
+                <span>{sending ? 'Sending...' : 'Send Notification'}</span>
+              </button>
+            </div>
+          </form>
+        </Modal>
       )}
     </>
   );
 };
+
+const labelStyle: React.CSSProperties = { display: 'block', fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '6px' };
+const fieldStyle: React.CSSProperties = { width: '100%', padding: '8px 12px', borderRadius: '6px', background: 'var(--bg-input)', border: '1px solid var(--border-subtle)', color: '#fff' };

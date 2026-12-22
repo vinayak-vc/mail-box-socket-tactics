@@ -192,6 +192,13 @@ class MailboxWatcher extends EventEmitter {
           }, this.debounceIntervalMs);
         }
       });
+      // A removed folder / unplugged drive makes the watcher emit 'error': unhandled, that ends the whole broker.
+      // The poll fallback below keeps working (and reports the missing file) on its own.
+      this.fsWatcher.on('error', (err) => {
+        console.warn(`[MailboxWatcher] fs.watch error (polling continues): ${err.message}`);
+        try { this.fsWatcher.close(); } catch (_) { /* already closed */ }
+        this.fsWatcher = null;
+      });
     } catch (err) {
       console.warn(`[MailboxWatcher] fs.watch setup warning: ${err.message}`);
     }

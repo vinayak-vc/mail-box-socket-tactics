@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { client } from '../api';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 
 interface AppRow {
   name: string;
@@ -52,6 +53,9 @@ export const AppsView: React.FC = () => {
   const [copied, setCopied] = useState(false);
   const [search, setSearch] = useState('');
   const [appFilter, setAppFilter] = useState('all');
+  const [failures, setFailures] = useState(0);
+  const failuresRef = useRef(0);
+  const [pending, setPending] = useState<{ title: string; message: string; confirmLabel: string; danger?: boolean; action: () => void } | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -59,15 +63,25 @@ export const AppsView: React.FC = () => {
       setApps(a.apps || []);
       setLog(l.requests || []);
       setError(null);
+      failuresRef.current = 0; setFailures(0);
     } catch (err: any) {
+      failuresRef.current += 1; setFailures(failuresRef.current);
       setError(err.message || 'Failed to load apps (this needs the owner token from the computer that runs MailSocket)');
     }
   }, []);
 
   useEffect(() => {
-    load();
-    const t = setInterval(load, 4000);
-    return () => clearInterval(t);
+    // Poll every 4s; after repeated failures back off (x2 each time) up to 30s so a dead broker is not hammered
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = async () => {
+      await load();
+      if (stopped) return;
+      const delay = Math.min(30000, 4000 * Math.pow(2, Math.max(0, failuresRef.current - 1)));
+      timer = setTimeout(tick, failuresRef.current > 0 ? delay : 4000);
+    };
+    tick();
+    return () => { stopped = true; clearTimeout(timer); };
   }, [load]);
 
   const run = async (fn: () => Promise<void>) => {
@@ -99,7 +113,12 @@ export const AppsView: React.FC = () => {
         </p>
       </div>
 
-      {error && <div className="alert alert-danger" role="alert" style={{ marginBottom: '12px' }}>{error}</div>}
+      {error && (
+        <div className="alert alert-danger" role="alert" style={{ marginBottom: '12px', display: 'flex', gap: '10px', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+          <span>{failures >= 2 ? 'Broker offline. ' : ''}{error}{failures >= 2 ? ' Retrying with longer pauses.' : ''}</span>
+          <button className="btn btn-secondary btn-sm" onClick={() => { load(); }}>Retry</button>
+        </div>
+      )}
 
       {shownToken && (
         <div className="card" data-testid="app-token-banner" style={{ padding: '12px', marginBottom: '12px', border: '1px solid var(--accent-amber, #f59e0b)' }}>
@@ -136,6 +155,12 @@ export const AppsView: React.FC = () => {
         {apps.length === 0 && !error && (
           <div className="card" style={{ padding: '16px', textAlign: 'center', opacity: 0.75 }}>No apps yet. Create one above.</div>
         )}
+        {apps.length === 0 && error && (
+          <div className="card" style={{ padding: '16px', textAlign: 'center' }}>
+            <p style={{ margin: '0 0 8px' }}>The list of apps could not be loaded, so nothing is shown here yet.</p>
+            <button className="btn btn-primary btn-sm" onClick={() => { load(); }}>Retry</button>
+          </div>
+        )}
         {apps.map((a) => (
           <div key={a.name} className="card" data-testid={`app-card-${a.name}`} style={{ padding: '12px' }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -154,25 +179,25 @@ export const AppsView: React.FC = () => {
             </div>
             <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
               <button className="btn btn-secondary btn-sm" disabled={busy || a.source !== 'file'} title={a.source !== 'file' ? 'Defined in config or environment: change its token there' : 'New token, the old one stops working at once'}
-                onClick={() => { if (confirm(`Rotate the token of “${a.name}”? The app disconnects and needs the new token.`)) run(async () => { const r = await client.rotateApp(a.name); setShownToken({ app: r.app, token: r.token }); setCopied(false); }); }}>
+                onClick={() => setPending({ title: `Rotate the token of “${a.name}”?`, message: 'The app disconnects and needs the new token.', confirmLabel: 'Rotate token', danger: true, action: () => run(async () => { const r = await client.rotateApp(a.name); setShownToken({ app: r.app, token: r.token }); setCopied(false); }) })}>
                 Rotate token
               </button>
               <button className="btn btn-secondary btn-sm" disabled={busy || Boolean(a.revokedAt)}
-                onClick={() => { if (confirm(`Revoke “${a.name}”? It is disconnected and cannot reconnect until you rotate its token.`)) run(async () => { await client.revokeApp(a.name); }); }}>
+                onClick={() => setPending({ title: `Revoke “${a.name}”?`, message: 'It is disconnected and cannot reconnect until you rotate its token.', confirmLabel: 'Revoke', danger: true, action: () => run(async () => { await client.revokeApp(a.name); }) })}>
                 Revoke
               </button>
               <button className="btn btn-secondary btn-sm" disabled={busy}
                 onClick={() => {
                   const turnOn = !(a.headless && a.headless.enabled);
                   const ask = turnOn
-                    ? `Switch the headless responder ON for “${a.name}”?\n\nWhen no chat session picks up a request, the broker runs a short \`claude -p\` with YOUR logged-in Claude Code (no tools, no files). It uses your Claude usage and is meant for your own apps only.`
-                    : `Switch the headless responder OFF for “${a.name}”?`;
-                  if (confirm(ask)) run(async () => { await client.setAppHeadless(a.name, turnOn); });
+                    ? 'When no chat session picks up a request, the broker runs a short `claude -p` with YOUR logged-in Claude Code (no tools, no files). It uses your Claude usage and is meant for your own apps only.'
+                    : 'The broker will stop answering by itself when no chat session picks up a request.';
+                  setPending({ title: `Switch the headless responder ${turnOn ? 'ON' : 'OFF'} for “${a.name}”?`, message: ask, confirmLabel: turnOn ? 'Switch on' : 'Switch off', action: () => run(async () => { await client.setAppHeadless(a.name, turnOn); }) });
                 }}>
                 {a.headless && a.headless.enabled ? 'Headless OFF' : 'Headless ON'}
               </button>
               <button className="btn btn-secondary btn-sm" disabled={busy || a.source !== 'file'}
-                onClick={() => { if (confirm(`Delete “${a.name}”? Its token stops working for good.`)) run(async () => { await client.deleteApp(a.name); }); }}>
+                onClick={() => setPending({ title: `Delete “${a.name}”?`, message: 'Its token stops working for good.', confirmLabel: 'Delete app', danger: true, action: () => run(async () => { await client.deleteApp(a.name); }) })}>
                 Delete
               </button>
             </div>
@@ -204,6 +229,16 @@ export const AppsView: React.FC = () => {
           ))}
         </div>
       </div>
+      {pending && (
+        <ConfirmDialog
+          title={pending.title}
+          message={pending.message}
+          confirmLabel={pending.confirmLabel}
+          danger={pending.danger}
+          onConfirm={() => { const a = pending.action; setPending(null); a(); }}
+          onCancel={() => setPending(null)}
+        />
+      )}
     </div>
   );
 };

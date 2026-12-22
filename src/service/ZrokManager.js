@@ -6,7 +6,7 @@
  * to ensure persistent URLs across server restarts with zero ghost shares.
  */
 
-const { spawn, execSync } = require('child_process');
+const { spawn, execSync, execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
@@ -27,6 +27,9 @@ class ZrokManager {
     this.status = this.enabled ? 'DISCONNECTED' : 'DISABLED';
     this.lastError = null;
     this.logger = options.logger || console;
+    this._stopping = false;
+    this._restartAttempts = 0;
+    this._restartTimer = null;
 
     // Safety exit hook: release share token if Node process exits abruptly
     this._exitHandler = () => {
@@ -60,7 +63,7 @@ class ZrokManager {
     }
 
     try {
-      const whereResult = execSync('where.exe zrok2', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      const whereResult = execSync('where.exe zrok2', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim();
       if (whereResult) return whereResult.split('\n')[0].trim();
     } catch (_) {}
 
@@ -187,7 +190,7 @@ class ZrokManager {
       execSync(`"${this.binPath}" delete share ${token}`, {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 8000
+        timeout: 5000
       });
       this.logger.log(`[ZrokManager] Released zrok cloud share '${token}'.`);
     } catch (_) {
@@ -195,7 +198,7 @@ class ZrokManager {
         execSync(`"${this.binPath}" release ${token}`, {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'ignore'],
-          timeout: 8000
+          timeout: 5000
         });
         this.logger.log(`[ZrokManager] Released zrok share '${token}' using legacy syntax.`);
       } catch (_) {}
@@ -221,7 +224,8 @@ class ZrokManager {
       for (const share of shares) {
         const sTarget = (share.target || share.backendProxyEndpoint || '').replace(/\/+$/, '');
         const hasEndpoint = (share.frontendEndpoints || []).some((ep) => ep.includes(this.reservedName));
-        if ((sTarget === normalizedTarget || sTarget.includes(`:${this._targetPort()}`) || hasEndpoint) && share.shareToken) {
+        // Exact target or our reserved name only: matching by port alone could delete someone else's share
+        if ((sTarget === normalizedTarget || hasEndpoint) && share.shareToken) {
           this.logger.log(`[ZrokManager] Cleaning up stale share '${share.shareToken}' (target: ${sTarget})...`);
           this.deleteShare(share.shareToken);
         }
@@ -240,30 +244,49 @@ class ZrokManager {
   }
 
   /**
-   * Kills any orphan zrok processes that are targeting the broker's HTTP port
+   * Kills orphan zrok share processes left by an earlier run of THIS tunnel. A process is only touched when its command line
+   * contains BOTH our reserved share name and our target; anything else (a developer's own zrok) is never killed.
+   * Uses PowerShell/CIM (wmic is gone on current Windows 11).
    */
   _killLingeringProcesses() {
     if (process.platform !== 'win32') return;
     try {
-      const wmicOut = execSync('wmic process where "name like \'%zrok%\'" get ProcessId,CommandLine /format:csv', {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 5000
-      });
-      const lines = wmicOut.split('\n');
-      for (const line of lines) {
-        if (line.includes(String(this._targetPort())) || line.includes('mailsocket')) {
-          const parts = line.trim().split(',');
-          const pid = parts[parts.length - 1];
-          if (pid && /^\d+$/.test(pid) && parseInt(pid, 10) !== process.pid) {
-            try {
-              execSync(`taskkill /pid ${pid} /f /t`, { stdio: 'ignore' });
-              this.logger.log(`[ZrokManager] Terminated lingering zrok process PID ${pid}.`);
-            } catch (_) {}
-          }
+      const out = execFileSync('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        "Get-CimInstance Win32_Process -Filter \"Name like '%zrok%'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"
+      ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000, windowsHide: true });
+      const target = this.target.replace(/\/+$/, '');
+      const ownPid = this.process && this.process.pid;
+      for (const line of out.split(/\r?\n/)) {
+        const tab = line.indexOf('\t');
+        if (tab < 0) continue;
+        const pid = line.slice(0, tab).trim();
+        const cmd = line.slice(tab + 1);
+        if (!/^\d+$/.test(pid)) continue;
+        const n = parseInt(pid, 10);
+        if (n === process.pid || n === ownPid) continue;
+        if (cmd.includes(this.nameSelection) && cmd.includes(target)) {
+          try {
+            execFileSync('taskkill', ['/pid', pid, '/f', '/t'], { stdio: 'ignore', timeout: 5000, windowsHide: true });
+            this.logger.log(`[ZrokManager] Terminated lingering zrok process PID ${pid}.`);
+          } catch (_) {}
         }
       }
     } catch (_) {}
+  }
+
+  /** After an unexpected tunnel exit: bounded retries (max 3) with backoff, only while we were not asked to stop. */
+  _scheduleRestart() {
+    if (this._stopping || this._restartAttempts >= 3 || this._restartTimer) return;
+    const delay = 2000 * Math.pow(2, this._restartAttempts);
+    this._restartAttempts += 1;
+    this.logger.log(`[ZrokManager] Tunnel exited unexpectedly; restart ${this._restartAttempts}/3 in ${delay} ms.`);
+    this._restartTimer = setTimeout(() => {
+      this._restartTimer = null;
+      if (this._stopping || this.process) return;
+      this.start().catch((err) => this.logger.warn(`[ZrokManager] Restart failed: ${err.message}`));
+    }, delay);
+    if (this._restartTimer.unref) this._restartTimer.unref();
   }
 
   /**
@@ -279,6 +302,7 @@ class ZrokManager {
       return this.publicUrl;
     }
 
+    this._stopping = false;
     this.status = 'STARTING';
     const envReady = await this.ensureEnvironment();
     if (!envReady) {
@@ -312,10 +336,12 @@ class ZrokManager {
         if (this.status !== 'DISCONNECTED') {
           this.logger.log(`[ZrokManager] zrok tunnel exited with code ${code} / signal ${signal}`);
         }
+        const wasCurrent = this.process === child;
         this.process = null;
         this.status = 'DISCONNECTED';
         this.publicUrl = null;
         this.shareToken = null;
+        if (wasCurrent) this._scheduleRestart();
       });
 
       // Poll overview for up to 15 seconds to discover assigned public URL
@@ -346,6 +372,7 @@ class ZrokManager {
             : `https://${this.reservedName}.shares.zrok.io`;
 
           this.status = 'CONNECTED';
+          this._restartAttempts = 0;
           this.logger.log(`[ZrokManager] Public internet tunnel established: ${this.publicUrl}`);
           return this.publicUrl;
         }
@@ -368,13 +395,15 @@ class ZrokManager {
    * Stops the public zrok tunnel and deletes the share
    */
   async stop() {
+    this._stopping = true;
+    if (this._restartTimer) { clearTimeout(this._restartTimer); this._restartTimer = null; }
     this.status = 'DISCONNECTED';
     const tokenToDelete = this.shareToken;
 
     if (this.process) {
       try {
         if (process.platform === 'win32' && this.process.pid) {
-          execSync(`taskkill /pid ${this.process.pid} /f /t`, { stdio: 'ignore' });
+          execSync(`taskkill /pid ${this.process.pid} /f /t`, { stdio: 'ignore', timeout: 5000 });
         } else {
           this.process.kill('SIGKILL');
         }

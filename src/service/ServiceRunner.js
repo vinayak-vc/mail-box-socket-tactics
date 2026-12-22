@@ -130,6 +130,8 @@ function loadConfig() {
   return config;
 }
 
+// Note: a pid file naming a live pid is trusted. A recycled pid on Windows is not detectable safely here (adapters-only runs
+// write a pid file but no runtime file, and a starting broker has no runtime file yet), so probing ports was deliberately skipped.
 function isPidAlive(pid) {
   if (!pid) return false;
   try {
@@ -138,6 +140,21 @@ function isPidAlive(pid) {
   } catch (err) {
     return err.code === 'EPERM';
   }
+}
+
+/** Only a pid file that still holds OUR pid may be deleted by us (a newer broker may have replaced it). */
+function removePidFileIfOurs() {
+  try {
+    if (parseInt(fs.readFileSync(PID_PATH, 'utf8').trim(), 10) === process.pid) fs.unlinkSync(PID_PATH);
+  } catch (_) { /* gone or unreadable */ }
+}
+
+/**
+ * zrok shares are touched on stop only when the tunnel is enabled in config (or asked for with --zrok):
+ * with zrok disabled, a share found by port may well belong to something else (a developer's own tunnel).
+ */
+function shouldCleanupZrok(config, args = []) {
+  return !!((config && config.zrok && config.zrok.enabled === true) || args.includes('--zrok'));
 }
 
 async function queryStatus(httpPort = 8766) {
@@ -192,16 +209,18 @@ async function main() {
   }
 
   if (mode === '--stop') {
-    // Release any lingering zrok cloud shares
+    // Release lingering zrok cloud shares: ONLY when the tunnel is enabled (never touch shares of an unconfigured zrok)
     try {
       const config = loadConfig();
-      const zrokManager = new ZrokManager({
-        binPath: config.zrok?.binPath,
-        target: zrokTargetFor(config, Ports.resolvePorts({ config: config.broker }).httpPort),
-        token: config.zrok?.token || process.env.ZROK_TOKEN,
-        enabled: true
-      });
-      zrokManager.cleanupStaleShares();
+      if (shouldCleanupZrok(config, args)) {
+        const zrokManager = new ZrokManager({
+          binPath: config.zrok?.binPath,
+          target: zrokTargetFor(config, Ports.resolvePorts({ config: config.broker }).httpPort),
+          token: config.zrok?.token || process.env.ZROK_TOKEN,
+          enabled: true
+        });
+        zrokManager.cleanupStaleShares();
+      }
     } catch (_) {}
 
     if (fs.existsSync(PID_PATH)) {
@@ -244,6 +263,24 @@ async function main() {
       try { fs.unlinkSync(PID_PATH); } catch (_) { /* stale pid file: removed, retry */ }
     }
   }
+
+  // Shutdown requests (desktop app IPC, signals, parent gone) can arrive while the broker is still starting: install the
+  // handlers NOW and queue the request; it runs as soon as startup is complete (see `shutdownImpl` below).
+  let shutdownImpl = null;
+  let shutdownRequested = false;
+  const requestShutdown = () => {
+    if (shutdownImpl) shutdownImpl();
+    else shutdownRequested = true;
+  };
+  process.on('SIGINT', requestShutdown);
+  process.on('SIGTERM', requestShutdown);
+  // Started by the desktop app (child_process.fork): a clean stop on Windows cannot use signals
+  process.on('message', (m) => { if (m === 'shutdown' || (m && m.type === 'shutdown')) requestShutdown(); });
+  // The desktop app that started us is gone (crashed or killed): without this the broker keeps running, holds the pid file and
+  // the ports, and the next app launch fails with "already running".
+  if (typeof process.send === 'function') process.on('disconnect', requestShutdown);
+  // Last-chance cleanup on any normal exit (a hard kill cannot run it; readers then ignore the files once the pid is gone)
+  process.on('exit', () => { Ports.clearRuntime({ pid: process.pid }); removePidFileIfOurs(); });
 
   const config = loadConfig();
   // The previous run's ports (its process is gone, or the pid guard above would have stopped us): tried right after
@@ -397,48 +434,71 @@ async function main() {
 
   console.log(`[ServiceRunner] MailBox Socket Tactics running (PID: ${process.pid}) in mode ${mode}`);
 
+  let shuttingDown = false;
   const shutdown = async () => {
+    // SIGINT and the IPC 'shutdown' message can both arrive: run the sequence once
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log('\n[ServiceRunner] Initiating shutdown...');
+    // Deadline: a hung step (a zrok command, a client that never closes) must not outlive the desktop app's own kill timer
+    // and skip the cleanup below, so after this the pid / runtime files are released and the process ends anyway.
+    const deadline = setTimeout(() => {
+      console.error('[ServiceRunner] Shutdown took too long; exiting.');
+      Ports.clearRuntime({ pid: process.pid });
+      removePidFileIfOurs();
+      process.exit(0);
+    }, 6000);
     Ports.clearRuntime({ pid: process.pid }); // first: nobody should be pointed at ports that are closing
-    if (zrokManager) {
-      await zrokManager.stop();
+    try {
+      for (const adapter of adapters) {
+        try { adapter.stop(); } catch (_) {}
+      }
+      // The broker first (state saved, sockets closed); the tunnel (slow, blocking commands) last
+      if (broker) await broker.stop();
+      if (zrokManager) await zrokManager.stop();
+    } catch (err) {
+      console.error(`[ServiceRunner] Error during shutdown: ${err.message}`);
     }
-    for (const adapter of adapters) {
-      adapter.stop();
-    }
-    if (broker) {
-      await broker.stop();
-    }
-    if (fs.existsSync(PID_PATH)) {
-      try { fs.unlinkSync(PID_PATH); } catch (_) {}
-    }
+    clearTimeout(deadline);
+    removePidFileIfOurs();
     console.log('[ServiceRunner] Shutdown complete.');
     process.exit(0);
   };
 
-  // Last-chance cleanup on any normal exit (a hard kill cannot run it; readers then ignore the file once the pid is gone)
-  process.on('exit', () => { Ports.clearRuntime({ pid: process.pid }); });
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
-  // Started by the desktop app (child_process.fork): a clean stop on Windows cannot use signals
-  process.on('message', (m) => { if (m === 'shutdown' || (m && m.type === 'shutdown')) shutdown(); });
+  // An exception nobody caught must not end the broker (that takes the dashboard and every agent connection down with it).
+  // Log it and keep serving; a burst of them means the process is unhealthy, so then exit and let the desktop app restart it.
+  const recentFaults = [];
+  const onFault = (kind) => (err) => {
+    console.error(`[ServiceRunner] ${kind}: ${err && err.stack ? err.stack : err}`);
+    const now = Date.now();
+    recentFaults.push(now);
+    while (recentFaults.length && now - recentFaults[0] > 60000) recentFaults.shift();
+    if (recentFaults.length > 10) {
+      console.error('[ServiceRunner] Too many unexpected errors in a minute; exiting so the app can restart the broker.');
+      process.exit(1);
+    }
+  };
+  process.on('uncaughtException', onFault('Uncaught exception'));
+  process.on('unhandledRejection', onFault('Unhandled rejection'));
+
+  shutdownImpl = shutdown;
   if (typeof process.send === 'function') {
     // The desktop app learns the real ports from here (they differ from the preferred ones when those were busy)
     const ready = { type: 'ready', pid: process.pid, mode };
     if (broker) { const pi = broker.getPortInfo(); ready.wsPort = pi.port; ready.httpPort = pi.httpPort; ready.host = config.broker.host || '127.0.0.1'; }
     try { process.send(ready); } catch (_) { /* parent gone */ }
   }
+  // A shutdown that arrived during startup runs now that everything it must stop exists
+  if (shutdownRequested) shutdown();
 }
 
 if (require.main === module) {
   main().catch(err => {
     console.error(`[ServiceRunner] Fatal startup error: ${err.message}\n${err.stack}`);
-    if (fs.existsSync(PID_PATH)) {
-      try { fs.unlinkSync(PID_PATH); } catch (_) {}
-    }
+    removePidFileIfOurs();
     Ports.clearRuntime({ pid: process.pid });
     process.exit(1);
   });
 }
 
-module.exports = { main, loadConfig, zrokTargetFor };
+module.exports = { main, loadConfig, zrokTargetFor, shouldCleanupZrok, removePidFileIfOurs };

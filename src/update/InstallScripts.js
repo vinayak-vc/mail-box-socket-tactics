@@ -122,8 +122,24 @@ function canWriteDir(dir) {
   try { fs.accessSync(dir, fs.constants.W_OK); return true; } catch (_) { return false; }
 }
 
-/** Writes the helper into `workDir` and starts it detached. Returns { scriptPath, logPath }. */
-function launchHelper({ platform, workDir, pid, installerPath, installDir, newExe, oldExe, oldAppPath, destDir, newAppName, spawnFn = spawn }) {
+// Work dirs whose helper was already started by this process: a second start (double click, retry) would run two
+// installers against the same files.
+const launchedDirs = new Set();
+
+/** Writes the helper into `workDir` and starts it detached. Returns { scriptPath, logPath }. Starts at most once per workDir. */
+function launchHelper(opts) {
+  const key = path.resolve(opts.workDir);
+  if (launchedDirs.has(key)) throw new Error('The update installer was already started');
+  launchedDirs.add(key);
+  try {
+    return _launchHelper(opts);
+  } catch (err) {
+    launchedDirs.delete(key); // never started: allow a retry
+    throw err;
+  }
+}
+
+function _launchHelper({ platform, workDir, pid, installerPath, installDir, newExe, oldExe, oldAppPath, destDir, newAppName, spawnFn = spawn }) {
   fs.mkdirSync(workDir, { recursive: true, mode: 0o700 });
   const logPath = path.join(workDir, 'update.log');
   if (platform === 'windows') {

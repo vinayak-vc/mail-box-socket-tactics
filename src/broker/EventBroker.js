@@ -196,6 +196,7 @@ class EventBroker {
         lastSeen: null,
         currentTaskId: null,
         currentTaskTitle: null,
+        project: null,
         completedCount: 0,
         failedCount: 0,
         lastError: null
@@ -226,8 +227,8 @@ class EventBroker {
   /**
    * Builds the runtime context for one project: StateStore, project-scoped domain
    * services and (when the mailbox exists) a MailboxWatcher.
-   * A missing mailbox is fatal only for the default project; other projects start
-   * without a watcher and report `exists: false`.
+   * A missing mailbox is never fatal (default project included): the project starts
+   * without a watcher and reports `exists: false` / `watcherError`.
    */
   _createProjectContext(def, { isDefault }) {
     const ctx = {
@@ -270,7 +271,10 @@ class EventBroker {
           failFastOnMissing: true
         });
       } catch (err) {
-        if (isDefault) throw err;
+        // Never fatal, not even for the default project: a broker that exits here also takes the dashboard down, so the
+        // user could not even open it to fix or remove the project (typical after moving / copying a project folder or
+        // installing the app on another machine). The mailbox is still NOT created (no split mailbox): the project just runs
+        // without a watcher and reports watcherError / exists:false until its mailbox path is fixed.
         ctx.watcherError = err.message;
         console.warn(`[EventBroker] Project '${def.id}' mailbox unavailable, watcher disabled: ${err.message}`);
       }
@@ -426,6 +430,27 @@ class EventBroker {
     if (!ctx) return;
     if (ctx.watcher) ctx.watcher.stop();
     this.projects.delete(id);
+    this._purgeProjectRuntimeState(id);
+  }
+
+  /** Forgets per-project in-memory dedupe/loop state so a re-created project with the same id starts clean */
+  _purgeProjectRuntimeState(id) {
+    const prefix = `${id}:`;
+    try {
+      for (const k of Array.from(this.dispatchedAgents.keys())) if (String(k).startsWith(prefix)) this.dispatchedAgents.delete(k);
+      if (this.loopDetector && this.loopDetector.pairs) {
+        for (const k of Array.from(this.loopDetector.pairs.keys())) if (String(k).startsWith(prefix)) this.loopDetector.pairs.delete(k);
+      }
+      for (const st of this.clients.values()) {
+        if (!st || !st.deliveredMessages) continue;
+        for (const k of Array.from(st.deliveredMessages)) if (String(k).startsWith(prefix)) st.deliveredMessages.delete(k);
+      }
+      for (const t of this.agentTelemetry.values()) {
+        if (t && t.project === id) { t.project = null; t.currentTaskId = null; t.currentTaskTitle = null; if (t.status === 'working') t.status = 'idle'; }
+      }
+    } catch (err) {
+      console.warn(`[EventBroker] purge of project '${id}' runtime state failed: ${err.message}`);
+    }
   }
 
   _setDefaultProject(id) {
@@ -483,7 +508,7 @@ class EventBroker {
     for (const cand of wsCandidates) {
       try {
         this.wss = await new Promise((resolve, reject) => {
-          const wss = new WebSocket.Server({ host: this.host, port: cand }, () => resolve(wss));
+          const wss = new WebSocket.Server({ host: this.host, port: cand, maxPayload: 524288 }, () => resolve(wss));
           wss.on('error', reject);
         });
         lastErr = null;
@@ -505,7 +530,15 @@ class EventBroker {
     for (const cand of httpCandidates) {
       try {
         this.httpServer = await new Promise((resolve, reject) => {
-          const srv = http.createServer((req, res) => this.handleHttpRequest(req, res));
+          const srv = http.createServer((req, res) => {
+            try {
+              const r = this.handleHttpRequest(req, res);
+              // handleHttpRequest may be async: a rejected promise must not become an unhandled rejection
+              if (r && typeof r.catch === 'function') r.catch((err) => this._httpFailure(res, err));
+            } catch (err) {
+              this._httpFailure(res, err);
+            }
+          });
           srv.once('error', reject);
           srv.listen(cand, this.host, () => { srv.removeListener('error', reject); srv.on('error', () => {}); resolve(srv); });
         });
@@ -594,15 +627,17 @@ class EventBroker {
     });
 
     // 5. Start Heartbeat Timer
-    this.heartbeatTimer = setInterval(() => this.runHeartbeat(), this.heartbeatIntervalMs);
-    this.stalledTimer = setInterval(() => this.checkStalledMessages(), this.stalledCheckIntervalMs);
+    // Every timer body is guarded: an exception escaping a setInterval callback (a file-lock timeout, EPERM on the state file)
+    // would end the whole broker process, and with it the dashboard and every agent connection.
+    this.heartbeatTimer = setInterval(() => this._guarded('heartbeat', () => this.runHeartbeat()), this.heartbeatIntervalMs);
+    this.stalledTimer = setInterval(() => this._guarded('stalled check', () => this.checkStalledMessages()), this.stalledCheckIntervalMs);
     if (this.stalledTimer.unref) this.stalledTimer.unref();
-    this.appSweepTimer = setInterval(() => this.appGateway.sweep(), this.appSweepIntervalMs);
+    this.appSweepTimer = setInterval(() => this._guarded('app sweep', () => this.appGateway.sweep()), this.appSweepIntervalMs);
     if (this.appSweepTimer.unref) this.appSweepTimer.unref();
     const backupEnabled = this.backupConfig.enabled !== false;
     if (backupEnabled) {
       const intervalMs = this.backupIntervalMs || ((this.backupConfig.intervalHours || 24) * 60 * 60 * 1000);
-      this.backupTimer = setInterval(() => this.runScheduledBackups(), intervalMs);
+      this.backupTimer = setInterval(() => this._guarded('scheduled backup', () => this.runScheduledBackups()), intervalMs);
       if (this.backupTimer.unref) this.backupTimer.unref();
     }
 
@@ -894,7 +929,10 @@ class EventBroker {
         let telem = this.agentTelemetry.get(normId);
         if (telem) {
           if (msg.status) telem.status = msg.status;
-          if (msg.currentTaskId !== undefined) telem.currentTaskId = msg.currentTaskId;
+          if (msg.currentTaskId !== undefined) {
+            telem.currentTaskId = msg.currentTaskId;
+            telem.project = msg.currentTaskId ? (msg.project || clientState.project || telem.project || null) : null;
+          }
           if (msg.currentTaskTitle !== undefined) telem.currentTaskTitle = msg.currentTaskTitle;
           telem.lastHeartbeat = new Date().toISOString();
           telem.lastSeen = new Date().toISOString();
@@ -902,6 +940,7 @@ class EventBroker {
         this.broadcastDashboardEvent('AGENT_STATUS_CHANGE', {
           agentId: clientState.agentId,
           status: msg.status || 'idle',
+          project: msg.project || clientState.project || undefined,
           currentTaskId: msg.currentTaskId,
           currentTaskTitle: msg.currentTaskTitle
         });
@@ -1191,6 +1230,8 @@ class EventBroker {
     const preview = AppGateway.view(r, { previewChars: 120 }).payloadPreview;
     for (const [ws, st] of this.clients.entries()) {
       if (!st.authenticated || st.isApp || !st.responder) continue;
+      // A responder bound to specific projects only hears about requests that name one of them
+      if (r.project && st.projects instanceof Set && !st.projects.has(String(r.project).toLowerCase())) continue;
       try {
         ws.send(JSON.stringify({ type: 'APP_REQUEST_NOTIFY', requestId: r.requestId, app: r.app, requestType: r.type, preview }));
       } catch (_) { /* a dead responder socket is cleaned up by the heartbeat */ }
@@ -1254,6 +1295,8 @@ class EventBroker {
         summary: `Loop suspected between ${lp.agentA} and ${lp.agentB} (${lp.heldCount || 0} held)`
       });
     }
+    // App requests are not tied to a project: show them once, in the default project, instead of in every project
+    if (ctx.id !== this.defaultProjectId) return items;
     const since = this.now() - 30 * 60 * 1000;
     const unanswered = {};
     for (const r of this.appGateway.list({ state: 'expired' })) {
@@ -1348,8 +1391,8 @@ class EventBroker {
               if (this.stalledRenotifyAgent) {
                 this.publishMessage({ messageId: id, sender: t.sender, recipientRaw: agentId }, ctx, { redispatch: true });
               }
-              if (this.stalledEmailOwner && this.emailService && typeof this.emailService.sendOwnerNotification === 'function') {
-                this.emailService.sendOwnerNotification({
+              if (this.stalledEmailOwner && this.domainServices && this.domainServices.emailService && typeof this.domainServices.emailService.sendOwnerNotification === 'function') {
+                this.domainServices.emailService.sendOwnerNotification({
                   subject: `[MailSocket] Stalled message ${id} (${ctx.name})`,
                   message: `Message ${id} addressed to ${agentId} in project ${ctx.name} has not been claimed or acknowledged.`,
                   urgency: 'normal',
@@ -1608,10 +1651,14 @@ class EventBroker {
       const t = store.getTask(messageId);
       if (t && this.loopDetector) this.loopDetector.resume(ctx.id, t.sender, agentId);
       if (telem) {
-        telem.status = 'idle';
-        telem.currentTaskId = null;
-        telem.currentTaskTitle = null;
         telem.completedCount = (telem.completedCount || 0) + 1;
+        // Only clear the current task when it is THIS task in THIS project (telemetry is global per agent)
+        if (!telem.currentTaskId || (telem.currentTaskId === messageId && (!telem.project || telem.project === ctx.id))) {
+          telem.status = 'idle';
+          telem.currentTaskId = null;
+          telem.currentTaskTitle = null;
+          telem.project = null;
+        }
       }
       this.logger.log({
         level: 'INFO',
@@ -1627,6 +1674,7 @@ class EventBroker {
       if (telem) {
         telem.status = 'working';
         telem.currentTaskId = messageId;
+        telem.project = ctx.id;
         const t = store.getTask(messageId);
         telem.currentTaskTitle = (t && t.sender) ? `Task from ${t.sender}` : messageId;
       }
@@ -1664,7 +1712,9 @@ class EventBroker {
         this.metrics.retriesTriggered++;
         const delay = this.backoffInitialMs * Math.pow(2, failResult.attempt - 1);
         console.log(`[EventBroker] Scheduling retry for ${messageId} in ${delay}ms`);
-        setTimeout(() => {
+        setTimeout(() => this._guarded('retry', () => {
+          // The project may have been removed while the retry was waiting: never publish into a dropped project
+          if (this.projects.get(ctx.id) !== ctx) return;
           const t = store.getTask(messageId);
           if (t && t.status !== PROCESSING_STATUS.COMPLETED) {
             this.publishMessage({
@@ -1674,7 +1724,7 @@ class EventBroker {
               _isRetry: true
             }, ctx);
           }
-        }, delay);
+        }), delay);
       } else {
         this.metrics.deadLettersCount++;
         this.logger.log({
@@ -1697,6 +1747,7 @@ class EventBroker {
     });
     this.broadcastDashboardEvent('AGENT_STATUS_CHANGE', {
       agentId,
+      project: ctx.id,
       status: telem ? telem.status : 'unknown'
     });
   }
@@ -1898,6 +1949,32 @@ class EventBroker {
   /**
    * Handles HTTP API requests with mandatory authentication
    */
+  /** Runs a timer / callback body; logs instead of letting an exception end the broker process. */
+  _guarded(label, fn) {
+    try {
+      const r = fn();
+      if (r && typeof r.catch === 'function') r.catch((err) => this._reportBackgroundError(label, err));
+    } catch (err) {
+      this._reportBackgroundError(label, err);
+    }
+  }
+
+  _reportBackgroundError(label, err) {
+    this.lastError = `${label}: ${err && err.message}`;
+    console.error(`[EventBroker] ${label} failed: ${err && err.stack || err}`);
+    try {
+      this.logger.log({ level: 'ERROR', type: 'BACKGROUND_ERROR', summary: `${label} failed: ${err && err.message}` });
+    } catch (_) { /* logging must never throw here */ }
+  }
+
+  _httpFailure(res, err) {
+    this._reportBackgroundError('http request', err);
+    try {
+      if (!res.headersSent) res.writeHead(err && err.statusCode ? err.statusCode : 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err && err.statusCode ? err.message : 'Internal error' }));
+    } catch (_) { /* socket already gone */ }
+  }
+
   handleHttpRequest(req, res) {
     const url = new URL(req.url, `http://${this.host}:${this.httpPort}`);
 
@@ -1937,16 +2014,21 @@ class EventBroker {
 
     // Helper to read JSON request body
     const readJsonBody = () => new Promise((resolve, reject) => {
-      let body = '';
+      // Collect raw bytes and decode once: decoding per chunk corrupts multi-byte UTF-8 split across chunks
+      const chunks = [];
+      let received = 0;
       req.on('data', chunk => {
-        body += chunk;
-        if (body.length > 524288) { // 512 KB
+        received += chunk.length;
+        if (received > 524288) { // 512 KB
           reject(new Error('Payload too large'));
           req.destroy();
+          return;
         }
+        chunks.push(chunk);
       });
       req.on('end', () => {
         try {
+          const body = Buffer.concat(chunks).toString('utf8');
           resolve(body ? JSON.parse(body) : {});
         } catch (e) {
           reject(e);
@@ -2013,7 +2095,8 @@ class EventBroker {
         // Custom folders are only honoured for requests from this machine, never through the tunnel
         const allowExternal = this.isLocalBrowserRequest(req);
         const existingIds = Array.from(this.projects.values()).filter(c => !c.def.placeholder).map(c => c.id);
-        const created = ProjectCreator.createProject(body, { existingIds, allowExternal, localPath: this.localConfigPath, root: this.projectsRoot });
+        const existingDefs = Array.from(this.projects.values()).filter(c => !c.def.placeholder).map(c => c.def);
+        const created = ProjectCreator.createProject(body, { existingIds, existingDefs, allowExternal, localPath: this.localConfigPath, root: this.projectsRoot });
         let projectCtx;
         try {
           projectCtx = await this.addProject(created.def, { makeDefault: created.makeDefault });
@@ -2258,7 +2341,7 @@ class EventBroker {
           }
 
           if (parsed.message) {
-            this.publishMessage(parsed.message, targets[0] || ctx);
+            this.publishMessage(parsed.message, explicit || targets.length === 1 ? targets[0] : (this.projects.get(this.defaultProjectId) || ctx));
           }
 
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -2282,7 +2365,7 @@ class EventBroker {
       }
       const { getNeedsYouItems } = require('../domain/NeedsYouService');
       this.getMailboxMessages(ctx).then((messages) => {
-        const boardTasks = ctx.boardStore ? (ctx.boardStore.getBoard().tasks || []) : [];
+        const boardTasks = ctx.services && ctx.services.boardService ? (ctx.services.boardService.getBoard().tasks || []) : [];
         const stalledMessages = ctx.stateStore ? ctx.stateStore.getStalledTasks() : [];
         const items = getNeedsYouItems({ messages, boardTasks, stalledMessages });
         const pausedLoops = this.loopDetector ? this.loopDetector.getPausedPairs(ctx.id) : [];
@@ -2385,7 +2468,12 @@ class EventBroker {
         const agentList = this.agentRegistry.getAll().map(a => {
           const norm = a.id.toLowerCase();
           const conn = connectedMap.get(norm);
-          const telem = this.agentTelemetry.get(norm) || {};
+          const rawTelem = this.agentTelemetry.get(norm) || {};
+          // Telemetry is global per agent: show task fields only in the project the task belongs to
+          const otherProject = !!(rawTelem.currentTaskId && rawTelem.project && rawTelem.project !== ctx.id);
+          const telem = otherProject
+            ? { ...rawTelem, currentTaskId: null, currentTaskTitle: null, status: rawTelem.status === 'working' ? 'idle' : rawTelem.status }
+            : rawTelem;
 
           let calculatedStatus = 'offline';
           if (!a.enabled) {
@@ -2472,7 +2560,7 @@ class EventBroker {
           },
           needsYouCount: require('../domain/NeedsYouService').getNeedsYouItems({
             messages,
-            boardTasks: ctx.boardStore ? (ctx.boardStore.getBoard().tasks || []) : [],
+            boardTasks: ctx.services && ctx.services.boardService ? (ctx.services.boardService.getBoard().tasks || []) : [],
             stalledMessages: ctx.stateStore.getStalledTasks()
           }).length + this._needsYouExtras(ctx).length,
           usage: this.domainServices ? this.domainServices.usageService.getUsageSummary() : null,
@@ -2728,10 +2816,13 @@ class EventBroker {
             return res.end(JSON.stringify({ error: 'Email service not initialized' }));
           }
 
+          // Owner mail carries no project of its own: name the project so cards of one project are not mistaken for another
+          const projectTag = `[${ctx.name || ctx.id}]`;
+          const taggedSubject = String(subject).startsWith(projectTag) ? subject : `${projectTag} ${subject}`;
           const result = await this.domainServices.emailService.sendOwnerEmail({
             senderAgent: senderAgent || 'Human Owner / Control Center',
-            subject,
-            message,
+            subject: taggedSubject,
+            message: `Project: ${ctx.name || ctx.id} (${ctx.id})\n\n${message}`,
             urgency: urgency || 'GENERAL_UPDATE',
             taskReference: taskReference || null
           });
@@ -2939,9 +3030,10 @@ class EventBroker {
         type: url.searchParams.get('type'),
         level: url.searchParams.get('level'),
         messageId: url.searchParams.get('messageId'),
-        project: url.searchParams.get('project') || undefined,
+        project: url.searchParams.get('project') || ctx.id,
         limit: url.searchParams.get('limit') || 200
       };
+      if (String(filters.project).toLowerCase() === 'all') filters.project = undefined;
 
       if (format.toLowerCase() === 'csv') {
         const csv = this.logger.exportCSV(filters);
@@ -3249,11 +3341,11 @@ class EventBroker {
 
   _rebaselineIntegrity(ctx) {
     if (!ctx || !ctx.stateStore) return 0;
-    const mailboxPath = ctx.mailboxPath || (ctx.watcher && ctx.watcher.mailboxPath);
+    const mailboxPath = (ctx.def && ctx.def.mailboxPath) || (ctx.watcher && ctx.watcher.mailboxPath);
     const baseline = new Map();
     if (mailboxPath && fs.existsSync(mailboxPath)) {
       const text = fs.readFileSync(mailboxPath, 'utf8');
-      const messages = parseMailboxMessages(text, { format: ctx.headerFormat || 'bracket' });
+      const messages = parseMailboxMessages(text, { format: (ctx.def && ctx.def.headerFormat) || 'bracket' });
       for (const m of messages) {
         if (m && m.id && !baseline.has(m.id)) {
           baseline.set(m.id, computeMessageChecksum(m));

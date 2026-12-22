@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Mail, 
   Send, 
@@ -12,7 +12,7 @@ import {
   X
 } from 'lucide-react';
 import { MailboxMessage, SystemSnapshot } from '../types';
-import { client } from '../api';
+import { client, getProject, onProjectChange } from '../api';
 import { Markdown, markdownToPlainText } from '../components/Markdown';
 
 const VIEW_MODE_KEY = 'mst_message_view';
@@ -51,6 +51,31 @@ export const MailboxView: React.FC<MailboxViewProps> = ({ snapshot, onRefresh, f
   const [isPosting, setIsPosting] = useState(false);
   const [postError, setPostError] = useState<string | null>(null);
 
+  // Nothing from the previous project may stay open after a project switch
+  useEffect(() => onProjectChange(() => {
+    setSelectedMessage(null); setThreadMessages(null); setMoveNotice(null); setShowCompose(false);
+    setComposeBody(''); setPostError(null); setSearchTerm(''); setSenderFilter('all');
+  }), []);
+
+  // Jump to a message requested from elsewhere (e.g. a linked message on a board card): open it and scroll to it
+  const mailboxMessages = snapshot?.mailbox?.messages;
+  useEffect(() => {
+    if (!focusMessageId || !mailboxMessages) return;
+    const wanted = String(focusMessageId).toUpperCase();
+    const found = mailboxMessages.find(m => String(m.id).toUpperCase() === wanted);
+    if (found) {
+      setSearchTerm('');
+      setSenderFilter('all');
+      setThreadMessages(null);
+      setSelectedMessage(found);
+      window.setTimeout(() => {
+        document.getElementById(`mailbox-msg-${found.id}`)?.scrollIntoView({ block: 'center' });
+      }, 0);
+    }
+    // Cleared whether or not it was found, so a stale request cannot re-fire later
+    onClearFocusMessage?.();
+  }, [focusMessageId, mailboxMessages]);
+
   if (!snapshot) return null;
 
   const messages = snapshot.mailbox?.messages || [];
@@ -78,7 +103,9 @@ export const MailboxView: React.FC<MailboxViewProps> = ({ snapshot, onRefresh, f
     setIsPosting(true);
     setPostError(null);
     try {
+      const project = getProject();
       await client.postMailboxMessage(composeAs, composeTo, composeBody);
+      if (getProject() !== project) return; // switched project meanwhile: do not touch the new project's UI
       setShowCompose(false);
       setComposeBody('');
       onRefresh();
@@ -164,9 +191,14 @@ export const MailboxView: React.FC<MailboxViewProps> = ({ snapshot, onRefresh, f
             return (
               <div 
                 key={m.id} 
+                id={`mailbox-msg-${m.id}`}
                 className="metric-card" 
-                style={{ cursor: 'pointer' }}
+                style={{ cursor: 'pointer', overflowWrap: 'anywhere' }}
+                tabIndex={0}
+                role="button"
+                aria-label={`Message ${m.id}: ${m.sender} to ${m.recipientRaw}`}
                 onClick={() => setSelectedMessage(m)}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelectedMessage(m); } }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -216,10 +248,13 @@ export const MailboxView: React.FC<MailboxViewProps> = ({ snapshot, onRefresh, f
                 <button
                   className="btn btn-secondary btn-sm"
                   onClick={async () => {
+                    const project = getProject();
                     try {
                       const res = await client.fetchMailboxThread(selectedMessage.id);
-                      setThreadMessages(res.messages || []);
-                    } catch (_) {}
+                      if (getProject() === project) setThreadMessages(res.messages || []);
+                    } catch (err: any) {
+                      setMoveNotice(`Could not load thread: ${err.message}`);
+                    }
                   }}
                 >
                   View thread
@@ -250,8 +285,9 @@ export const MailboxView: React.FC<MailboxViewProps> = ({ snapshot, onRefresh, f
                           <button
                             className="btn btn-secondary btn-sm"
                             onClick={async () => {
+                              const project = getProject();
                               try {
-                                await client.moveBoardTask(cid, suggestedCol, 'Dashboard');
+                                await client.moveBoardTask(cid, suggestedCol, 'Dashboard', project);
                                 setMoveNotice(`Moved ${cid} to ${suggestedCol}`);
                                 onRefresh();
                               } catch (err: any) {
@@ -265,7 +301,7 @@ export const MailboxView: React.FC<MailboxViewProps> = ({ snapshot, onRefresh, f
                       </span>
                     );
                   })}
-                  {moveNotice && <span style={{ fontSize: '12px', color: 'var(--color-success)' }}>{moveNotice}</span>}
+                  {moveNotice && <span role="status" style={{ fontSize: '12px', color: moveNotice.includes('failed') || moveNotice.startsWith('Could not') ? 'var(--color-danger)' : 'var(--color-success)' }}>{moveNotice}</span>}
                 </div>
               )}
 
@@ -336,7 +372,7 @@ export const MailboxView: React.FC<MailboxViewProps> = ({ snapshot, onRefresh, f
                 </div>
               )}
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px', marginBottom: '14px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '14px', marginBottom: '14px' }}>
                 <div className="form-group">
                   <label className="form-label">Post As (Party)</label>
                   <select className="form-select" value={composeAs} onChange={(e) => setComposeAs(e.target.value)}>

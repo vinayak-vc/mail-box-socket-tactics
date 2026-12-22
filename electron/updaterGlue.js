@@ -7,6 +7,7 @@ const path = require('path');
 const { Updater } = require('../src/update/Updater');
 const { launchHelper, runningAppBundle, canWriteDir } = require('../src/update/InstallScripts');
 const { stopLauncherProcesses } = require('./McpLauncher');
+const appSettings = require('./settings');
 
 const FIRST_CHECK_MS = 20 * 1000;
 const EVERY_MS = 6 * 60 * 60 * 1000;
@@ -30,7 +31,11 @@ function start(o) {
   const { app, dialog, getWindow, codeRoot, home, noUpdate, quitApp, onStatus, log } = o;
   const updater = new Updater({ appVersion: app.getVersion(), platform: detectPlatform(), config: readUpdateConfig(codeRoot), home });
   const postponed = [];
-  let busy = false;
+  let busy = false;       // a download / install is running
+  let dialogOpen = false; // an update prompt is on screen: a second check must not stack another one on top of it
+  // "Skip this version" is remembered across restarts (a plain "Later" only lasts until the app restarts)
+  const skipped = () => appSettings.load(home).skippedVersions;
+  const skipVersion = (v) => { const s = appSettings.load(home); appSettings.save(home, { ...s, skippedVersions: [...s.skippedVersions, v] }); };
 
   const writeLastCheck = () => {
     try {
@@ -39,16 +44,24 @@ function start(o) {
     } catch (_) { /* best effort */ }
   };
   const progress = (v) => { const w = getWindow(); if (w && !w.isDestroyed()) w.setProgressBar(v); };
-  const box = (opts) => dialog.showMessageBox(getWindow() && getWindow().isVisible() ? getWindow() : undefined, opts);
+  const box = (opts) => {
+    // With the window hidden in the tray a parentless dialog can open behind other windows: bring the app forward first
+    try { app.focus({ steal: true }); } catch (_) { /* not supported on this platform */ }
+    return dialog.showMessageBox(getWindow() && getWindow().isVisible() ? getWindow() : undefined, opts);
+  };
 
   async function install(manifest) {
+    if (busy) return; // two installs at once would race on the same installer file
     if (!app.isPackaged && !process.env.MAILSOCKET_UPDATE_ALLOW_DEV) {
       await box({ type: 'info', message: 'Updates are installed only in the packaged app.', detail: 'You are running MailSocket from source.', buttons: ['OK'] });
       return;
     }
     busy = true;
     onStatus(`Downloading update ${manifest.version}...`);
-    updater.on('progress', ({ received, total }) => progress(received / total));
+    updater.on('progress', ({ received, total }) => {
+      progress(received / total);
+      if (total > 0) onStatus(`Downloading update ${manifest.version} (${Math.min(100, Math.round((received / total) * 100))}%)`);
+    });
     try {
       const file = await updater.download(manifest);
       progress(-1);
@@ -81,7 +94,11 @@ function start(o) {
       progress(-1);
       log('update failed:', err.message);
       onStatus('Update failed');
-      await box({ type: 'warning', message: 'The update could not be installed.', detail: `${err.message}\n\nThe current version keeps running. You can try again from the tray menu (Check for updates).`, buttons: ['OK'] });
+      updater.removeAllListeners('progress');
+      busy = false;
+      const again = await box({ type: 'warning', message: 'The update could not be installed.', detail: `${err.message}\n\nThe current version keeps running.`, buttons: ['Try again', 'Close'], defaultId: 0, cancelId: 1 });
+      if (again.response === 0) await install(manifest);
+      return;
     } finally {
       updater.removeAllListeners('progress');
       busy = false;
@@ -89,11 +106,21 @@ function start(o) {
   }
 
   async function checkNow(manual = false) {
-    if (busy) return;
+    if (busy || dialogOpen) {
+      if (manual) await box({ type: 'info', message: 'An update is already being checked or downloaded.', buttons: ['OK'] });
+      return;
+    }
+    dialogOpen = true;
+    try { await runCheck(manual); } finally { dialogOpen = false; }
+  }
+
+  async function runCheck(manual) {
     if (noUpdate) { if (manual) await box({ type: 'info', message: 'Updates are turned off (--no-update).', buttons: ['OK'] }); return; }
     if (!updater.enabled) { if (manual) await box({ type: 'info', message: 'Update checks are not configured in this build.', buttons: ['OK'] }); return; }
-    const r = await updater.check({ ignoreVersions: manual ? [] : postponed });
+    if (manual) onStatus('Checking for updates...');
+    const r = await updater.check({ ignoreVersions: manual ? [] : [...postponed, ...skipped()] });
     writeLastCheck();
+    if (manual && r.status !== 'available') onStatus('Up to date');
     if (r.status === 'rejected') log('update manifest rejected:', r.reason);
     if (r.status !== 'available') {
       if (manual) {
@@ -110,9 +137,10 @@ function start(o) {
       type: 'info', title: 'MailSocket update',
       message: `MailSocket ${m.version} is available (you have ${app.getVersion()}).`,
       detail: notes || 'No release notes.',
-      buttons: m.mandatory ? ['Update now'] : ['Update now', 'Later'], defaultId: 0, cancelId: m.mandatory ? 0 : 1
+      buttons: m.mandatory ? ['Update now'] : ['Update now', 'Later', 'Skip this version'], defaultId: 0, cancelId: m.mandatory ? 0 : 1
     });
     if (res.response === 0) await install(m);
+    else if (res.response === 2) skipVersion(m.version); // remembered: not offered again unless the user checks manually
     else postponed.push(m.version); // "Later" silences this version until the app restarts
   }
 

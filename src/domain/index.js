@@ -37,6 +37,7 @@ function createProjectServices(options = {}) {
 
   const boardService = new BoardDomainService({
     storagePath: options.boardStoragePath,
+    projectId: options.projectId,
     logger: options.logger,
     onEvent: options.onEvent || (() => {})
   });

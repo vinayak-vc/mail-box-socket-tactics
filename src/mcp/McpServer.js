@@ -25,6 +25,11 @@ const Ports = require('../config/Ports');
 
 /** Project selector that means "every configured project" (read-only tools only) */
 const ALL_PROJECTS = new Set(['*', 'all']);
+/** Tools that change project data: they never fall back silently to the default project when several projects exist */
+const WRITE_TOOLS = new Set([
+  'claim_message', 'acknowledge_message', 'send_message', 'update_task_status', 'complete_task', 'fail_task',
+  'send_owner_email', 'create_board_task', 'move_board_task', 'add_board_comment', 'update_board_task'
+]);
 
 /** Shared JSON schema for the optional `project` tool argument */
 const PROJECT_PROP = {
@@ -64,6 +69,10 @@ class McpServer {
 
     const requestedProject = options.project || process.env.MAILBOX_PROJECT || null;
     const requestedPath = options.mailboxPath || process.env.MAILBOX_PATH || null;
+
+    // True when this server was pinned to ONE project on purpose (MAILBOX_PROJECT / MAILBOX_PATH / options): its default is then
+    // intended. Otherwise the default is only the config's default project, and a write that omits `project` is ambiguous.
+    this._projectPinned = Boolean(requestedProject || requestedPath);
 
     if (requestedProject) {
       const id = String(requestedProject).trim().toLowerCase();
@@ -206,7 +215,7 @@ class McpServer {
   /**
    * Registers a project for a mailbox path that is not in config (MAILBOX_PATH / tests).
    * Keeps the legacy behaviour: falls back to Documentation/TEAM_MAILBOX.md when missing,
-   * and uses data/mailbox_state.json unless a statePath is given.
+   * and keeps its state/board under data/projects/_adhoc-<hash>/ unless a statePath is given.
    */
   _registerAdHocProject(mailboxPath, options = {}) {
     let mbPath = path.resolve(mailboxPath);
@@ -215,15 +224,19 @@ class McpServer {
       if (fs.existsSync(localMb)) mbPath = localMb;
     }
     const id = this.projectDefs.has(LEGACY_PROJECT_ID) ? 'mailbox-path' : LEGACY_PROJECT_ID;
+    // Own state/board/mutex per mailbox file: sharing data/mailbox_state.json + data/board.json with the legacy 'default'
+    // project would mix this mailbox's cards and read cursors into another project's.
+    const hash = require('crypto').createHash('sha1').update(mbPath.toLowerCase()).digest('hex').slice(0, 10);
+    const adhocDir = path.resolve(this.projectRoot, 'data/projects', `_adhoc-${hash}`);
     this.projectDefs.set(id, {
       id,
       name: path.basename(path.dirname(mbPath)) || id,
       mailboxPath: mbPath,
       configuredMailboxPath: mbPath,
-      mutexName: process.env.MAILBOX_MUTEX || 'Global\\OneBossFightMailbox',
+      mutexName: process.env.MAILBOX_MUTEX || `Global\\MailSocket-adhoc-${hash}`,
       headerFormat: (process.env.MAILBOX_HEADER_FORMAT || 'broker').toLowerCase(),
-      statePath: options.statePath || path.resolve(this.projectRoot, 'data/mailbox_state.json'),
-      boardPath: path.resolve(this.projectRoot, 'data/board.json'),
+      statePath: options.statePath || path.join(adhocDir, 'mailbox_state.json'),
+      boardPath: options.boardPath || path.join(adhocDir, 'board.json'),
       docsDir: null,
       adHoc: true
     });
@@ -891,6 +904,16 @@ class McpServer {
     const callerId = this.canonicalAgent.id;
     const callerParty = this.canonicalAgent.partyCode || callerId.charAt(0).toUpperCase();
 
+    // A write that names no project would land in the default project, which may be the wrong one when an agent works on
+    // several (one MCP config is shared by all chats). With more than one project and no pin, the project must be explicit.
+    if (WRITE_TOOLS.has(name) && !args.project && !this._projectPinned) {
+      this._reloadProjectDefs();
+      const real = [...this.projectDefs.values()].filter(d => !d.placeholder);
+      if (real.length > 1) {
+        throw new Error(`Tool '${name}' changes data, so it needs an explicit "project" argument when several projects exist. Known projects: ${real.map(d => d.id).join(', ')}.`);
+      }
+    }
+
     // Unknown project ids fail before any side effect
     const isMulti = args.project && ALL_PROJECTS.has(String(args.project).trim().toLowerCase());
     const project = (name === 'list_projects' || isMulti) ? null : this._getProject(args.project);
@@ -1090,13 +1113,18 @@ class McpServer {
         const startTime = Date.now();
         const timeoutMs = timeoutSec * 1000;
         const initialPending = await this._pendingFor(callerId, args.project);
-        const initialMax = initialPending.reduce((mx, m) => Math.max(mx, Number(m.number || 0)), 0);
-        const storedCursor = (!isMulti && project && project.stateStore) ? (project.stateStore.getReadCursor(callerId) || 0) : 0;
-        const baselineCursor = Math.max(initialMax, storedCursor);
+        // Message numbers are per mailbox (C-5 exists in every project): one baseline PER PROJECT, never a shared maximum
+        const baselines = new Map();
+        for (const m of initialPending) {
+          baselines.set(m.project, Math.max(baselines.get(m.project) || 0, Number(m.number || 0)));
+        }
+        if (!isMulti && project && project.stateStore) {
+          baselines.set(project.id, Math.max(baselines.get(project.id) || 0, project.stateStore.getReadCursor(callerId) || 0));
+        }
 
         while (Date.now() - startTime < timeoutMs) {
           const pending = await this._pendingFor(callerId, args.project);
-          const fresh = pending.filter(m => Number(m.number || 0) > baselineCursor);
+          const fresh = pending.filter(m => Number(m.number || 0) > (baselines.get(m.project) || 0));
           if (fresh.length > 0) {
             fresh.sort((a, b) => Number(a.number || 0) - Number(b.number || 0));
             if (!isMulti && project && project.stateStore) {

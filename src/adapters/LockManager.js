@@ -7,10 +7,22 @@
 const fs = require('fs');
 const path = require('path');
 
+/** Makes an id safe as a single file/folder name (message ids and project ids come from files and the network). */
+function safeName(value) {
+  return String(value == null ? '' : value).replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '_') || '_';
+}
+
 class LockManager {
-  constructor(agentId, baseDir = null) {
+  /**
+   * Lock files live in `<baseDir>/<projectId>/<messageId>.lock`: message ids (C-12, MSG-004) repeat in every project,
+   * so one project's lock must never block (or release) another project's message with the same id.
+   * baseDir defaults to `<home>/.locks/<agent>` (writable also when the app is installed under Program Files / asar).
+   */
+  constructor(agentId, baseDir = null, projectId = null) {
     this.agentId = agentId;
-    this.baseDir = baseDir || path.resolve(__dirname, `../../.locks/${agentId}`);
+    this.projectId = projectId || null;
+    const agentDir = baseDir || require('../config/Paths').homePath('.locks', safeName(agentId));
+    this.baseDir = this.projectId ? path.join(agentDir, safeName(this.projectId)) : agentDir;
     if (!fs.existsSync(this.baseDir)) {
       fs.mkdirSync(this.baseDir, { recursive: true });
     }
@@ -18,7 +30,7 @@ class LockManager {
   }
 
   getLockPath(messageId) {
-    return path.join(this.baseDir, `${messageId}.lock`);
+    return path.join(this.baseDir, `${safeName(messageId)}.lock`);
   }
 
   isProcessAlive(pid) {
@@ -74,12 +86,29 @@ class LockManager {
 
         if (isExpired || processDead) {
           console.log(`[LockManager] Recovering stale lock for ${messageId} (expired: ${isExpired}, dead PID ${existing.pid}: ${processDead})`);
+          // Race-free takeover: rename moves the file to a unique name, so only one of several recoverers wins
+          const graveyard = `${lockPath}.stale.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
           try {
-            fs.unlinkSync(lockPath);
-          } catch (_) {}
+            fs.renameSync(lockPath, graveyard);
+          } catch (_) {
+            return { acquired: false, reason: 'CONCURRENT_CLAIM_FAILED' }; // another worker recovered it first
+          }
+          let moved = null;
+          try { moved = fs.readFileSync(graveyard, 'utf8'); } catch (_) {}
+          if (moved !== null && moved !== raw) {
+            // The lock was replaced by a fresh one between our read and the rename: put it back, it is not stale
+            try { fs.linkSync(graveyard, lockPath); } catch (_) {}
+            try { fs.unlinkSync(graveyard); } catch (_) {}
+            return { acquired: false, reason: 'LOCKED_BY_ACTIVE_WORKER' };
+          }
+          try { fs.unlinkSync(graveyard); } catch (_) {}
 
-          // Try acquire once more
-          fs.writeFileSync(lockPath, json, { flag: 'wx' });
+          // Try acquire once more (exclusive: loses cleanly against a concurrent claimer)
+          try {
+            fs.writeFileSync(lockPath, json, { flag: 'wx' });
+          } catch (_) {
+            return { acquired: false, reason: 'CONCURRENT_CLAIM_FAILED' };
+          }
           return { acquired: true, workerId: this.workerId, recovered: true };
         } else {
           // Valid active lock held by another live process
@@ -141,3 +170,4 @@ class LockManager {
 }
 
 module.exports = LockManager;
+module.exports.safeName = safeName;

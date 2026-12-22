@@ -47,7 +47,15 @@ function withFileLockSync(targetPath, fn, { timeoutMs = 10000, staleMs = 30000 }
   while (fd === null) {
     try {
       fd = fs.openSync(lockPath, 'wx'); // fails with EEXIST while someone else holds it
-      fs.writeSync(fd, token);
+      try {
+        fs.writeSync(fd, token); // content = "<pid>:<ts>:<rand>": the pid lets others detect a dead owner at once
+      } catch (writeErr) {
+        // Never leave an empty lock file behind (nobody would own it until staleMs)
+        try { fs.closeSync(fd); } catch (_) {}
+        fd = null;
+        try { fs.unlinkSync(lockPath); } catch (_) {}
+        throw writeErr;
+      }
     } catch (err) {
       if (err.code !== 'EEXIST' && err.code !== 'EPERM' && err.code !== 'EBUSY') throw err;
       _removeIfStale(lockPath, staleMs);
@@ -81,10 +89,21 @@ function _removeIfStale(lockPath, staleMs) {
   // An empty file is a lock whose owner is between open and write: never stale unless very old
   const ownerDead = content && !isProcessAlive(pid);
   if (!ownerDead && ageMs < staleMs) return;
+  // Race-free takeover: rename moves exactly one file to a unique name, so only one taker can win
+  // (a plain unlink could delete a lock another taker has just re-created).
+  const graveyard = `${lockPath}.stale.${process.pid}.${Math.random().toString(36).slice(2, 10)}`;
   try {
-    // Re-check right before removal so we never delete a lock someone just took over
-    if (fs.readFileSync(lockPath, 'utf8') === content) fs.unlinkSync(lockPath);
-  } catch (_) {}
+    fs.renameSync(lockPath, graveyard);
+  } catch (_) {
+    return; // someone else took it over first (or the holder released it)
+  }
+  let moved = null;
+  try { moved = fs.readFileSync(graveyard, 'utf8'); } catch (_) {}
+  if (moved !== null && moved !== content) {
+    // We moved a lock that was replaced after we inspected it: give it back (link fails if the path is taken again)
+    try { fs.linkSync(graveyard, lockPath); } catch (_) {}
+  }
+  try { fs.unlinkSync(graveyard); } catch (_) {}
 }
 
 /**

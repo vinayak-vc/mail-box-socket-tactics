@@ -89,11 +89,11 @@ export const AddAgentWizard: React.FC<AddAgentWizardProps> = ({ onAgentAdded }) 
           details: 'MCP or custom socket adapter requires explicit adapter bridge implementation.' 
         });
       }
-    } catch (_) {
+    } catch (err: any) {
       setCapResult({
         capable: false,
         status: 'Configuration required',
-        details: 'Executable or protocol endpoint must be configured before active execution.'
+        details: `Executable or protocol endpoint must be configured before active execution.${err?.message ? ` (${err.message})` : ''}`
       });
     } finally {
       setCapChecking(false);
@@ -208,8 +208,11 @@ export const AddAgentWizard: React.FC<AddAgentWizardProps> = ({ onAgentAdded }) 
       </div>
 
       {errorMsg && (
-        <div style={{ padding: '12px 16px', background: 'var(--color-danger-bg)', border: '1px solid rgba(239, 68, 68, 0.3)', borderRadius: '8px', color: 'var(--color-danger)', fontSize: '13px', marginBottom: '20px' }}>
-          {errorMsg}
+        <div role="alert" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', overflowWrap: 'anywhere', padding: '12px 16px', background: 'var(--color-danger-bg)', border: '1px solid rgba(239, 68, 68, 0.3)', borderRadius: '8px', color: 'var(--color-danger)', fontSize: '13px', marginBottom: '20px' }}>
+          <span>{errorMsg}</span>
+          {errorMsg.startsWith('Failed to generate') && (
+            <button className="btn btn-secondary btn-sm" onClick={() => { setErrorMsg(null); handleGeneratePrompt(); }}>Retry</button>
+          )}
         </div>
       )}
 
@@ -218,7 +221,7 @@ export const AddAgentWizard: React.FC<AddAgentWizardProps> = ({ onAgentAdded }) 
         <div className="table-container" style={{ padding: '24px', maxWidth: '750px' }}>
           <h3 style={{ fontSize: '16px', color: '#fff', marginBottom: '16px' }}>Step 1: Agent Identity & Integration Method</h3>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '16px' }}>
             <div className="form-group">
               <label className="form-label">Unique Agent ID *</label>
               <input 
@@ -242,7 +245,7 @@ export const AddAgentWizard: React.FC<AddAgentWizardProps> = ({ onAgentAdded }) 
             </div>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '16px' }}>
             <div className="form-group">
               <label className="form-label">Party Code (1 Letter) *</label>
               <input 
@@ -301,7 +304,7 @@ export const AddAgentWizard: React.FC<AddAgentWizardProps> = ({ onAgentAdded }) 
           </div>
 
           {integrationMethod === 'cli' && (
-            <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '16px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '16px' }}>
               <div className="form-group">
                 <label className="form-label">CLI Executable Path</label>
                 <input 
@@ -438,7 +441,7 @@ export const AddAgentWizard: React.FC<AddAgentWizardProps> = ({ onAgentAdded }) 
           <h3 style={{ fontSize: '16px', color: '#fff', marginBottom: '16px' }}>Step 4: Register Agent into Persistence Layer</h3>
           
           <div style={{ background: 'var(--bg-card)', padding: '16px', borderRadius: '8px', marginBottom: '20px' }}>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', fontSize: '13px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '12px', fontSize: '13px', overflowWrap: 'anywhere' }}>
               <div><span style={{ color: 'var(--text-muted)' }}>Agent ID: </span><strong>{agentId}</strong></div>
               <div><span style={{ color: 'var(--text-muted)' }}>Display Name: </span><strong>{displayName || agentId}</strong></div>
               <div><span style={{ color: 'var(--text-muted)' }}>Party Code: </span><strong>[{partyCode || agentId.charAt(0).toUpperCase()}]</strong></div>

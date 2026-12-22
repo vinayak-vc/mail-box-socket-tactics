@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { SystemSnapshot, ActivityEvent } from '../types';
 import { client } from '../api';
+import { formatDateTime, fullDateTime } from '../format';
 
 interface MessageLogsViewProps {
   snapshot: SystemSnapshot | null;
@@ -134,8 +135,8 @@ export const MessageLogsView: React.FC<MessageLogsViewProps> = ({ snapshot }) =>
                 const isWarn = evt.level === 'WARN';
                 return (
                   <tr key={evt.id}>
-                    <td className="mono-cell" style={{ whiteSpace: 'nowrap', fontSize: '11px' }}>
-                      {new Date(evt.timestamp).toLocaleTimeString()}
+                    <td className="mono-cell" style={{ whiteSpace: 'nowrap', fontSize: '11px' }} title={fullDateTime(evt.timestamp)}>
+                      {formatDateTime(evt.timestamp)}
                     </td>
                     <td>
                       <span className={`status-pill ${isError ? 'status-failed' : isWarn ? 'status-idle' : 'status-completed'} btn-sm`} style={{ fontSize: '10px' }}>
