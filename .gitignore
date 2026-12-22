@@ -6,5 +6,7 @@ data/
 tests/temp*/
 .env
 config/local.json
+# join settings: host address and this computer's key
+config/remote.json
 dist-app/
 mcp/

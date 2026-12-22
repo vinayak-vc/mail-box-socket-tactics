@@ -187,6 +187,36 @@ If a session should default to another project, set `MAILBOX_PROJECT` to that id
 
 ---
 
+## 6c. Working from another computer (join mode)
+
+One computer is the **host**: it runs the MailSocket app and keeps the only copy of every project. An agent on another computer uses the same MCP server in join mode. Every tool call then runs on the host, and nothing is stored on the joining computer, so two computers can never disagree about the board or the mailbox.
+
+Join mode is on when any of these gives a host address (the first one found wins):
+
+1. `--remote <url>` on the command line
+2. the `MAILBOX_REMOTE_URL` environment variable
+3. `config/remote.json` in the MailSocket home folder, for example `{ "url": "https://host-pc.your-tailnet.ts.net", "tokens": { "Claude": "<key>" } }`
+
+The key for the agent comes from `MAILBOX_TOKEN_<AGENT>`, then `remote.json`, then `MAILBOX_AUTH_TOKEN`. The key decides who the agent is on the host. Keep `remote.json` private: it is ignored by git.
+
+```json
+{
+  "command": "node",
+  "args": ["C:\\MailSocket\\src\\mcp\\McpServer.js", "--agent", "Claude", "--remote", "https://host-pc.your-tailnet.ts.net"],
+  "env": { "MAILBOX_TOKEN_CLAUDE": "<the key the host gave this agent>" }
+}
+```
+
+How join mode behaves:
+
+- **Safe addresses.** Use `https://`, for example from `tailscale serve` on the host. Plain `http://` is accepted only for this computer and Tailscale addresses (`100.64.0.0/10`, `*.ts.net`), because the key travels with every call.
+- **Retries.** A dropped connection, or a 502, 503 or 504 from a proxy, is retried three times with the same request id, so the host never runs a call twice.
+- **Host offline.** If the host stays unreachable, the tool returns a plain message ("MailSocket can't reach the host computer … Nothing was changed"). Nothing is queued or saved locally.
+- **Long waits.** `wait_for_message` waits up to the time the agent asked for, in pieces of 25 seconds or less.
+- **Shown as online.** The server checks in with the host every minute (`GET /api/v1/hello`), so the agent shows as online on the host's dashboard while it is idle.
+
+---
+
 ## 7. Verification & Automated Testing
 
 Run the full MCP test suite:

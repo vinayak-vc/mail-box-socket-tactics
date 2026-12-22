@@ -39,7 +39,9 @@ try {
 // The MCP server must read the same data as the app
 if (!process.env.MAILSOCKET_HOME) process.env.MAILSOCKET_HOME = path.dirname(mcpDir);
 const McpServer = require(path.join(dir, 'src', 'mcp', 'McpServer.js'));
-new McpServer().startStdio();
+// startCli also covers join mode (a project hosted on another computer); older copies only have startStdio
+if (typeof McpServer.startCli === 'function') McpServer.startCli();
+else new McpServer().startStdio();
 `;
 
 const VERSION_RE = /^[A-Za-z0-9._-]+$/;

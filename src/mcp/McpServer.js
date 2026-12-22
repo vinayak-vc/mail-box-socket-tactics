@@ -1152,6 +1152,14 @@ class McpServer {
         for (const m of initialPending) {
           baselines.set(m.project, Math.max(baselines.get(m.project) || 0, Number(m.number || 0)));
         }
+        // A wait split into pieces (join mode: the host answers within 25 s) continues from where the previous piece
+        // stopped, so a message that arrived between two pieces is still delivered (see RemoteMcpServer)
+        if (args.resumeFrom && typeof args.resumeFrom === 'object' && !Array.isArray(args.resumeFrom)) {
+          for (const [pid, n] of Object.entries(args.resumeFrom)) {
+            // only ever lowers a baseline: a message that arrived since the last piece counts as new
+            if (baselines.has(pid) && Number.isFinite(Number(n)) && Number(n) >= 0) baselines.set(pid, Math.min(baselines.get(pid), Number(n)));
+          }
+        }
         if (!isMulti && project && project.stateStore) {
           baselines.set(project.id, Math.max(baselines.get(project.id) || 0, project.stateStore.getReadCursor(callerId) || 0));
         }
@@ -1180,7 +1188,8 @@ class McpServer {
           message: null,
           waitedSeconds: timeoutSec,
           project: isMulti ? 'all' : project.id,
-          note: `No new messages for ${callerId} within ${timeoutSec} seconds.`
+          note: `No new messages for ${callerId} within ${timeoutSec} seconds.`,
+          resumeFrom: Object.fromEntries(this._getProjects(args.project).map(c => [c.id, baselines.get(c.id) || 0]))
         };
       }
 
@@ -1724,10 +1733,23 @@ class McpServer {
   }
 }
 
+// Exported before the CLI block: RemoteMcpServer requires this module while it is still the entry point
+module.exports = McpServer;
+
+/**
+ * Starts the stdio server the way agents run it (this file directly, or the app's launcher).
+ * Join mode: this computer works on a project hosted by another computer (--remote, MAILBOX_REMOTE_URL or
+ * config/remote.json). Every tool call then runs on the host, and nothing is stored here (see RemoteMcpServer.js).
+ */
+McpServer.startCli = function startCli() {
+  const { RemoteMcpServer, resolveRemoteConfig } = require('./RemoteMcpServer');
+  const remote = resolveRemoteConfig({ home: require('../config/Paths').home() });
+  const server = remote ? new RemoteMcpServer(remote) : new McpServer();
+  server.startStdio();
+  return server;
+};
+
 // CLI entry point
 if (require.main === module) {
-  const server = new McpServer();
-  server.startStdio();
+  McpServer.startCli();
 }
-
-module.exports = McpServer;

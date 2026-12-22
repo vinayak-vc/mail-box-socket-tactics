@@ -2110,6 +2110,8 @@ class EventBroker {
       if (req.method !== 'GET') return send(405, { ok: false, error: { code: 'METHOD', message: 'Use GET' } });
       const who = this._remoteAgentFor(identity, url.searchParams.get('agent'));
       if (who.error) return send(identity.isShared ? 400 : 401, { ok: false, error: { code: 'AGENT', message: who.error } });
+      // The remote client asks this every minute, which keeps the agent shown as online while it is idle
+      this._markRemoteSeen(who.agent);
       const real = Array.from(this.projects.values()).filter(c => !c.def.placeholder);
       return send(200, {
         ok: true,
