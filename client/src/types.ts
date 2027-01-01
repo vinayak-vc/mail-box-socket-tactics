@@ -134,6 +134,45 @@ export interface AddComputerResponse {
   hostAddressKnown: boolean;
   /** helpers whose keys are in joinFile */
   agents?: string[];
+  /** Whether other computers can reach this computer at the saved address (message says why not) */
+  addressCheck?: AddressCheck;
+}
+
+/** Result of checking "This computer's address" (POST /api/agent-keys/check-address) */
+export interface AddressCheck {
+  ok: boolean;
+  message?: string;
+}
+
+export interface CheckAddressResponse {
+  ok: boolean;
+  hostAddress: string | null;
+  check: AddressCheck;
+}
+
+/** One of the host's projects, seen from a joined computer (GET /api/team/projects). repo = where its code lives, or null. */
+export interface TeamProject {
+  id: string;
+  name: string;
+  repo: string | null;
+}
+
+export interface TeamProjectsResponse {
+  ok: boolean;
+  joined: boolean;
+  projects: TeamProject[];
+  error?: string;
+}
+
+/** Getting a project's code onto this computer with Git (GET/POST /api/team/clone) */
+export interface TeamClone {
+  state: 'running' | 'done' | 'failed';
+  project: string;
+  folder: string;
+  repo: string;
+  startedAt: string;
+  finishedAt?: string;
+  error?: string;
 }
 
 /** Answer to "New key" for one computer key */

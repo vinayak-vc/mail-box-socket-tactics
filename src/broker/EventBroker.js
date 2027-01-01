@@ -133,6 +133,8 @@ class EventBroker {
     this.agentKeys = new AgentKeyStore({ filePath: config.agentKeysPath || path.join(gatewayDataDir, 'agent_keys.json'), logger: this.logger });
     // Room chat and one-to-one chats between the people on this host and its joined computers (see ChatStore.js)
     this.chatStore = new ChatStore({ filePath: config.chatPath || path.join(gatewayDataDir, 'chat.json'), logger: this.logger });
+    // "Team update" messages to the leader agent when computers are added/removed (config.teamNotices === false turns off)
+    this.teamNotices = config.teamNotices !== false;
     // other computers asking to join (approved by the owner); kept in memory only
     this.joinRequests = new JoinRequests({ now: () => Date.now() });
     this.appRequestSockets = new Map(); // "app:requestId" -> socket that sent it
@@ -2359,6 +2361,7 @@ class EventBroker {
       const made = { keys };
       const { joinFile } = this._joinFile(made.keys);
       this.joinRequests.approve(id, joinFile);
+      this._tellLeader('added', r.computer, made.keys.map(k => k.id));
       try { this.logger.log({ level: 'INFO', type: 'JOIN_APPROVED', summary: `Approved "${r.computer}" (${r.agents.join(', ')})` }); } catch (_) { /* logging never blocks */ }
       this.broadcastDashboardEvent('JOIN_REQUESTS_CHANGED', {});
       this.broadcastDashboardEvent('AGENT_KEYS_CHANGED', {});
@@ -2458,6 +2461,147 @@ class EventBroker {
       return send(200, { ok: true, ...result, testState: result.state, state: 'joined' });
     } catch (err) {
       return send(err.statusCode || 400, { error: err.message });
+    }
+  }
+
+  /**
+   * Does this address lead back to THIS computer? Asks the address's public join info and compares the computer name.
+   * { ok: true } | { ok: false, message } in plain words. Never throws.
+   */
+  async _checkHostAddress(addr) {
+    if (!addr) return { ok: false, message: "This computer has no address yet. Turn on remote access, or save a Tailscale address." };
+    const host = (() => { try { return new URL(addr).host; } catch (_) { return addr; } })();
+    try {
+      const r = await fetch(`${String(addr).replace(/\/+$/, '')}/api/v1/join/info`, { redirect: 'error', signal: AbortSignal.timeout(6000) });
+      let json = null;
+      try { json = await r.json(); } catch (_) { /* not MailSocket */ }
+      if (!json || !json.ok) {
+        return { ok: false, message: `Nothing answers at ${host}: the address is wrong or remote access is off. Other computers will not be able to join with it.` };
+      }
+      if (json.name !== require('os').hostname()) {
+        return { ok: false, message: `${host} leads to another computer ("${json.name}"), not this one. Change "This computer's address".` };
+      }
+      return { ok: true };
+    } catch (_) {
+      return { ok: false, message: `Can't reach ${host} from here. If remote access is on, wait a moment and check again; otherwise fix the address.` };
+    }
+  }
+
+  /**
+   * Where a joined computer can download a project's code: the "origin" remote of the project's code folder (git), with
+   * any user name or password removed. Cached for 5 minutes; null when unknown. Never throws, no shell.
+   */
+  async _projectRepoUrl(ctx) {
+    const dir = ctx && ctx.def && ctx.def.workingDir;
+    if (!dir) return null;
+    const cached = ctx._repoUrl;
+    if (cached && Date.now() - cached.at < 5 * 60 * 1000) return cached.url;
+    const url = await new Promise((resolve) => {
+      require('child_process').execFile('git', ['-C', dir, 'remote', 'get-url', 'origin'],
+        { timeout: 5000, windowsHide: true, encoding: 'utf8', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
+        (err, stdout) => resolve(err ? null : String(stdout || '').trim().split(/\r?\n/)[0] || null));
+    });
+    let clean = null;
+    if (url) {
+      if (/^https?:\/\//i.test(url)) {
+        try { const u = new URL(url); u.username = ''; u.password = ''; clean = u.toString().replace(/\/$/, ''); } catch (_) { clean = null; }
+      } else if (/^(ssh:\/\/|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:)/.test(url)) {
+        clean = url; // ssh form (git@github.com:owner/repo.git): no secret in it
+      }
+    }
+    ctx._repoUrl = { url: clean, at: Date.now() };
+    return clean;
+  }
+
+  /**
+   * Tells each project's leader agent (config "team.leader", default Claude) in its mailbox that a computer was added to or
+   * removed from the team, so the leader can hand out (or take back) work. Posted as the Owner; never blocks or throws.
+   */
+  _tellLeader(what, label, instanceIds) {
+    if (!this.teamNotices) return;
+    let leader = 'Claude';
+    try {
+      const cfg = readJsonFile(this.localConfigPath);
+      if (cfg && cfg.team && typeof cfg.team.leader === 'string' && cfg.team.leader.trim()) leader = cfg.team.leader.trim();
+    } catch (_) { /* default leader */ }
+    const names = (instanceIds || []).join(', ');
+    const body = what === 'removed'
+      ? `Team update: the computer "${label}" was removed from the team (${names}). Its AI helpers can no longer connect. Anything they had claimed returns to the queue in about 2 minutes; please re-assign their cards.`
+      : `Team update: the computer "${label}" was added to the team with ${names}. They work on this project from that computer, through this host. You can assign them cards (assignee ${names.split(', ')[0] || ''}) or message them directly by that name. A message to "Claude" (or Codex / Antigravity) reaches every computer's helper of that kind; the first to claim it does the work.`;
+    for (const ctx of this.projects.values()) {
+      if (ctx.def.placeholder || !ctx.services || !ctx.services.mailboxService) continue;
+      this._guarded('team notice', () => ctx.services.mailboxService.postMessage({ as: 'H', to: leader, body }));
+    }
+  }
+
+  /**
+   * "Get the code" on a joined computer: POST /api/team/clone { projectId, folder } runs git clone of the host's project
+   * repository into a new folder here (in the background, with this computer's own Git login); GET /api/team/clone says
+   * how it went. The mailbox and board are never copied: the host keeps them.
+   */
+  async _handleTeamClone(req, res, readJsonBody, projectsList = false) {
+    const send = (status, payload) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (req.method === 'GET' && projectsList) {
+      // GET /api/team/projects: the host's projects and where their code is (asked with this computer's key)
+      try {
+        const TeamConfig = require('../setup/TeamConfig');
+        const team = TeamConfig.readTeamFile(path.dirname(this.localConfigPath));
+        if (!team.exists || !team.data) return send(200, { ok: true, joined: false, projects: [] });
+        const token = Object.values(team.data.tokens || {})[0];
+        const r = await fetch(`${team.data.url}/api/v1/hello?agent=Claude`, { headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(10000) });
+        const hello = await r.json().catch(() => null);
+        if (!r.ok || !hello || !hello.ok) return send(200, { ok: true, joined: true, projects: [], error: "Can't reach the host right now." });
+        return send(200, { ok: true, joined: true, projects: (hello.projects || []).map(p => ({ id: p.id, name: p.name, repo: p.repo || null })) });
+      } catch (_) {
+        return send(200, { ok: true, joined: true, projects: [], error: "Can't reach the host right now." });
+      }
+    }
+    if (req.method === 'GET') return send(200, { ok: true, clone: this._clone || null });
+    try {
+      if (this._clone && this._clone.state === 'running') return send(409, { error: 'A download is already running. Wait until it finishes.' });
+      const body = await readJsonBody();
+      const TeamConfig = require('../setup/TeamConfig');
+      const team = TeamConfig.readTeamFile(path.dirname(this.localConfigPath));
+      if (!team.exists || !team.data) return send(400, { error: 'Join the team first (Settings > Team), then download the code.' });
+      // ask the host (with this computer's key) where the project's code lives
+      const token = Object.values(team.data.tokens || {})[0];
+      const r = await fetch(`${team.data.url}/api/v1/hello?agent=Claude`, { headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(10000) });
+      const hello = await r.json().catch(() => null);
+      if (!r.ok || !hello || !hello.ok) return send(400, { error: "Can't ask the host where the code is. Check the connection in Settings > Team." });
+      const project = (hello.projects || []).find(p => p.id === String(body && body.projectId || ''));
+      if (!project) return send(400, { error: 'The host has no project with that name.' });
+      if (!project.repo) return send(400, { error: `The host does not know where "${project.name}" keeps its code. On the host, set the project's code folder (Settings > This project) to a Git project with an online repository (for example on GitHub).` });
+      // the target: a new (or empty) folder in an existing parent folder on this computer
+      const { assertLocalAbsolutePath } = require('../config/ProjectCreator');
+      let folder;
+      try {
+        folder = (assertLocalAbsolutePath || ((p) => path.resolve(p)))(String(body && body.folder || ''), 'Folder');
+      } catch (err) { return send(400, { error: err.message }); }
+      if (!fs.existsSync(path.dirname(folder))) return send(400, { error: `The folder ${path.dirname(folder)} does not exist.` });
+      if (fs.existsSync(folder) && fs.readdirSync(folder).length) return send(400, { error: `${folder} is not empty. Pick a new folder name.` });
+      this._clone = { state: 'running', project: project.id, folder, repo: project.repo, startedAt: new Date().toISOString(), error: null };
+      send(202, { ok: true, clone: this._clone });
+      require('child_process').execFile('git', ['clone', '--', project.repo, folder],
+        { timeout: 30 * 60 * 1000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
+        (err, _stdout, stderr) => {
+          if (!err) {
+            this._clone = { ...this._clone, state: 'done', finishedAt: new Date().toISOString() };
+          } else {
+            const text = String(stderr || err.message || '');
+            let message = 'Git could not download the code.';
+            if (err.code === 'ENOENT') message = 'Git is not installed on this computer. Install Git (git-scm.com), then try again.';
+            else if (/Authentication failed|could not read Username|Permission denied|Repository not found/i.test(text)) message = `Git could not log in to ${project.repo}. Sign in to your Git account on this computer (for example with GitHub Desktop, or "gh auth login"), then try again.`;
+            else if (err.killed) message = 'The download took longer than 30 minutes and was stopped.';
+            this._clone = { ...this._clone, state: 'failed', error: message, finishedAt: new Date().toISOString() };
+          }
+          this.broadcastDashboardEvent('TEAM_CLONE_CHANGED', {});
+        });
+      return undefined;
+    } catch (err) {
+      return send(400, { error: err.message });
     }
   }
 
@@ -2628,6 +2772,10 @@ class EventBroker {
         }
         return send(200, { ok: true, hostAddress: this._hostAddress() });
       }
+      // POST /api/agent-keys/check-address: does "this computer's address" really lead back to this computer?
+      if (id === 'check-address' && parts.length === 3 && req.method === 'POST') {
+        return send(200, { ok: true, hostAddress: this._hostAddress(), check: await this._checkHostAddress(this._hostAddress()) });
+      }
       if (!id && req.method === 'GET') {
         const keys = this.agentKeys.list().map(k => ({ ...k, online: this._remoteSeenRecently(k.id) }));
         return send(200, { ok: true, keys, problem: this.agentKeys.problem || null, hostAddress: this._hostAddress() });
@@ -2637,7 +2785,9 @@ class EventBroker {
         maybeSaveAddress(body);
         const made = this.agentKeys.createMany({ label: body && body.label, agents: body && body.agents });
         for (const k of made.keys) changed('AGENT_KEY_CREATED', { id: k.id, agent: k.agent, label: made.computer });
-        return send(200, { ok: true, computer: made.computer, keys: made.keys.map(k => ({ id: k.id, agent: k.agent })), ...this._joinFile(made.keys) });
+        this._tellLeader('added', made.computer, made.keys.map(k => k.id));
+        const addressCheck = await this._checkHostAddress(this._hostAddress());
+        return send(200, { ok: true, computer: made.computer, keys: made.keys.map(k => ({ id: k.id, agent: k.agent })), ...this._joinFile(made.keys), addressCheck });
       }
       if (id && parts[3] === 'rotate' && parts.length === 4 && req.method === 'POST') {
         let body = null;
@@ -2654,6 +2804,7 @@ class EventBroker {
         this.agentKeys.remove(id);
         this._forgetInstance(entry.id);
         changed('AGENT_KEY_REMOVED', entry);
+        this._tellLeader('removed', entry.label, [entry.id]);
         return send(200, { ok: true });
       }
       return send(405, { ok: false, error: 'Not supported' });
@@ -3008,7 +3159,8 @@ class EventBroker {
         instance: who.instance,
         server: { name: 'MailSocket', version: this._appVersion() },
         defaultProject: real.length ? this.defaultProjectId : null,
-        projects: real.map(c => ({ id: c.id, name: c.name, uuid: c.def.uuid || null }))
+        // repo: where a joined computer can download the project's code (git clone), when the host knows it
+        projects: await Promise.all(real.map(async c => ({ id: c.id, name: c.name, uuid: c.def.uuid || null, repo: await this._projectRepoUrl(c) })))
       });
     }
 
@@ -3267,6 +3419,16 @@ class EventBroker {
         return res.end(JSON.stringify({ error: 'This can only be done in MailSocket on this computer.' }));
       }
       return this._handleTeamRequest(req, res, url, readJsonBody);
+    }
+
+    // ─── Get the project's code on a joined computer: GET /api/team/projects, GET/POST /api/team/clone (owner, this computer) ───
+    if (url.pathname === '/api/team/projects' || url.pathname === '/api/team/clone') {
+      if (denyUnlessOwner()) return;
+      if (req.method !== 'GET' && (!this.isLocalBrowserRequest(req) || !req.headers.origin)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'This can only be done in MailSocket on this computer.' }));
+      }
+      return this._handleTeamClone(req, res, readJsonBody, url.pathname === '/api/team/projects');
     }
 
     // ─── Team (this computer joins another computer's team): owner, on this computer only ───

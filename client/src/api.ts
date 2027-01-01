@@ -3,7 +3,7 @@
  * Real-time WebSocket connection manager and REST client for MailSocketTactics Control Center.
  */
 
-import { SystemSnapshot, Agent, Task, ActivityEvent, UsageSummary, ProgressData, BoardData, BoardTask, BoardComment, BoardEvidenceKind, ProjectsResponse, CreateProjectInput, CreateProjectResponse, AgentSetupResponse, ProjectInspection, AgentKey, AgentKeysResponse, AddComputerResponse, NewComputerKeyResponse, TeamStatus, TeamTestResult, TeamLookupResult, TeamRequestCheck, JoinRequest, Profile, ProfileResponse, HouseId, ThemeLook, ChatResponse, ChatMessage } from './types';
+import { SystemSnapshot, Agent, Task, ActivityEvent, UsageSummary, ProgressData, BoardData, BoardTask, BoardComment, BoardEvidenceKind, ProjectsResponse, CreateProjectInput, CreateProjectResponse, AgentSetupResponse, ProjectInspection, AgentKey, AgentKeysResponse, AddComputerResponse, NewComputerKeyResponse, TeamStatus, TeamTestResult, TeamLookupResult, TeamRequestCheck, JoinRequest, CheckAddressResponse, TeamProjectsResponse, TeamClone, Profile, ProfileResponse, HouseId, ThemeLook, ChatResponse, ChatMessage } from './types';
 
 // Vite dev server: the page is on Vite's own port, so API calls go to the broker directly. The broker's HTTP port is
 // read by vite.config.ts from the live broker's runtime file (it moves off busy ports). The built dashboard is served
@@ -742,6 +742,14 @@ class ControlCenterClient {
     const data = await this.ownerCall('PUT', '/api/agent-keys/host-address', { hostAddress });
     return { ok: true, hostAddress: typeof data.hostAddress === 'string' && data.hostAddress ? data.hostAddress : null };
   }
+  /** Checks whether other computers can reach this computer at its address. check.message says why not. */
+  public async checkHostAddress(): Promise<CheckAddressResponse> {
+    const data = await this.ownerCall('POST', '/api/agent-keys/check-address', {});
+    const check = data && data.check && typeof data.check.ok === 'boolean'
+      ? { ok: data.check.ok, message: typeof data.check.message === 'string' ? data.check.message : undefined }
+      : { ok: false, message: 'The check did not give an answer. Try again.' };
+    return { ok: !!data.ok, hostAddress: typeof data.hostAddress === 'string' && data.hostAddress ? data.hostAddress : null, check };
+  }
 
   /** Turns remote access (zrok) on or off. Owner only, on this computer only.
    *  token is sent only when the owner pasted one; it is never returned or shown.
@@ -771,6 +779,26 @@ class ControlCenterClient {
   /** Leaves the team (deletes this computer's team settings; the key on the host is not revoked) */
   public async leaveTeam(): Promise<void> {
     await this.ownerCall('DELETE', '/api/team');
+  }
+  /** Joined computer: the host's projects and where their code lives (repo null = not shared) */
+  public async getTeamProjects(): Promise<TeamProjectsResponse> {
+    const d = await this.ownerCall('GET', '/api/team/projects');
+    return {
+      ok: !!d.ok,
+      joined: !!d.joined,
+      projects: Array.isArray(d.projects) ? d.projects : [],
+      error: typeof d.error === 'string' ? d.error : undefined
+    };
+  }
+  /** Starts downloading one host project's code with Git into folder. Errors keep the server's words (400/409). */
+  public async startTeamClone(projectId: string, folder: string): Promise<TeamClone | null> {
+    const d = await this.ownerCall('POST', '/api/team/clone', { projectId, folder });
+    return d && d.clone ? (d.clone as TeamClone) : null;
+  }
+  /** The latest code download on this computer (null = none) */
+  public async getTeamClone(): Promise<TeamClone | null> {
+    const d = await this.ownerCall('GET', '/api/team/clone');
+    return d && d.clone ? (d.clone as TeamClone) : null;
   }
   // ── Join by the host's address (no join text to copy). This computer's broker makes the network calls. ──
   /** Looks up the host: its name and its AI helpers. Errors keep the server's plain words. */

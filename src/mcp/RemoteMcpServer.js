@@ -155,9 +155,16 @@ class RemoteToolClient {
       err.code = 'HOST_REFUSED';
       return err;
     }
-    if (status === 404) {
+    if (status === 404 && json) {
+      // a MailSocket answered, but it does not know this route
       const err = new Error(`The host computer (${this.hostLabel}) runs an older MailSocket that cannot serve other computers yet. Update MailSocket on the host.`);
       err.code = 'HOST_TOO_OLD';
+      return err;
+    }
+    if (status === 404) {
+      // not a MailSocket answer (e.g. zrok's "not found" page): nothing is shared at this address
+      const err = new Error(`Nothing answers at ${this.hostLabel}: the address is wrong, or remote access is off on the host. Ask the host owner for the address shown in AI Agents > Use AI helpers on other computers.`);
+      err.code = 'HOST_NOT_FOUND';
       return err;
     }
     const err = new Error(msg || `The host computer answered with an error (HTTP ${status}).`);

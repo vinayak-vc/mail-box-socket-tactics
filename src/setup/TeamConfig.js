@@ -177,7 +177,7 @@ async function testTeam(data, { timeoutMs = 8000 } = {}) {
   }
 
   if (bad.some(a => a.code === 'HOST_REFUSED')) result.state = 'key_refused';
-  else if (bad.length && bad.every(a => a.code === 'HOST_OFFLINE')) result.state = 'unreachable';
+  else if (bad.length && bad.every(a => a.code === 'HOST_OFFLINE' || a.code === 'HOST_NOT_FOUND')) result.state = 'unreachable';
   else if (bad.some(a => a.code === 'HOST_TOO_OLD')) result.state = 'host_too_old';
   else if (bad.length) result.state = 'error';
   else result.state = result.replaced.length ? 'project_replaced' : 'connected';

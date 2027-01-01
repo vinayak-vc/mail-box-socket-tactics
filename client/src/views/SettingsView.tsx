@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { client } from '../api';
 import { Settings, Shield, Server, FileText, Download, Copy, Check, Eye, EyeOff, FolderKanban, Plug, Users } from 'lucide-react';
-import { SystemSnapshot, TeamStatus, TeamTestResult } from '../types';
+import { SystemSnapshot, TeamStatus, TeamTestResult, TeamProject, TeamClone } from '../types';
 import { getAuthToken } from '../api';
 import { AgentSetupPanel, ProjectsCard } from '../components/ProjectDialogs';
 import { SetupResult } from '../components/SetupResult';
@@ -49,8 +49,11 @@ function teamMessageFor(r: TeamTestResult, host: string, okAgents: TeamTestResul
       return { good: true, lines: [`Connected to ${host} as ${okAgents.map(a => a.connectedAs || a.agent).join(', ')}.`, reopen] };
     case 'project_replaced':
       return { good: true, lines: [`Joined, but the host has replaced or removed ${(r.replaced || []).join(', ') || 'some projects'}. Ask the host owner for a new join text so this computer sees the right projects.`, reopen] };
-    case 'unreachable':
-      return { good: false, lines: [`Can't reach the host computer (${host}). Check that it is switched on, MailSocket is running there, and both computers are on the same Tailscale network (or the host's remote access is on).`] };
+    case 'unreachable': {
+      // "Nothing answers at <address>" (wrong address / remote access off) is more useful than the general sentence
+      const notFound = (r.agents || []).map(a => a.error).find(e => e && /^Nothing answers at/.test(e));
+      return { good: false, lines: [notFound || `Can't reach the host computer (${host}). Check that it is switched on, MailSocket is running there, and both computers are on the same Tailscale network (or the host's remote access is on).`] };
+    }
     case 'key_refused':
       return { good: false, lines: ["The host did not accept this computer's key. Ask the person who runs the host to click New key for this computer, then paste the new join text here."] };
     case 'host_too_old':
@@ -247,6 +250,124 @@ const JoinByAddress: React.FC<{ onJoined: (msg: TeamMsg) => void }> = ({ onJoine
 
       {ended && <div role="alert" style={{ color: 'var(--color-danger)' }}>{ended}</div>}
       {error && <div role="alert" style={{ color: 'var(--color-danger)' }}>{error}</div>}
+    </div>
+  );
+};
+
+/** Settings > Team > "Project code on this computer" (joined computers only).
+ *  Lists the host's projects (GET /api/team/projects) and downloads one project's code with Git (POST /api/team/clone).
+ *  Only one download runs at a time; GET /api/team/clone tells how the latest one went. */
+const TeamProjectCode: React.FC = () => {
+  const [projects, setProjects] = useState<TeamProject[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  // Folder typed for each project id
+  const [folders, setFolders] = useState<Record<string, string>>({});
+  const [clone, setClone] = useState<TeamClone | null>(null);
+  const [startBusy, setStartBusy] = useState<string | null>(null);
+  // A refused start (400/409), shown under that project
+  const [startError, setStartError] = useState<{ id: string; message: string } | null>(null);
+
+  const loadProjects = React.useCallback(async () => {
+    try {
+      const res = await client.getTeamProjects();
+      setProjects(res.projects);
+      setLoadError(res.error || null);
+    } catch (err: any) {
+      setProjects([]);
+      setLoadError(err?.message || "Could not load the host's projects.");
+    }
+  }, []);
+
+  const loadClone = React.useCallback(async () => {
+    try { setClone(await client.getTeamClone()); } catch (_) { /* keep the last known state; the next poll tries again */ }
+  }, []);
+
+  useEffect(() => {
+    loadProjects();
+    loadClone();
+    // The broker tells the dashboard when a download finishes; the team changing can change the project list
+    const off = client.subscribe((eventType) => {
+      if (eventType === 'TEAM_CLONE_CHANGED') loadClone();
+      if (eventType === 'TEAM_CHANGED') loadProjects();
+    });
+    return () => { off(); };
+  }, [loadProjects, loadClone]);
+
+  // While a download runs, ask every 3 seconds; stops on done/failed and when the card goes away
+  const running = clone?.state === 'running';
+  useEffect(() => {
+    if (!running) return;
+    const timer = setInterval(loadClone, 3000);
+    return () => clearInterval(timer);
+  }, [running, loadClone]);
+
+  const getCode = async (p: TeamProject) => {
+    const folder = (folders[p.id] || '').trim();
+    if (!folder || startBusy || running) return;
+    setStartBusy(p.id);
+    setStartError(null);
+    try {
+      const started = await client.startTeamClone(p.id, folder);
+      setClone(started || { state: 'running', project: p.id, folder, repo: p.repo || '', startedAt: new Date().toISOString() });
+    } catch (err: any) {
+      // The server's own words, e.g. the folder is not empty
+      setStartError({ id: p.id, message: err?.message || 'Could not start downloading the code.' });
+    } finally {
+      setStartBusy(null);
+    }
+  };
+
+  // The download belongs to a project shown here if its id or name matches
+  const cloneFor = (p: TeamProject) => (clone && (clone.project === p.id || clone.project === p.name)) ? clone : null;
+
+  return (
+    <div style={{ marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+      <strong>Project code on this computer</strong>
+      <span style={{ color: 'var(--text-muted)' }}>
+        Only the code is downloaded. The mailbox and the board stay on the host, so do not copy the project folder by hand: your AI helpers here already use the host's mailbox and board.
+      </span>
+      {projects === null && !loadError && <span role="status">Loading the host's projects...</span>}
+      {loadError && <div role="alert" style={{ color: 'var(--color-danger)' }}>{loadError}</div>}
+      {projects !== null && projects.length === 0 && !loadError && <span>The host has no projects yet.</span>}
+      {(projects || []).map(p => {
+        const c = cloneFor(p);
+        const inputId = `team-clone-folder-${p.id}`;
+        if (!p.repo) {
+          return (
+            <div key={p.id} style={{ color: 'var(--text-secondary)' }}>
+              The host has not shared where the code of <strong>{p.name}</strong> lives. Ask the host owner to set the project's code folder (a Git project) in Settings &gt; This project.
+            </div>
+          );
+        }
+        return (
+          <div key={p.id} style={{ display: 'flex', flexDirection: 'column', gap: '6px', paddingTop: '4px' }}>
+            <span style={{ overflowWrap: 'anywhere' }}><strong>{p.name}</strong>: code at <span className="mono-cell">{p.repo}</span></span>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+              <label htmlFor={inputId} className="form-label" style={{ margin: 0 }}>Folder on this computer (a new or empty folder)</label>
+              <input id={inputId} className="form-input" type="text" value={folders[p.id] || ''} maxLength={500} spellCheck={false} autoComplete="off"
+                placeholder={`e.g. C:\\Projects\\${p.name}`} style={{ flex: '1 1 260px', minWidth: 0 }}
+                onChange={(e) => { const v = e.target.value; setFolders(f => ({ ...f, [p.id]: v })); }}
+                onKeyDown={(e) => { if (e.key === 'Enter') getCode(p); }} />
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => getCode(p)}
+                disabled={!!startBusy || running || !(folders[p.id] || '').trim()}>
+                {startBusy === p.id ? 'Starting...' : 'Get the code'}
+              </button>
+            </div>
+            {startError && startError.id === p.id && (
+              <div role="alert" style={{ color: 'var(--color-danger)', overflowWrap: 'anywhere' }}>{startError.message}</div>
+            )}
+            {c && c.state === 'running' && <div role="status">Downloading the code with Git…</div>}
+            {c && c.state === 'done' && (
+              <div role="status" style={{ color: 'var(--color-success)', overflowWrap: 'anywhere' }}>
+                Done: the code is in <span className="mono-cell">{c.folder}</span>. Open that folder in Claude / Antigravity on this computer to work on it.
+              </div>
+            )}
+            {c && c.state === 'failed' && (
+              <div role="alert" style={{ color: 'var(--color-danger)', overflowWrap: 'anywhere' }}>{c.error || 'Downloading the code did not work.'}</div>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 };
@@ -473,6 +594,8 @@ const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddress
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAskLeave(true)} disabled={busy}>{t('team.leave', 'Leave team')}</button>
           </div>
         )}
+
+        {team && joined && !damaged && <TeamProjectCode />}
 
         {team && !joined && (
           <div className="setup-note" style={{ margin: 0 }}>AI helpers not set up on this computer yet? Use Connect agents below.</div>

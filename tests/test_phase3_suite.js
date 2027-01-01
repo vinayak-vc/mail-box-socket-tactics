@@ -117,7 +117,7 @@ function request(port, method, urlPath, { token, body } = {}) {
       port: wsPort, httpPort, authToken: OWNER, agentTokens: { Claude: CLAUDE, Codex: CODEX },
       projectList: defs, defaultProject: 'alpha', registryPath: path.join(tmp, 'reg.json'), logFilePath: path.join(tmp, 'log.jsonl'),
       appsPath: path.join(tmp, 'apps.json'), appRequestsPath: path.join(tmp, 'req.json'), usageStoragePath: path.join(tmp, 'usage.json'),
-      localConfigPath, agentKeysPath, backup: { enabled: false }
+      localConfigPath, agentKeysPath, backup: { enabled: false }, teamNotices: false
     });
     await broker.start();
   } finally { restore(); }

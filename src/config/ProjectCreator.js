@@ -292,6 +292,7 @@ function setProjectWorkingDir(id, dir, { localPath = LOCAL_CONFIG_PATH } = {}) {
 module.exports = {
   setProjectWorkingDir,
   assertExistingDirectory,
+  assertLocalAbsolutePath,
   ProjectInputError,
   slugifyProjectId,
   uniqueProjectId,

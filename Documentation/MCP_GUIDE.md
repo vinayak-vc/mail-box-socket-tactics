@@ -199,6 +199,21 @@ Join mode is on when any of these gives a host address (the first one found wins
 
 The key for the agent comes from `MAILBOX_TOKEN_<AGENT>`, then `remote.json`, then `MAILBOX_AUTH_TOKEN`. The key decides who the agent is on the host. Keep `remote.json` private: it is ignored by git.
 
+### Setting up a second computer on an existing project (the right way)
+
+1. **Install MailSocket** on the new computer and set up its AI helpers there (Settings > Connect agents).
+2. **Join the team**: Settings > Team > enter the host's address (the host shows it in AI Agents > Use AI helpers on other
+   computers; its [Check] button confirms other computers can reach it) > Ask to join. Approve it on the host; the codes
+   must match. The host's leader agent (Claude, or "team.leader" in local.json) gets a message in each project's mailbox
+   saying which helpers joined.
+3. **Get the code**: Settings > Team > Project code on this computer > pick a new folder > Get the code. It runs
+   `git clone` of the project's repository with this computer's own Git login. This needs the project's code folder on
+   the host (Settings > This project) to be a Git project with an online repository, for example on GitHub.
+4. Open that folder in Claude / Antigravity on the new computer and start working. Their branches go back through Git.
+
+**Do not copy the project folder (or its mailbox) by hand.** The host keeps the only mailbox and board; the AI helpers on a
+joined computer already read and write them through the host. A copied mailbox is a second, separate one.
+
 ### Adding a computer (each computer's agent has its own name)
 
 On the host, open **AI Agents** in the dashboard and click **Add a computer** on an agent's card. Name the computer (for example "Office laptop") and tick the AI helpers that will run there. The first time, MailSocket also asks for the **Address other computers use**. If remote access (zrok) is on, its address is used automatically. Otherwise run `tailscale serve` on the host and paste its `https://<computer>.<tailnet>.ts.net` address. Wi-Fi addresses like 192.168.x.x do not work, because MailSocket only listens on this computer.

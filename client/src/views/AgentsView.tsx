@@ -61,7 +61,7 @@ function computerStatus(k: AgentKey): string {
 }
 
 /** What the shown-once screen needs */
-interface JoinResult { computer: string; joinFile: string; hostAddressKnown: boolean; agents: string[] }
+interface JoinResult { computer: string; joinFile: string; hostAddressKnown: boolean; agents: string[]; addressWarning?: string | null }
 
 /** "Claude", "Claude and Codex", "Claude, Codex and Antigravity" */
 const joinNames = (names: string[]) => names.length <= 1 ? (names[0] || 'the AI helper') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
@@ -265,7 +265,11 @@ const AddComputerModal: React.FC<{ defaultType: string; knownAddress: string | n
     try {
       const res = await client.addComputer(label.trim(), types, needsAddress ? address.trim() : undefined);
       onAdded({ computer: res.computer || label.trim(), joinFile: res.joinFile, hostAddressKnown: res.hostAddressKnown,
-        agents: res.agents || res.keys.map(k => k.agent) });
+        agents: res.agents || res.keys.map(k => k.agent),
+        // The server checked whether other computers can reach this computer's address; warn when not
+        addressWarning: res.addressCheck && res.addressCheck.ok === false
+          ? (res.addressCheck.message || 'Other computers may not be able to reach this computer at its address.')
+          : null });
     } catch (err: any) {
       // The server's own words, shown plainly
       setError(err.message);
@@ -358,6 +362,11 @@ const JoinFileModal: React.FC<{ result: JoinResult; onClose: () => void }> = ({ 
         <p style={{ fontSize: '13px', color: 'var(--text-primary)', marginBottom: '10px' }}>
           {name} can now join. Copy this now: it is shown only once.
         </p>
+        {result.addressWarning && (
+          <div role="alert" className="setup-note" style={{ color: 'var(--color-warning)', marginBottom: '10px', overflowWrap: 'anywhere' }}>
+            Warning: {result.addressWarning}
+          </div>
+        )}
         <textarea ref={boxRef} className="form-input" readOnly value={result.joinFile} rows={6}
           aria-label="Join file (remote.json)" style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px', resize: 'vertical' }}
           onFocus={(e) => e.currentTarget.select()} />
@@ -479,6 +488,30 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
   useEffect(() => { if (zrokUrl) loadComputerKeys(); }, [zrokUrl, loadComputerKeys]);
   // The address the other computer connects to (never the other computer's own address)
   const thisAddress = effectiveHostAddress(zrok, hostAddress);
+
+  // [Check]: can other computers reach this computer at that address? null = not checked yet
+  const [addrCheck, setAddrCheck] = useState<{ ok: boolean; message?: string } | null>(null);
+  const [addrChecking, setAddrChecking] = useState(false);
+  const runAddressCheck = React.useCallback(async () => {
+    setAddrChecking(true);
+    try {
+      const res = await client.checkHostAddress();
+      setAddrCheck(res.check);
+    } catch (err: any) {
+      setAddrCheck({ ok: false, message: err?.message || 'Could not check the address. Try again.' });
+    } finally {
+      setAddrChecking(false);
+    }
+  }, []);
+  // Check once on its own when the panel shows an address (and again if the address changes)
+  const panelShown = !notOwner && computerKeys !== null && !snapshot?.team?.joined;
+  const autoCheckedFor = React.useRef<string | null>(null);
+  useEffect(() => {
+    if (!panelShown || !thisAddress || autoCheckedFor.current === thisAddress) return;
+    autoCheckedFor.current = thisAddress;
+    setAddrCheck(null);
+    runAddressCheck();
+  }, [panelShown, thisAddress, runAddressCheck]);
 
   // "Use Tailscale instead": paste an https address and save it
   const [tsOpen, setTsOpen] = useState(false);
@@ -632,6 +665,17 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
                 <button type="button" className="btn btn-secondary btn-sm" onClick={() => copyAddress(thisAddress)}>
                   <Copy size={12} /><span>{addrCopied ? 'Copied' : 'Copy'}</span>
                 </button>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={runAddressCheck} disabled={addrChecking}>
+                  <span>{addrChecking ? 'Checking...' : 'Check'}</span>
+                </button>
+                {!addrChecking && addrCheck && (
+                  <span role="status" style={{ flexBasis: '100%', overflowWrap: 'anywhere',
+                    color: addrCheck.ok ? 'var(--color-success)' : 'var(--color-danger)' }}>
+                    {addrCheck.ok
+                      ? 'Other computers can reach this computer at this address.'
+                      : (addrCheck.message || 'Other computers cannot reach this computer at this address.')}
+                  </span>
+                )}
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
