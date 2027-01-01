@@ -738,6 +738,17 @@ class ControlCenterClient {
     return { ok: true, hostAddress: typeof data.hostAddress === 'string' && data.hostAddress ? data.hostAddress : null };
   }
 
+  /** Turns remote access (zrok) on or off. Owner only, on this computer only.
+   *  token is sent only when the owner pasted one; it is never returned or shown.
+   *  Turning on answers quickly with status STARTING; the address shows up in the snapshot a few seconds later.
+   *  Errors keep err.status and err.data (err.data.needsToken = true when a zrok token is needed). */
+  public async setZrok(enabled: boolean, token?: string): Promise<{ ok: true; zrok: NonNullable<SystemSnapshot['zrok']> | null }> {
+    const body: { enabled: boolean; token?: string } = { enabled };
+    if (enabled && token && token.trim()) body.token = token.trim();
+    const data = await this.ownerCall('POST', '/api/zrok', body);
+    return { ok: true, zrok: data && data.zrok ? data.zrok : null };
+  }
+
   // ── Team (this computer joins another computer's MailSocket). Owner only, on this computer only. ──
   /** Whether this computer is part of a team. No network call; never returns keys. */
   public async getTeam(): Promise<TeamStatus> {

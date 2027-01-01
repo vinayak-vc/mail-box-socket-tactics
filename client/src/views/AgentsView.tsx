@@ -29,9 +29,11 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 // The AI helper types a computer can run. The card's own type is ticked by default.
 const HELPER_TYPES = ['Claude', 'Codex', 'Antigravity'];
 
-/** "Office laptop" -> "Officelaptop": letters and digits only, first letter upper case, rest lower case */
+/** "Office laptop" -> "Officelaptop": letters and digits only, first letter upper case, rest lower case.
+ *  Same rule as the server: a name that starts with a number gets "Pc" in front ("28" -> "Pc28"). */
 function computerSlug(label: string): string {
-  const raw = label.replace(/[^A-Za-z0-9]/g, '');
+  let raw = label.replace(/[^A-Za-z0-9]/g, '');
+  if (/^[0-9]/.test(raw)) raw = `Pc${raw}`;
   return raw ? raw.charAt(0).toUpperCase() + raw.slice(1).toLowerCase() : '';
 }
 /** A usable name starts with a letter and has 1-20 letters or digits */
@@ -63,21 +65,132 @@ interface JoinResult { computer: string; joinFile: string; hostAddressKnown: boo
 /** "Claude", "Claude and Codex", "Claude, Codex and Antigravity" */
 const joinNames = (names: string[]) => names.length <= 1 ? (names[0] || 'the AI helper') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
 
-/** "Address other computers use" box, asked for when the host has none yet (Add a computer and New key) */
-const HostAddressField: React.FC<{ value: string; onChange: (v: string) => void }> = ({ value, onChange }) => (
-  <div className="form-group">
-    <label className="form-label" htmlFor="host-address">Address other computers use</label>
-    <input id="host-address" className="form-input" type="url" required value={value} maxLength={300}
-      placeholder="https://this-computer.your-tailnet.ts.net" onChange={(e) => onChange(e.target.value)} />
-    <div className="setup-note">
-      Turn on remote access (zrok) in Settings, or run <code>tailscale serve</code> on this computer and paste its https address.
-      Home Wi-Fi addresses like 192.168.x.x do not work.
-    </div>
-  </div>
-);
+// ─── Remote access (zrok): shared by AI Agents and Settings ─────
+type ZrokInfo = SystemSnapshot['zrok'];
 
-/** "New key" when the host has no "Address other computers use" yet: ask for it first (the server saves it) */
-const NewKeyModal: React.FC<{ keyInfo: AgentKey; onClose: () => void; onDone: (r: JoinResult) => void }> = ({ keyInfo, onClose, onDone }) => {
+/** The address the other computer connects to: the live zrok address when it is on, else the saved one */
+export function effectiveHostAddress(zrok: ZrokInfo | undefined, saved: string | null | undefined): string | null {
+  if (zrok && zrok.status === 'CONNECTED' && zrok.publicUrl) return zrok.publicUrl;
+  return saved || null;
+}
+
+/** While zrok is starting, refresh the snapshot every 3 s (at most 60 s) so the address shows up without a reload.
+ *  The app also refreshes on the ZROK_CHANGED event; this is the fallback. */
+export function useZrokStartingPoll(status: string | undefined, onRefresh: (() => void) | undefined) {
+  useEffect(() => {
+    if (status !== 'STARTING' || !onRefresh) return;
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      if (Date.now() - startedAt > 60000) { clearInterval(timer); return; }
+      onRefresh();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [status, onRefresh]);
+}
+
+/** "Turn on" / "Turn off" for remote access (zrok), with the token box when this computer's zrok is not signed in.
+ *  The token is sent once with Turn on and never shown again. Buttons are type="button" so this works inside a form. */
+export const ZrokSwitch: React.FC<{
+  zrok: ZrokInfo | undefined;
+  onRefresh: () => void;
+  turnOnLabel?: string;
+  allowTurnOff?: boolean;
+}> = ({ zrok, onRefresh, turnOnLabel = 'Turn on', allowTurnOff = false }) => {
+  const status = zrok?.status || 'DISABLED';
+  const isOn = status === 'CONNECTED' || status === 'STARTING';
+  const [token, setToken] = useState('');
+  const [askToken, setAskToken] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // A token is needed when zrok is not signed in here and none is saved, or when the server said so
+  // (also after a failed start when zrok is not signed in: the saved token was probably wrong)
+  const tokenNeeded = askToken || (!!zrok && !zrok.signedIn && (!zrok.tokenConfigured || status === 'ERROR'));
+
+  const turn = async (enabled: boolean) => {
+    if (busy) return;
+    if (enabled && tokenNeeded && !token.trim()) {
+      setAskToken(true);
+      setError('Paste your zrok token first.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await client.setZrok(enabled, enabled ? token : undefined);
+      setToken('');
+      setAskToken(false);
+      onRefresh();
+    } catch (err: any) {
+      if (err?.data?.needsToken) setAskToken(true);
+      // The server's own words, shown plainly
+      setError(err?.message || (enabled ? 'Could not turn on remote access.' : 'Could not turn off remote access.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '13px' }}>
+      {!isOn && tokenNeeded && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+          <input className="form-input" type="password" aria-label="zrok token" placeholder="Paste your zrok token"
+            value={token} autoComplete="off" spellCheck={false} maxLength={200}
+            onChange={(e) => setToken(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); turn(true); } }} />
+          <span style={{ color: 'var(--text-muted)', fontSize: '12px' }}>Free at zrok.io: sign up, then copy the token from your account page.</span>
+        </div>
+      )}
+      <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+        {!isOn && (
+          <button type="button" className="btn btn-primary btn-sm" onClick={() => turn(true)} disabled={busy}>
+            {busy ? 'Turning on...' : turnOnLabel}
+          </button>
+        )}
+        {(isOn || !!zrok?.enabled) && allowTurnOff && (
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => turn(false)} disabled={busy}>
+            {busy ? 'Turning off...' : 'Turn off'}
+          </button>
+        )}
+        {status === 'STARTING' && <span role="status" style={{ color: 'var(--text-muted)' }}>Starting remote access...</span>}
+      </div>
+      {error && <div role="alert" style={{ color: 'var(--color-danger)' }}>{error}</div>}
+      {!error && status === 'ERROR' && zrok?.lastError && (
+        <div role="alert" style={{ color: 'var(--color-danger)' }}>Could not start: {zrok.lastError}</div>
+      )}
+    </div>
+  );
+};
+
+const HOST_ADDRESS_LABEL = "This computer's address (the other computer connects here)";
+
+/** The host address box, asked for when this computer has none yet (Add a computer and New key).
+ *  With zrok, a Turn on remote access button sits next to it and fills the box when the address is ready. */
+const HostAddressField: React.FC<{ value: string; onChange: (v: string) => void; zrok?: ZrokInfo; onRefresh?: () => void }> = ({ value, onChange, zrok, onRefresh }) => {
+  const zrokUrl = zrok && zrok.status === 'CONNECTED' ? zrok.publicUrl : null;
+  useEffect(() => {
+    if (zrokUrl && !value.trim()) onChange(zrokUrl);
+    // only when the zrok address appears or changes (never overwrites what the owner typed)
+  }, [zrokUrl]);
+  return (
+    <div className="form-group">
+      <label className="form-label" htmlFor="host-address">{HOST_ADDRESS_LABEL}</label>
+      <input id="host-address" className="form-input" type="url" required value={value} maxLength={300}
+        placeholder="https://this-computer.your-tailnet.ts.net" onChange={(e) => onChange(e.target.value)} />
+      {onRefresh && !zrokUrl && (
+        <div style={{ marginTop: '6px' }}>
+          <ZrokSwitch zrok={zrok} onRefresh={onRefresh} turnOnLabel="Turn on remote access" />
+        </div>
+      )}
+      <div className="setup-note">
+        Turn on remote access (zrok), or run <code>tailscale serve</code> on this computer and paste its https address.
+        Home Wi-Fi addresses like 192.168.x.x do not work.
+      </div>
+    </div>
+  );
+};
+
+/** "New key" when this computer has no address yet: ask for it first (the server saves it) */
+const NewKeyModal: React.FC<{ keyInfo: AgentKey; zrok: ZrokInfo | undefined; onRefresh: () => void; onClose: () => void; onDone: (r: JoinResult) => void }> = ({ keyInfo, zrok, onRefresh, onClose, onDone }) => {
   const [address, setAddress] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -105,7 +218,7 @@ const NewKeyModal: React.FC<{ keyInfo: AgentKey; onClose: () => void; onDone: (r
           <div className="setup-note" style={{ marginTop: 0 }}>
             Make a new key for {keyInfo.agent} on {keyInfo.label}? The old key stops working right away.
           </div>
-          <HostAddressField value={address} onChange={setAddress} />
+          <HostAddressField value={address} onChange={setAddress} zrok={zrok} onRefresh={onRefresh} />
           {error && <div role="alert" className="setup-note" style={{ color: 'var(--color-danger)' }}>{error}</div>}
         </div>
         <div className="modal-footer">
@@ -120,16 +233,20 @@ const NewKeyModal: React.FC<{ keyInfo: AgentKey; onClose: () => void; onDone: (r
 };
 
 /** "Add a computer": name it, tick the AI helpers, then hand over the shown-once result.
- *  needsAddress: the host has no "Address other computers use" yet, so ask for it once (the server saves it). */
-const AddComputerModal: React.FC<{ defaultType: string; needsAddress: boolean; onClose: () => void; onAdded: (r: JoinResult) => void }> = ({ defaultType, needsAddress, onClose, onAdded }) => {
+ *  knownAddress: this computer's address (zrok or saved). When null, ask for it once (the server saves it);
+ *  when known, show it read-only with a Change link. */
+const AddComputerModal: React.FC<{ defaultType: string; knownAddress: string | null; zrok: ZrokInfo | undefined; onRefresh: () => void; onClose: () => void; onAdded: (r: JoinResult) => void }> = ({ defaultType, knownAddress, zrok, onRefresh, onClose, onAdded }) => {
   const [label, setLabel] = useState('');
   const [address, setAddress] = useState('');
+  // Change link: edit the known address (prefilled)
+  const [changing, setChanging] = useState(false);
+  const needsAddress = !knownAddress || changing;
   const [types, setTypes] = useState<string[]>(HELPER_TYPES.includes(defaultType) ? [defaultType] : []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const slug = computerSlug(label);
-  // same rules as the server: 1-40 characters, a name that starts with a letter, not "Host"
+  // same rules as the server: 1-40 characters, up to 20 letters or numbers ("28" becomes "Pc28"), not "Host"
   const valid = isValidSlug(slug) && label.trim().length <= 40 && slug.toLowerCase() !== 'host';
   // The hint uses the first ticked helper (or the card's own type) so the owner sees the exact name
   const hintType = types[0] || defaultType;
@@ -166,7 +283,7 @@ const AddComputerModal: React.FC<{ defaultType: string; needsAddress: boolean; o
               <div className="setup-note">Messages can be sent to it as {hintType}-{slug}.</div>
             )}
             {!valid && label.trim() !== '' && (
-              <div className="setup-note">{slug.toLowerCase() === 'host' ? 'That name is reserved.' : 'Use a name that starts with a letter (up to 20 letters or numbers).'}</div>
+              <div className="setup-note">{slug.toLowerCase() === 'host' ? 'That name is reserved.' : 'Use up to 20 letters or numbers, for example Office laptop.'}</div>
             )}
           </div>
           <div className="form-group">
@@ -180,7 +297,21 @@ const AddComputerModal: React.FC<{ defaultType: string; needsAddress: boolean; o
               ))}
             </div>
           </div>
-          {needsAddress && <HostAddressField value={address} onChange={setAddress} />}
+          {knownAddress && !changing ? (
+            <div className="form-group">
+              <div className="form-label">{HOST_ADDRESS_LABEL}</div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '13px' }}>
+                <span className="mono-cell" style={{ overflowWrap: 'anywhere' }}>{knownAddress}</span>
+                {zrok && zrok.status === 'CONNECTED' && zrok.publicUrl === knownAddress ? (
+                  <span style={{ color: 'var(--text-muted)' }}>(from remote access)</span>
+                ) : (
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setAddress(knownAddress); setChanging(true); }}>Change</button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <HostAddressField value={address} onChange={setAddress} zrok={zrok} onRefresh={onRefresh} />
+          )}
           {error && <div role="alert" className="setup-note" style={{ color: 'var(--color-danger)' }}>{error}</div>}
         </div>
         <div className="modal-footer">
@@ -275,7 +406,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
 
   // Other computers: keys come from GET /api/agent-keys (owner only). null = not loaded yet.
   const [computerKeys, setComputerKeys] = useState<AgentKey[] | null>(null);
-  // "Address other computers use" (zrok or saved); null = not set yet, so Add a computer asks for it
+  // This computer's address (zrok or saved); null = not set yet, so Add a computer asks for it
   const [hostAddress, setHostAddress] = useState<string | null>(null);
   const [keysNote, setKeysNote] = useState<string | null>(null);
   const [notOwner, setNotOwner] = useState(false);
@@ -298,11 +429,48 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
 
   useEffect(() => {
     loadComputerKeys();
-    // Refetch when a key changes, and once a minute so "online / last seen" stays fresh
-    const off = client.subscribe((eventType) => { if (eventType === 'AGENT_KEYS_CHANGED') loadComputerKeys(); });
+    // Refetch when a key or remote access changes, and once a minute so "online / last seen" stays fresh
+    const off = client.subscribe((eventType) => { if (eventType === 'AGENT_KEYS_CHANGED' || eventType === 'ZROK_CHANGED') loadComputerKeys(); });
     const timer = setInterval(loadComputerKeys, 60000);
     return () => { off(); clearInterval(timer); };
   }, [loadComputerKeys]);
+
+  // Remote access (zrok): refresh while it starts, and reload the saved address once it is on
+  const zrok = snapshot?.zrok;
+  useZrokStartingPoll(zrok?.status, onRefresh);
+  const zrokUrl = zrok?.status === 'CONNECTED' ? zrok.publicUrl : null;
+  useEffect(() => { if (zrokUrl) loadComputerKeys(); }, [zrokUrl, loadComputerKeys]);
+  // The address the other computer connects to (never the other computer's own address)
+  const thisAddress = effectiveHostAddress(zrok, hostAddress);
+
+  // "Use Tailscale instead": paste an https address and save it
+  const [tsOpen, setTsOpen] = useState(false);
+  const [tsAddress, setTsAddress] = useState('');
+  const [tsBusy, setTsBusy] = useState(false);
+  const [tsError, setTsError] = useState<string | null>(null);
+  const [addrCopied, setAddrCopied] = useState(false);
+  const saveTailscale = async () => {
+    if (!tsAddress.trim() || tsBusy) return;
+    setTsBusy(true);
+    setTsError(null);
+    try {
+      const res = await client.setHostAddress(tsAddress.trim());
+      setHostAddress(res.hostAddress);
+      setTsOpen(false);
+      setTsAddress('');
+    } catch (err: any) {
+      setTsError(err?.message || 'Could not save the address.');
+    } finally {
+      setTsBusy(false);
+    }
+  };
+  const copyAddress = async (addr: string) => {
+    try {
+      await navigator.clipboard.writeText(addr);
+      setAddrCopied(true);
+      setTimeout(() => setAddrCopied(false), 2000);
+    } catch (_) { /* clipboard blocked: the address stays selectable on screen */ }
+  };
 
   const confirmKeyAction = async () => {
     if (!pendingKey) return;
@@ -410,6 +578,58 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
           )}
         </div>
       </div>
+
+      {/* Use AI helpers on other computers (owner only, and only on a computer that is not part of another team).
+          Only THIS computer needs an address: the other computer connects here. */}
+      {!notOwner && computerKeys !== null && !snapshot.team?.joined && (
+        <div className="metric-card" style={{ marginBottom: '20px' }}>
+          <div className="metric-title">
+            <span>Use AI helpers on other computers</span>
+            <Monitor size={16} color="var(--accent-primary)" />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '10px', fontSize: '13px' }}>
+            <div>The other computer connects to this computer, so you only need this computer's address (not the other computer's).</div>
+            {thisAddress ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <span>This computer's address: <span className="mono-cell" style={{ overflowWrap: 'anywhere' }}>{thisAddress}</span></span>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => copyAddress(thisAddress)}>
+                  <Copy size={12} /><span>{addrCopied ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <span>This computer's address: {zrok?.status === 'STARTING' ? 'Starting remote access...' : 'Not set up yet.'}</span>
+                <ZrokSwitch zrok={zrok} onRefresh={onRefresh} turnOnLabel="Turn on remote access" />
+                {!tsOpen ? (
+                  <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: 'flex-start' }}
+                    onClick={() => { setTsOpen(true); setTsError(null); }}>Use Tailscale instead</button>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    <label className="form-label" htmlFor="tailscale-address" style={{ margin: 0 }}>This computer's Tailscale https address</label>
+                    <input id="tailscale-address" className="form-input" type="url" value={tsAddress} maxLength={300} autoFocus
+                      placeholder="https://this-computer.your-tailnet.ts.net"
+                      onChange={(e) => setTsAddress(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === 'Enter') saveTailscale(); if (e.key === 'Escape') setTsOpen(false); }} />
+                    <span style={{ color: 'var(--text-muted)', fontSize: '12px' }}>
+                      Run <code>tailscale serve</code> on this computer and paste its https address. Home Wi-Fi addresses like 192.168.x.x do not work.
+                    </span>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      <button type="button" className="btn btn-primary btn-sm" onClick={saveTailscale} disabled={tsBusy || !tsAddress.trim()}>{tsBusy ? 'Saving...' : 'Save'}</button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setTsOpen(false); setTsError(null); }} disabled={tsBusy}>Cancel</button>
+                    </div>
+                    {tsError && <div role="alert" style={{ color: 'var(--color-danger)' }}>{tsError}</div>}
+                  </div>
+                )}
+              </div>
+            )}
+            <ol style={{ margin: 0, paddingLeft: '18px', lineHeight: 1.6, color: 'var(--text-secondary)' }}>
+              <li>Click Add a computer on the card of the AI helper you want on the other computer.</li>
+              <li>On the other computer: install MailSocket and set up its AI helpers (Settings &gt; Connect agents).</li>
+              <li>There, open Settings &gt; Team &gt; Join a team and paste the join text.</li>
+            </ol>
+          </div>
+        </div>
+      )}
 
       {/* Agent Cards Grid */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(340px, 1fr))', gap: '20px' }}>
@@ -580,20 +800,24 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
       {addFor && (
         <AddComputerModal
           defaultType={addFor}
-          needsAddress={!hostAddress}
+          knownAddress={thisAddress}
+          zrok={zrok}
+          onRefresh={onRefresh}
           onClose={() => setAddFor(null)}
           onAdded={(r) => { setAddFor(null); setJoinResult(r); loadComputerKeys(); }}
         />
       )}
       {joinResult && <JoinFileModal result={joinResult} onClose={() => setJoinResult(null)} />}
-      {pendingKey && pendingKey.kind === 'rotate' && !hostAddress && (
+      {pendingKey && pendingKey.kind === 'rotate' && !thisAddress && (
         <NewKeyModal
           keyInfo={pendingKey.key}
+          zrok={zrok}
+          onRefresh={onRefresh}
           onClose={() => setPendingKey(null)}
           onDone={(r) => { setPendingKey(null); setJoinResult(r); loadComputerKeys(); }}
         />
       )}
-      {pendingKey && pendingKey.kind === 'rotate' && hostAddress && (
+      {pendingKey && pendingKey.kind === 'rotate' && thisAddress && (
         <ConfirmDialog
           title="New key"
           message={`Make a new key for ${pendingKey.key.agent} on ${pendingKey.key.label}? The old key stops working right away.`}

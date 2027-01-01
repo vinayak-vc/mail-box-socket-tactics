@@ -104,17 +104,18 @@ test('duplicate, reserved and bad names give plain errors', () => {
   s.create({ agent: 'Claude', label: 'Office laptop' });
   assert.throws(() => s.create({ agent: 'CLAUDE', label: 'office-LAPTOP' }), /^Error: You already have Claude on Office laptop\.$/);
   assert.throws(() => s.create({ agent: 'Claude', label: 'host' }), /That name is reserved\./);
-  assert.throws(() => s.create({ agent: 'Claude', label: '1st PC' }), /Use letters and numbers only, starting with a letter\./);
+  // a name that starts with a number gets "Pc" in front instead of an error ("1st PC" -> Claude-Pc1stpc)
+  assert.strictEqual(s.create({ agent: 'Claude', label: '1st PC' }).entry.id, 'Claude-Pc1stpc');
   assert.throws(() => s.create({ agent: 'Claude', label: '!!!' }), /Use letters and numbers only/);
   assert.throws(() => s.create({ agent: 'Claude', label: 'A'.repeat(21) }), /Use letters and numbers only/);
   assert.throws(() => s.create({ agent: 'Claude', label: '' }), /1 to 40 characters/);
   assert.throws(() => s.create({ agent: 'Gemini', label: 'Lap' }), /Pick Claude, Codex or Antigravity/);
-  assert.strictEqual(s.list().length, 1);
+  assert.strictEqual(s.list().length, 2, 'Office laptop and 1st PC; none of the refused names was saved');
 });
 
 test('slugFor and instanceIdFor helpers', () => {
   assert.strictEqual(AgentKeyStore.slugFor('office LAPTOP 2'), 'Officelaptop2');
-  assert.strictEqual(AgentKeyStore.slugFor('2nd'), null);
+  assert.strictEqual(AgentKeyStore.slugFor('2nd'), 'Pc2nd');
   assert.strictEqual(AgentKeyStore.instanceIdFor('codex', 'Home PC'), 'Codex-Homepc');
   assert.strictEqual(AgentKeyStore.instanceIdFor('nobody', 'Home PC'), null);
 });

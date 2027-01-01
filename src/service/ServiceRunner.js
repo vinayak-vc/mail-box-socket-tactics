@@ -191,7 +191,10 @@ function zrokTargetFor(config, actualHttpPort) {
   try {
     const u = new URL(t);
     const local = ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname);
-    if (local && Number(u.port) === Number(config.broker && config.broker.httpPort) && Number(u.port) !== Number(actualHttpPort)) {
+    // the preferred port, or the shipped default (8766, in config/default.json) when the port was pinned elsewhere:
+    // both mean "this broker", so follow the port it really listens on. Any other local port is a deliberate choice.
+    const followsBroker = Number(u.port) === Number(config.broker && config.broker.httpPort) || Number(u.port) === 8766;
+    if (local && followsBroker && Number(u.port) !== Number(actualHttpPort)) {
       return `${u.protocol}//${u.hostname}:${actualHttpPort}`;
     }
   } catch (_) { /* not a URL: use as is */ }
@@ -320,13 +323,17 @@ async function main() {
   const enableZrok = args.includes('--zrok') || (config.zrok && config.zrok.enabled && process.env.NODE_ENV !== 'test');
 
   if (startBroker) {
-    if (enableZrok) {
+    // Always present (off unless enabled), so the owner can turn remote access on from the dashboard without a restart
+    if (process.env.NODE_ENV !== 'test') {
       zrokManager = new ZrokManager({
-        binPath: config.zrok.binPath,
+        binPath: config.zrok && config.zrok.binPath,
         target: zrokTargetFor(config, config.broker.httpPort),
-        token: config.zrok.token,
-        enabled: true
+        token: config.zrok && config.zrok.token,
+        enabled: Boolean(enableZrok)
       });
+      // find out once (in the background) whether this computer's zrok is already signed in, so the dashboard does not
+      // ask for a token that is not needed; read-only ("zrok status"), never changes anything
+      zrokManager.checkSetup().catch(() => { /* zrok not installed: the dashboard explains it when turning on */ });
     }
 
     broker = new EventBroker({
@@ -376,7 +383,7 @@ async function main() {
       });
     }
 
-    if (zrokManager) {
+    if (zrokManager && zrokManager.enabled) {
       // Start zrok tunnel asynchronously so broker is available immediately
       zrokManager.start().catch((err) => {
         console.warn(`[ServiceRunner] zrok tunnel startup error: ${err.message}`);
@@ -468,7 +475,8 @@ async function main() {
       }
       // The broker first (state saved, sockets closed); the tunnel (slow, blocking commands) last
       if (broker) await broker.stop();
-      if (zrokManager) await zrokManager.stop();
+      // only a tunnel that is on (or running) is stopped: never touch zrok shares the owner did not turn on here
+      if (zrokManager && (zrokManager.enabled || zrokManager.process)) await zrokManager.stop();
     } catch (err) {
       console.error(`[ServiceRunner] Error during shutdown: ${err.message}`);
     }

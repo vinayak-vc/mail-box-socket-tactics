@@ -6,6 +6,7 @@ import { getAuthToken } from '../api';
 import { AgentSetupPanel, ProjectsCard } from '../components/ProjectDialogs';
 import { SetupResult } from '../components/SetupResult';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { ZrokSwitch, useZrokStartingPoll } from './AgentsView';
 
 // ─── Settings > Team: join another computer's MailSocket ───────
 const JOIN_TEXT_MAX = 16 * 1024;
@@ -60,7 +61,7 @@ function teamMessageFor(r: TeamTestResult, host: string, okAgents: TeamTestResul
 
 /** Settings > Team card. hostAddress comes from GET /api/agent-keys (undefined while loading).
  *  onHostAddressSaved: called with the saved address (null = cleared) after Change > Save. */
-const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddressSaved: (addr: string | null) => void }> = ({ hostAddress, onHostAddressSaved }) => {
+const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddressSaved: (addr: string | null) => void; zrokUrl?: string | null }> = ({ hostAddress, onHostAddressSaved, zrokUrl = null }) => {
   const [team, setTeam] = useState<TeamStatus | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [text, setText] = useState('');
@@ -194,13 +195,17 @@ const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddress
             <div>Other computers can join this MailSocket. Go to AI Agents &gt; Add a computer to create a join text.</div>
             {hostAddress !== undefined && addrEdit === null && (
               <div style={{ color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                <span>Address other computers use: <span className="mono-cell">{hostAddress || 'not set yet'}</span></span>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setAddrEdit(hostAddress || ''); setAddrError(null); }}>Change</button>
+                <span>This computer's address (the other computer connects here): <span className="mono-cell">{hostAddress || 'not set yet'}</span></span>
+                {zrokUrl && zrokUrl === hostAddress ? (
+                  <span>(from remote access)</span>
+                ) : (
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setAddrEdit(hostAddress || ''); setAddrError(null); }}>Change</button>
+                )}
               </div>
             )}
             {addrEdit !== null && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                <label className="form-label" htmlFor="team-host-address" style={{ margin: 0 }}>Address other computers use</label>
+                <label className="form-label" htmlFor="team-host-address" style={{ margin: 0 }}>This computer's address (the other computer connects here)</label>
                 <input id="team-host-address" className="form-input" type="url" value={addrEdit} maxLength={300} autoFocus
                   placeholder="https://this-computer.your-tailnet.ts.net"
                   onChange={(e) => setAddrEdit(e.target.value)}
@@ -219,6 +224,9 @@ const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddress
         {team && showJoinForm && (
           <div style={{ marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
             <strong>Join a team</strong>
+            {!joined && (
+              <span>First set up the AI helpers on this computer (Connect agents below), then paste the join text from the host.</span>
+            )}
             <span style={{ color: 'var(--text-muted)' }}>Paste the join text you got from the host computer.</span>
             <textarea className="form-input" aria-label="Join text" rows={4} value={text} spellCheck={false} autoComplete="off"
               maxLength={JOIN_TEXT_MAX} onChange={(e) => { setText(e.target.value); setConfirm(null); }}
@@ -383,6 +391,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
     }
   };
 
+  // Remote access (zrok): refresh every 3 s while it starts so the address shows up without a reload
+  const zrokStatus = snapshot?.zrok?.status || 'DISABLED';
+  useZrokStartingPoll(zrokStatus, onRefresh);
+  // Once remote access is on, the Team card shows its address (GET /api/agent-keys answers with the zrok address)
+  const zrokUrl = zrokStatus === 'CONNECTED' ? snapshot?.zrok?.publicUrl || null : null;
+  // also when it goes off again, so the old tunnel address is not shown any more
+  React.useEffect(() => {
+    if (notOwner) return;
+    client.listAgentKeys().then((res) => setHostAddress(res.hostAddress)).catch(() => { /* keep what is shown */ });
+  }, [zrokUrl, notOwner]);
+
   // Hooks above must run on every render (snapshot is null right after a project switch): guard only here
   if (!snapshot) return null;
 
@@ -452,7 +471,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
         </div>
 
         {/* Team: join another computer's MailSocket (owner only, on this computer only) */}
-        {!notOwner && <TeamCard hostAddress={hostAddress} onHostAddressSaved={setHostAddress} />}
+        {!notOwner && <TeamCard hostAddress={hostAddress} onHostAddressSaved={setHostAddress} zrokUrl={zrokUrl} />}
 
         {/* Connect agents */}
         <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
@@ -582,18 +601,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
           </div>
         </div>
 
-        {/* Public Internet Tunnel (zrok) */}
+        {/* Remote access (zrok): lets other computers reach this one */}
         <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
           <div className="metric-title">
-            <span>Public Internet Tunnel (zrok)</span>
-            <span className={`status-pill ${snapshot.zrok?.status === 'CONNECTED' ? 'status-online' : (snapshot.zrok?.status === 'STARTING' ? 'status-working' : 'status-stopped')} btn-sm`}>
-              {snapshot.zrok?.status || 'DISABLED'}
+            <span>Remote access (zrok)</span>
+            <span className={`status-pill ${zrokStatus === 'CONNECTED' ? 'status-online' : (zrokStatus === 'STARTING' ? 'status-working' : 'status-stopped')} btn-sm`}>
+              {zrokStatus === 'CONNECTED' ? 'On' : zrokStatus === 'STARTING' ? 'Starting...' : zrokStatus === 'ERROR' ? 'Could not start' : 'Off'}
             </span>
           </div>
+          <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: '10px' }}>
+            Turn this on so your AI helpers on other computers can reach this computer over the internet.
+          </div>
+          {!notOwner && (
+            <div style={{ marginTop: '10px' }}>
+              <ZrokSwitch zrok={snapshot.zrok} onRefresh={() => onRefresh && onRefresh()} allowTurnOff />
+            </div>
+          )}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '15px', marginTop: '12px', fontSize: '13px' }}>
             <div>
-              <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>Public Internet URL:</div>
-              {snapshot.zrok?.publicUrl ? (
+              <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>This computer's address:</div>
+              {zrokStatus === 'CONNECTED' && snapshot.zrok?.publicUrl ? (
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <a 
                     href={snapshot.zrok.publicUrl} 
@@ -614,19 +641,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
                   </button>
                 </div>
               ) : (
-                <span className="text-muted">Not active</span>
+                <span className="text-muted">{zrokStatus === 'STARTING' ? 'Starting remote access...' : 'Not on'}</span>
               )}
             </div>
             <div>
-              <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>Access Mode:</div>
-              <strong>Local (127.0.0.1) & Public Internet Dual Access</strong>
+              <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>zrok sign-in:</div>
+              {/* Never shows the token itself */}
+              <span>{snapshot.zrok?.signedIn ? 'Signed in on this computer' : (snapshot.zrok?.tokenConfigured ? 'Token saved' : 'Not signed in yet')}</span>
             </div>
             <div>
-              <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>zrok Authentication Token:</div>
-              <span className="mono-cell">{snapshot.zrok?.tokenMasked || (snapshot.zrok?.tokenConfigured ? 'Configured' : 'Not set')}</span>
-            </div>
-            <div>
-              <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>Target Proxy:</div>
+              <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>Forwards to:</div>
               <span className="mono-cell">{snapshot.zrok?.target || `http://127.0.0.1:${snapshot.broker.httpPort}`}</span>
             </div>
           </div>

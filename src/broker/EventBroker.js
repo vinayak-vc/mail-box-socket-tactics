@@ -2208,6 +2208,71 @@ class EventBroker {
     return checked.url;
   }
 
+  /**
+   * Turns remote access (zrok) on or off. On: saves a pasted token in config/.env (never logged or sent back), remembers
+   * "on" in local.json so it survives restarts, and starts the tunnel in the background. Off: stops it and remembers "off".
+   */
+  async _handleZrok(req, res, readJsonBody) {
+    const send = (status, payload) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    try {
+      const z = this.zrokManager;
+      if (!z) return send(409, { error: 'Remote access is not available in this copy of MailSocket. Restart the MailSocket app and try again.' });
+      const body = await readJsonBody();
+      const { updateLocalConfig } = require('../config/ConfigLoader');
+      const remember = (on) => updateLocalConfig((cfg) => { cfg.zrok = { ...(cfg.zrok || {}), enabled: on }; return cfg; }, { localPath: this.localConfigPath });
+
+      // zrok's own commands take seconds and block while they run: answer first, then do the work just after
+      const later = (fn) => setImmediate(() => {
+        Promise.resolve().then(fn)
+          .catch((err) => { z.lastError = String((err && err.message) || err).split(z.token || '\u0000').join('***'); })
+          .finally(() => this.broadcastDashboardEvent('ZROK_CHANGED', {}));
+      });
+
+      if (!body || body.enabled !== true) {
+        const wasRunning = Boolean(z.process || z.enabled);
+        z.enabled = false;
+        z.status = 'DISABLED';
+        z.lastError = null;
+        remember(false);
+        send(200, { ok: true, zrok: this._publicZrokStatus() });
+        if (wasRunning) later(async () => { await z.stop(); z.status = 'DISABLED'; });
+        else this.broadcastDashboardEvent('ZROK_CHANGED', {});
+        return;
+      }
+
+      const token = typeof body.token === 'string' ? body.token.trim() : '';
+      if (token && !/^[A-Za-z0-9_-]{6,100}$/.test(token)) return send(400, { error: 'That does not look like a zrok token. Copy it again from your zrok account.' });
+      const setup = await z.checkSetup();
+      if (!setup.installed) {
+        return send(400, { error: 'zrok is not installed on this computer. Download it from https://zrok.io (it is free), then click Turn on again. If it still says this, restart MailSocket.' });
+      }
+      // a saved token zrok already rejected is not tried again: ask for a new one
+      if (!token && !setup.signedIn && (!z.token || z.tokenRejected)) {
+        return send(400, { needsToken: true, error: z.tokenRejected
+          ? 'zrok did not accept the saved token. Paste your token again (copy it from your zrok account page).'
+          : 'Paste your zrok token first. You get it free at https://zrok.io (sign up, then copy the token from your account page).' });
+      }
+      if (token) {
+        require('../config/EnvBootstrap').setEnvValue('ZROK_TOKEN', token);
+        z.token = token;
+        z.tokenRejected = false;
+      }
+      z.enabled = true;
+      z.lastError = null;
+      z.status = 'STARTING';
+      remember(true);
+      // the tunnel takes a few seconds: the dashboard shows STARTING, then the address (ZROK_CHANGED / snapshot)
+      send(200, { ok: true, zrok: this._publicZrokStatus() });
+      later(() => z.start());
+      return;
+    } catch (err) {
+      return send(err.statusCode || 400, { error: err.message });
+    }
+  }
+
   /** zrok status for the dashboard and /health, without the share token (it lets anyone manage the share) */
   _publicZrokStatus() {
     if (!this.zrokManager) return { enabled: false, status: 'DISABLED', publicUrl: null };
@@ -2654,6 +2719,17 @@ class EventBroker {
     // POST /api/v1/mcp/call   run one MailSocket tool here, on this computer, as the agent the token belongs to
     if (url.pathname === '/api/v1/hello' || url.pathname === '/api/v1/mcp/call') {
       return this._handleRemoteV1(req, res, url, resolveHttpIdentity(), readJsonBody);
+    }
+
+    // ─── Remote access (zrok): turn it on or off from the dashboard. Owner, on this computer only ───
+    // POST /api/zrok { enabled: true|false, token?: "<zrok account token>" }
+    if (url.pathname === '/api/zrok' && req.method === 'POST') {
+      if (denyUnlessOwner()) return;
+      if (!this.isLocalBrowserRequest(req) || !req.headers.origin) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'This can only be done in MailSocket on this computer.' }));
+      }
+      return this._handleZrok(req, res, readJsonBody);
     }
 
     // ─── Team (this computer joins another computer's team): owner, on this computer only ───

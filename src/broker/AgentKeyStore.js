@@ -34,7 +34,9 @@ function canonicalAgent(agent) {
 
 /** 'Office laptop' -> 'Officelaptop'; null when it is not letters/numbers starting with a letter. */
 function slugFor(label) {
-  const raw = String(label || '').replace(/[^A-Za-z0-9]/g, '');
+  let raw = String(label || '').replace(/[^A-Za-z0-9]/g, '');
+  // names must start with a letter (so they never look like worker ids): "28" becomes "Pc28"
+  if (/^[0-9]/.test(raw)) raw = `Pc${raw}`;
   if (!SLUG_RE.test(raw)) return null;
   return raw[0].toUpperCase() + raw.slice(1).toLowerCase();
 }

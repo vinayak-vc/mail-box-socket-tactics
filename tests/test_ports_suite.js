@@ -306,6 +306,8 @@ function newBroker(extra = {}) {
     assert.strictEqual(zrokTargetFor({ broker: { httpPort: 8766 }, zrok: { target: 'http://10.0.0.5:8766' } }, 8801), 'http://10.0.0.5:8766', 'remote target untouched');
     assert.strictEqual(zrokTargetFor({ broker: { httpPort: 8766 }, zrok: { target: 'http://127.0.0.1:9999' } }, 8801), 'http://127.0.0.1:9999', 'custom port untouched');
     assert.strictEqual(zrokTargetFor({ broker: { httpPort: 8766 }, zrok: {} }, 8801), 'http://127.0.0.1:8801');
+    // port pinned elsewhere (MAILBOX_HTTP_PORT): the shipped default target still follows the broker
+    assert.strictEqual(zrokTargetFor({ broker: { httpPort: 18766 }, zrok: { target: 'http://127.0.0.1:8766' } }, 18766), 'http://127.0.0.1:18766');
   });
 
   await test('BrokerProcess takes the real ports from the ready message (plain node child)', async () => {

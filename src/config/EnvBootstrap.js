@@ -82,4 +82,24 @@ function ensureHome(opts = {}) {
   return ensureEnv(opts);
 }
 
-module.exports = { ensureEnv, ensureHome, ensureAgentTokens, PLACEHOLDERS, AGENT_TOKEN_KEYS };
+/**
+ * Sets one KEY=value line in config/.env (replaces the line or adds it), atomically and readable by this user only.
+ * The value is never logged. Used by the dashboard to save the remote-access (zrok) token.
+ */
+function setEnvValue(key, value, { envPath = Paths.envPath() } = {}) {
+  if (!/^[A-Z][A-Z0-9_]*$/.test(key)) throw new Error('Invalid setting name');
+  const clean = String(value == null ? '' : value);
+  if (/[\r\n]/.test(clean)) throw new Error('Invalid setting value');
+  let text = '';
+  try { text = fs.readFileSync(envPath, 'utf8'); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+  const line = `${key}=${clean}`;
+  const re = new RegExp(`^${key}=.*$`, 'm');
+  text = re.test(text) ? text.replace(re, () => line) : `${text}${text && !text.endsWith('\n') ? '\n' : ''}${line}\n`;
+  fs.mkdirSync(path.dirname(envPath), { recursive: true });
+  const tmp = `${envPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, text, { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, envPath);
+  process.env[key] = clean;
+}
+
+module.exports = { ensureEnv, ensureHome, ensureAgentTokens, setEnvValue, PLACEHOLDERS, AGENT_TOKEN_KEYS };

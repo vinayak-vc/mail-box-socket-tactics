@@ -265,6 +265,8 @@ export interface SystemSnapshot {
     target?: string;
     tokenConfigured?: boolean;
     tokenMasked?: string | null;
+    /** true when this computer's zrok is already signed in (no token needed to turn it on) */
+    signedIn?: boolean;
     lastError?: string | null;
   };
   services: {

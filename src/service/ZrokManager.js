@@ -6,7 +6,7 @@
  * to ensure persistent URLs across server restarts with zero ghost shares.
  */
 
-const { spawn, execSync, execFileSync } = require('child_process');
+const { spawn, execSync, execFileSync, execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
@@ -63,10 +63,12 @@ class ZrokManager {
       }
     }
 
-    try {
-      const whereResult = execSync('where.exe zrok2', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim();
-      if (whereResult) return whereResult.split('\n')[0].trim();
-    } catch (_) {}
+    for (const name of ['zrok2', 'zrok']) {
+      try {
+        const whereResult = execFileSync('where.exe', [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, windowsHide: true }).trim();
+        if (whereResult) return whereResult.split('\n')[0].trim();
+      } catch (_) {}
+    }
 
     return 'zrok2';
   }
@@ -93,15 +95,19 @@ class ZrokManager {
     if (this.token) {
       try {
         this.logger.log('[ZrokManager] Enabling zrok environment with configured token...');
-        execSync(`"${this.binPath}" enable "${this.token}"`, {
+        // no shell, and the token never goes into a message: a failed command's text would contain it
+        execFileSync(this.binPath, ['enable', this.token], {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: 15000
+          timeout: 15000,
+          windowsHide: true
         });
         return true;
       } catch (err) {
-        this.lastError = `zrok enable failed: ${err.message}`;
-        this.logger.error(`[ZrokManager] ${this.lastError}`);
+        const detail = String((err && err.stderr) || '').split(this.token).join('***').split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
+        this.lastError = `zrok did not accept the token. Check it on your zrok account page and paste it again.${detail ? ` (${detail.slice(0, 160)})` : ''}`;
+        this.logger.error(`[ZrokManager] zrok enable failed (${err && (err.code || err.status)})`);
+        this.tokenRejected = true;
         return false;
       }
     }
@@ -339,7 +345,8 @@ class ZrokManager {
         }
         const wasCurrent = this.process === child;
         this.process = null;
-        this.status = 'DISCONNECTED';
+        // turned off on purpose: stay "DISABLED" (the exit arrives after the owner's Turn off)
+        this.status = this.enabled ? 'DISCONNECTED' : 'DISABLED';
         this.publicUrl = null;
         this.shareToken = null;
         if (wasCurrent) this._scheduleRestart();
@@ -424,6 +431,25 @@ class ZrokManager {
   }
 
   /**
+   * Is zrok installed here, and is this computer already signed in to zrok? (async, no shell, 8 s limit)
+   * Signed in means remote access can be turned on without pasting a token.
+   */
+  checkSetup() {
+    return new Promise((resolve) => {
+      execFile(this.binPath, ['status'], { timeout: 8000, windowsHide: true, encoding: 'utf8' }, (err, stdout) => {
+        if (err && (err.code === 'ENOENT' || err.code === 'EACCES')) {
+          // maybe installed since MailSocket started: look again (next Turn on uses it)
+          try { this.binPath = this._findZrokBin(); } catch (_) { /* keep the old name */ }
+          return resolve({ installed: false, signedIn: false });
+        }
+        const out = String(stdout || '');
+        this.signedIn = /Account Token/.test(out) && /<<SET>>/.test(out);
+        resolve({ installed: true, signedIn: this.signedIn });
+      });
+    });
+  }
+
+  /**
    * Returns current status object
    */
   getStatus() {
@@ -436,6 +462,7 @@ class ZrokManager {
       target: this.target,
       tokenConfigured: !!this.token,
       tokenMasked: this.token ? `${this.token.slice(0, 4)}...${this.token.slice(-3)}` : null,
+      signedIn: this.signedIn === true, // this computer's zrok is signed in (no token needed to turn it on)
       lastError: this.lastError
     };
   }
