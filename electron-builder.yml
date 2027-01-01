@@ -55,4 +55,14 @@ mac:
 dmg:
   sign: false
 
+linux:
+  target:
+    - target: AppImage
+      arch: [x64]
+  icon: build/icon.png
+  category: Development
+  executableName: mailsocket
+  synopsis: Coordinate AI coding helpers through one shared mailbox and board
+  artifactName: "MailSocket-${version}-linux-x64.${ext}"
+
 afterPack: build/afterPack.js

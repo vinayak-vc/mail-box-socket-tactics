@@ -17,13 +17,13 @@ if (!/^\d+(\.\d+){1,3}$/.test(version)) { console.error(`package.json version '$
 if (i >= 0 && process.argv[i + 1] !== `v${version}`) {
   console.error(`tag ${process.argv[i + 1]} does not match package.json version ${version}`); process.exit(1);
 }
-const files = fs.existsSync(outDir) ? fs.readdirSync(outDir).filter(f => /\.(exe|dmg)$/i.test(f)) : [];
+const files = fs.existsSync(outDir) ? fs.readdirSync(outDir).filter(f => /\.(exe|dmg|AppImage)$/i.test(f)) : [];
 if (files.length === 0) { console.error('no installers in dist-app/'); process.exit(1); }
 const info = { version, builtUtc: new Date().toISOString(), files: [] };
 for (const f of files) {
   if (!f.includes(version)) { console.error(`${f} does not carry version ${version}`); process.exit(1); }
   const buf = fs.readFileSync(path.join(outDir, f));
-  const platform = /\.exe$/i.test(f) ? 'windows' : (/arm64/.test(f) ? 'macos-arm64' : 'macos-x64');
+  const platform = /\.exe$/i.test(f) ? 'windows' : /\.AppImage$/i.test(f) ? 'linux-x64' : (/arm64/.test(f) ? 'macos-arm64' : 'macos-x64');
   info.files.push({ file: f, platform, sizeBytes: buf.length, sha256: crypto.createHash('sha256').update(buf).digest('hex') });
 }
 fs.writeFileSync(path.join(outDir, 'build-info.json'), JSON.stringify(info, null, 2));

@@ -1,5 +1,7 @@
-# Builds the MailSocket installers (BT-25). Artifacts only: NO publishing, NO R2 credentials, NO signing key here.
-# The owner downloads the artifacts and runs `npm run release` (BT-29) on their own machine.
+# Builds the MailSocket installers (BT-25) for Windows, macOS (Apple Silicon and Intel) and Linux (AppImage).
+# On a version tag the finished installers are also attached to the GitHub release (the "attach" job).
+# NO R2 credentials and NO update-signing key here: the in-app update feed is still published by the owner
+# with `npm run release` (BT-29) on their own machine.
 name: Build installers
 
 on:
@@ -101,3 +103,64 @@ jobs:
             dist-app/*.dmg
             dist-app/build-info.json
           if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm ci --prefix client
+      - run: npm run build:ui
+      - name: Unit tests that need no display
+        run: npm run test:writer && npm run test:home && npm run test:shell && npm run test:updater
+      - run: npm run dist:linux
+      - name: Artifact info
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then node scripts/artifact-info.js --expect-tag "${GITHUB_REF_NAME}";
+          elif [ "${{ inputs.dry_run }}" = "true" ]; then node scripts/artifact-info.js;
+          else node scripts/artifact-info.js --expect-tag "v$(node -p "require('./package.json').version")"; fi
+      - name: Smoke-test the app from the AppImage (extracted, so no FUSE is needed; a virtual display for Electron)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb > /dev/null
+          APPIMAGE=$(ls dist-app/*-linux-x64.AppImage | head -n 1)
+          chmod +x "$APPIMAGE"
+          cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/$APPIMAGE" --appimage-extract > /dev/null
+          BIN="$RUNNER_TEMP/squashfs-root/mailsocket"   # executableName in electron-builder.yml
+          test -x "$BIN"
+          export MAILSOCKET_HOME="$RUNNER_TEMP/ms-home" MAILBOX_HTTP_PORT=18766 MAILBOX_WS_PORT=18765
+          xvfb-run -a "$BIN" --no-sandbox --smoke-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-linux-x64
+          path: |
+            dist-app/*.AppImage
+            dist-app/build-info.json
+          if-no-files-found: error
+
+  # Only for a version tag: put every installer on the GitHub release (created here if it does not exist yet)
+  attach:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: installers
+          pattern: installer-*
+      - name: Attach the installers to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          FILES=$(find installers -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.AppImage' \))
+          test -n "$FILES"
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "MailSocket ${TAG#v}" --notes "Installers for MailSocket ${TAG#v}."
+          fi
+          gh release upload "$TAG" $FILES --repo "$GITHUB_REPOSITORY" --clobber
