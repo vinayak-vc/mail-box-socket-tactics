@@ -71,6 +71,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
     }
   };
 
+  // ── Code folder for the selected project (owner only) ──
+  // GET /api/projects does not send local paths, so the box starts empty unless the owner just saved one.
+  const [codeDir, setCodeDir] = useState('');
+  const [codeDirBusy, setCodeDirBusy] = useState(false);
+  const [codeDirNote, setCodeDirNote] = useState<string | null>(null);
+  const [codeDirError, setCodeDirError] = useState<string | null>(null);
+  const [notOwner, setNotOwner] = useState(false);
+  React.useEffect(() => {
+    // Only the owner can set the folder: the computer-keys list answers 403 for anyone else, so hide the box then
+    client.listAgentKeys().catch((err: any) => { if (err?.status === 403) setNotOwner(true); });
+  }, []);
+
+  // clear=true removes the folder (asked first); Save never sends an empty folder, so it cannot clear one by accident
+  const saveCodeDir = async (projectId: string, clear = false) => {
+    if (clear && !window.confirm('Stop showing branches and pull requests for this project? The code folder itself is not changed.')) return;
+    setCodeDirBusy(true);
+    setCodeDirError(null);
+    setCodeDirNote(null);
+    try {
+      const saved = await client.setProjectWorkingDir(projectId, clear ? '' : codeDir.trim());
+      setCodeDir(saved?.workingDir || '');
+      setCodeDirNote(!saved?.workingDir ? 'Code folder cleared.'
+        : snapshot?.git === null ? "Saved. Code checks are turned off in MailSocket's settings, so branches are not shown."
+        : 'Saved. Branches show up after the next check (within a few minutes).');
+      onRefresh && onRefresh();
+    } catch (err: any) {
+      setCodeDirError(err?.message || 'Could not save the code folder.');
+    } finally {
+      setCodeDirBusy(false);
+    }
+  };
+
   // Hooks above must run on every render (snapshot is null right after a project switch): guard only here
   if (!snapshot) return null;
 
@@ -104,6 +136,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
             onNewProject={() => onNewProject && onNewProject()}
             onChanged={() => onRefresh && onRefresh()}
           />
+          {!notOwner && snapshot.project?.id && !(snapshot.projects || []).find(p => p.id === snapshot.project?.id)?.placeholder && (
+            <div style={{ marginTop: '14px', display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '13px' }}>
+              <label htmlFor="code-folder" className="form-label" style={{ margin: 0 }}>
+                Code folder (optional) for {snapshot.project.name}
+              </label>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                <input
+                  id="code-folder"
+                  type="text"
+                  className="form-input"
+                  value={codeDir}
+                  onChange={(e) => setCodeDir(e.target.value)}
+                  placeholder="Folder with the project's code (a Git project)"
+                  style={{ flex: '1 1 260px', minWidth: 0 }}
+                />
+                <button className="btn btn-primary btn-sm" onClick={() => saveCodeDir(snapshot.project!.id)} disabled={codeDirBusy || !codeDir.trim()}>
+                  {codeDirBusy ? 'Saving...' : 'Save'}
+                </button>
+                {snapshot.git && snapshot.git.reason !== "Set this project's code folder to see branches and pull requests." && (
+                  <button className="btn btn-secondary btn-sm" onClick={() => saveCodeDir(snapshot.project!.id, true)} disabled={codeDirBusy}>
+                    Clear
+                  </button>
+                )}
+              </div>
+              {codeDirError && <span role="alert" style={{ fontSize: '12px', color: 'var(--color-error)' }}>{codeDirError}</span>}
+              {codeDirNote && <span style={{ fontSize: '12px', color: 'var(--color-success)' }}>{codeDirNote}</span>}
+              {snapshot.git && (
+                <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                  {snapshot.git.ok ? `Git project found, main branch: ${snapshot.git.base}.` : snapshot.git.reason}
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Connect agents */}

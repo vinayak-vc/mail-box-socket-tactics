@@ -15,6 +15,10 @@
 const fs = require('fs');
 const path = require('path');
 const { withFileLockSync, writeJsonAtomicSync } = require('./FileLock');
+const { parseCardId, normalizeBranchInput, normalizePrUrl, normalizeEvidenceUrl, EVIDENCE_KINDS } = require('./GitLinks');
+
+// A card holds at most this many pieces of evidence, so board.json stays small
+const MAX_EVIDENCE = 20;
 
 const DEFAULT_COLUMNS = ['backlog', 'todo', 'in-progress', 'review', 'done'];
 
@@ -325,6 +329,91 @@ class BoardDomainService {
     this._log('INFO', 'BOARD_TASK_COMMENT', `Comment on ${task.id} by ${author}`);
 
     return comment;
+  }
+
+  // ─── Code links and evidence (Phase 4) ──────────────────────────
+  // These only store what people set. Nothing here runs git; the broker's git checker reads these fields.
+
+  /**
+   * Link (or unlink with '') a Git branch to a card.
+   * @returns {{task: Object, hint: string|null}} hint is a naming tip when the branch name does not contain the card id
+   */
+  linkBranch(taskId, branch, linkedBy = 'System') {
+    const name = normalizeBranchInput(branch); // throws a plain message for an unsafe name
+    const { task, changed } = this._mutate((data) => {
+      const target = data.tasks.find(t => t.id === taskId);
+      if (!target) throw new Error(`Task '${taskId}' not found`);
+      if ((target.branch || null) === name) return { task: target, changed: false }; // same value: nothing to record
+      target.branch = name;
+      target.updatedAt = new Date().toISOString();
+      target.history = Array.isArray(target.history) ? target.history : [];
+      target.history.push({ action: 'linked', by: linkedBy, at: target.updatedAt, detail: name ? `Branch: ${name}` : 'Branch unlinked' });
+      return { task: target, changed: true };
+    });
+
+    if (changed) {
+      this._broadcast('BOARD_TASK_UPDATED', { task });
+      this._log('INFO', 'BOARD_TASK_UPDATED', `Board task ${task.id}: branch ${name ? 'linked' : 'unlinked'} by ${linkedBy}`);
+    }
+    const hint = name && parseCardId(name) !== taskId
+      ? 'Tip: name branches like claude/BT-12-short-name so they are found automatically.'
+      : null;
+    return { task, hint };
+  }
+
+  /**
+   * Link (or unlink with '') the pull request of a card.
+   * @param {string[]} [prHosts] allowed PR hosts (config.git.prHosts); defaults to github.com
+   * @returns {Object} the task
+   */
+  linkPr(taskId, prUrl, linkedBy = 'System', prHosts) {
+    const url = normalizePrUrl(prUrl, Array.isArray(prHosts) ? prHosts : undefined); // throws a plain message for a bad link
+    const { task, changed } = this._mutate((data) => {
+      const target = data.tasks.find(t => t.id === taskId);
+      if (!target) throw new Error(`Task '${taskId}' not found`);
+      if ((target.prUrl || null) === url) return { task: target, changed: false };
+      target.prUrl = url;
+      target.updatedAt = new Date().toISOString();
+      target.history = Array.isArray(target.history) ? target.history : [];
+      target.history.push({ action: 'linked', by: linkedBy, at: target.updatedAt, detail: url ? `Pull request: ${url}` : 'Pull request unlinked' });
+      return { task: target, changed: true };
+    });
+
+    if (changed) {
+      this._broadcast('BOARD_TASK_UPDATED', { task });
+      this._log('INFO', 'BOARD_TASK_UPDATED', `Board task ${task.id}: pull request ${url ? 'linked' : 'unlinked'} by ${linkedBy}`);
+    }
+    return task;
+  }
+
+  /**
+   * Add a piece of evidence (how it was tested, a commit, a link...) to a card.
+   * @param {{kind: string, text: string, url?: string}} evidence
+   * @returns {Object} the task
+   */
+  addEvidence(taskId, { kind, text, url } = {}, addedBy = 'System') {
+    if (!EVIDENCE_KINDS.includes(kind)) throw new Error(`Evidence kind must be one of: ${EVIDENCE_KINDS.join(', ')}.`);
+    const cleanText = typeof text === 'string' ? text.trim() : '';
+    if (cleanText.length < 1 || cleanText.length > 500) throw new Error('Evidence text must be 1 to 500 characters.');
+    const cleanUrl = normalizeEvidenceUrl(url); // throws a plain message for a bad link
+
+    const { task } = this._mutate((data) => {
+      const target = data.tasks.find(t => t.id === taskId);
+      if (!target) throw new Error(`Task '${taskId}' not found`);
+      target.evidence = Array.isArray(target.evidence) ? target.evidence : [];
+      if (target.evidence.length >= MAX_EVIDENCE) throw new Error('This card already has 20 pieces of evidence.');
+      const at = new Date().toISOString();
+      target.evidence.push({ kind, text: cleanText, ...(cleanUrl ? { url: cleanUrl } : {}), by: addedBy, at });
+      target.updatedAt = at;
+      target.history = Array.isArray(target.history) ? target.history : [];
+      target.history.push({ action: 'evidence', by: addedBy, at, detail: `${kind}: ${cleanText.slice(0, 120)}` });
+      return { task: target };
+    });
+
+    this._broadcast('BOARD_TASK_UPDATED', { task });
+    // Only the kind is logged: evidence text is free text
+    this._log('INFO', 'BOARD_TASK_UPDATED', `Board task ${task.id}: ${kind} evidence added by ${addedBy}`);
+    return task;
   }
 
   /**

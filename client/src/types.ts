@@ -283,6 +283,8 @@ export interface SystemSnapshot {
   usage?: UsageSummary | null;
   board?: BoardData | null;
   needsYouCount?: number;
+  /** Branches and pull requests for this project's cards (Phase 4) */
+  git?: GitSignals | null;
 }
 
 // ─── Kanban Board Types ───────────────────────────────────────────
@@ -317,6 +319,57 @@ export interface BoardTask {
   updatedAt: string;
   comments: BoardComment[];
   history: BoardHistoryEntry[];
+  /** Git branch linked to this card (null = unlinked). Older cards do not have it. */
+  branch?: string | null;
+  /** Linked pull request, e.g. https://github.com/owner/repo/pull/42 */
+  prUrl?: string | null;
+  /** Proof the work is done (how it was tested, a commit, a link) */
+  evidence?: BoardEvidence[];
+}
+
+export type BoardEvidenceKind = 'test' | 'pr' | 'commit' | 'note' | 'link';
+
+export interface BoardEvidence {
+  kind: BoardEvidenceKind;
+  text: string;
+  url?: string;
+  by: string;
+  at: string;
+}
+
+/** Pull request facts read by the broker with the GitHub app 'gh' (kept in memory only) */
+export interface GitPrInfo {
+  url: string;
+  number: number;
+  state: 'open' | 'merged' | 'closed';
+  isDraft: boolean;
+  reviewDecision?: string | null;
+}
+
+/** What the broker found in the project's code folder for one card */
+export interface GitCardSignal {
+  branch: string | null;
+  /** 'linked' = set by an agent or the owner, 'found' = found by the card id in the branch name */
+  source: 'linked' | 'found';
+  exists: boolean;
+  merged: boolean;
+  /** merged into main AND it had commits of its own (a branch just cut from main is "merged" but has no work) */
+  mergedWork?: boolean;
+  /** Unix seconds or an ISO date, whichever the broker sends */
+  lastCommitAt: number | string | null;
+  pr: GitPrInfo | null;
+}
+
+/** snapshot.git: the broker's last check of the code folder (null when git checks are off) */
+export interface GitSignals {
+  at: number | string | null;
+  ok: boolean;
+  /** Plain sentence explaining why branches are not shown (when ok is false) */
+  reason: string | null;
+  /** Main branch name, e.g. origin/main */
+  base: string | null;
+  gh: 'ok' | 'missing' | 'unavailable' | 'off' | 'unknown';
+  cards: Record<string, GitCardSignal>;
 }
 
 export interface BoardData {

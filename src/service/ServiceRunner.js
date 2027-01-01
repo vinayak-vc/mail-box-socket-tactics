@@ -346,6 +346,7 @@ async function main() {
       stalledEmailOwner: config.broker.stalledEmailOwner,
       projectList: config.projectList,
       defaultProject: config.defaultProject,
+      git: config.git, // code progress on cards (Phase 4): read-only git/gh checks in the background
       zrokManager
     });
 

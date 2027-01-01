@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { client } from '../api';
+import { client, getProject } from '../api';
 
 export interface NeedsYouItem {
-  kind: 'owner_message' | 'decision_needed' | 'blocked_message' | 'blocked_card' | 'stalled_message' | 'loop_suspected' | 'mailbox_edited' | 'app_unanswered';
+  kind: 'owner_message' | 'decision_needed' | 'blocked_message' | 'blocked_card' | 'stalled_message' | 'loop_suspected' | 'mailbox_edited' | 'app_unanswered'
+    | 'done_no_evidence' | 'pr_waiting_merge' | 'pr_merged_not_done';
   audience?: 'owner' | 'between_agents';
   id: string;
   sender: string;
@@ -17,18 +18,31 @@ export interface NeedsYouItem {
   ids?: string[];
   app?: string;
   count?: number;
+  // card items about code progress (done_no_evidence, pr_waiting_merge, pr_merged_not_done)
+  title?: string;
+  cardId?: string;
+  prUrl?: string;
 }
 
 const ACTION_KINDS = new Set(['loop_suspected', 'mailbox_edited', 'app_unanswered']);
+// Items about a board card's code (branch, pull request, evidence): shown in their own group, with no reply box
+const CODE_KINDS = new Set(['done_no_evidence', 'pr_waiting_merge', 'pr_merged_not_done']);
+const CODE_TITLES: Record<string, string> = {
+  done_no_evidence: 'Card done without evidence',
+  pr_waiting_merge: 'Pull request waiting for your merge',
+  pr_merged_not_done: 'Pull request merged, card not done yet',
+};
 
 interface NeedsYouViewProps {
   projectId: string;
   /** Changes whenever the broker's Needs You count changes: reloads the open list (it used to go stale until a manual refresh) */
   refreshKey?: number;
   onRefresh?: () => void;
+  /** Opens the card on the board (App switches to the Board tab) */
+  onOpenCard?: (cardId: string) => void;
 }
 
-export const NeedsYouView: React.FC<NeedsYouViewProps> = ({ projectId, refreshKey, onRefresh }) => {
+export const NeedsYouView: React.FC<NeedsYouViewProps> = ({ projectId, refreshKey, onRefresh, onOpenCard }) => {
   const [items, setItems] = useState<NeedsYouItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [replyText, setReplyText] = useState<Record<string, string>>({});
@@ -59,6 +73,12 @@ export const NeedsYouView: React.FC<NeedsYouViewProps> = ({ projectId, refreshKe
     load(true);
   }, [refreshKey]);
 
+  // New branch / pull request facts can change which card items show without changing the count: reload quietly then too
+  useEffect(() => {
+    const off = client.subscribe((eventType) => { if (eventType === 'GIT_SIGNALS_UPDATED') load(true); });
+    return () => { off(); };
+  }, []);
+
   const [acting, setActing] = useState<Record<string, boolean>>({});
   const actionKey = (item: NeedsYouItem) => `${item.kind}-${item.app || item.ids?.join(',') || `${item.agentA}-${item.agentB}`}`;
   const handleAction = async (item: NeedsYouItem) => {
@@ -68,6 +88,25 @@ export const NeedsYouView: React.FC<NeedsYouViewProps> = ({ projectId, refreshKe
       if (item.kind === 'loop_suspected') await client.resumeLoop(item.agentA || '', item.agentB || '');
       if (item.kind === 'mailbox_edited') await client.acceptIntegrity();
       await load();
+      if (onRefresh) onRefresh();
+    } catch (err: any) {
+      setError(err.message || 'Action failed');
+    } finally {
+      setActing(a => ({ ...a, [key]: false }));
+    }
+  };
+
+  // Owner buttons on card items: "Move to Done" (merged pull request) and "Not needed" (done card without evidence)
+  const codeKey = (item: NeedsYouItem) => `${item.kind}-${item.cardId || item.id}`;
+  const handleCodeAction = async (item: NeedsYouItem, action: 'done' | 'not_needed') => {
+    if (!item.cardId) return;
+    const key = codeKey(item);
+    const project = getProject(); // captured before the await so a project switch cannot redirect the change
+    setActing(a => ({ ...a, [key]: true }));
+    try {
+      if (action === 'done') await client.moveBoardTask(item.cardId, 'done', 'Owner', project);
+      else await client.addBoardEvidence(item.cardId, { kind: 'note', text: 'Owner: no evidence needed' }, project);
+      await load(true);
       if (onRefresh) onRefresh();
     } catch (err: any) {
       setError(err.message || 'Action failed');
@@ -140,12 +179,41 @@ export const NeedsYouView: React.FC<NeedsYouViewProps> = ({ projectId, refreshKe
             )}
           </div>
         ))}
-        {items.filter((i) => !ACTION_KINDS.has(i.kind)).map((item) => (
+        {items.filter((i) => CODE_KINDS.has(i.kind)).map((item) => (
+          <div key={codeKey(item)} className="card" data-testid={`needs-you-${item.kind}`} style={{ padding: '12px' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', justifyContent: 'space-between', marginBottom: '6px' }}>
+              <strong>{item.title || CODE_TITLES[item.kind]}</strong>
+              <span style={{ fontSize: '0.8rem', opacity: 0.8 }}>{item.cardId}</span>
+            </div>
+            <p style={{ margin: '0 0 6px 0', wordBreak: 'break-word' }}>{item.preview}</p>
+            <div style={{ fontSize: '0.85rem', opacity: 0.8, marginBottom: '10px' }}>From: {item.sender}</div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+              {item.cardId && onOpenCard && (
+                <button className="btn btn-secondary" onClick={() => onOpenCard(item.cardId!)}>Open card</button>
+              )}
+              {/* The broker only stores https GitHub links; checked again here so no other link type is ever rendered */}
+              {item.prUrl && /^https:\/\//i.test(item.prUrl) && (
+                <a className="btn btn-secondary" href={item.prUrl} target="_blank" rel="noopener noreferrer">Open pull request</a>
+              )}
+              {item.kind === 'pr_merged_not_done' && (
+                <button className="btn btn-primary" onClick={() => handleCodeAction(item, 'done')} disabled={acting[codeKey(item)]}>
+                  {acting[codeKey(item)] ? 'Working...' : 'Move to Done'}
+                </button>
+              )}
+              {item.kind === 'done_no_evidence' && (
+                <button className="btn btn-secondary" onClick={() => handleCodeAction(item, 'not_needed')} disabled={acting[codeKey(item)]}>
+                  {acting[codeKey(item)] ? 'Working...' : 'Not needed'}
+                </button>
+              )}
+            </div>
+          </div>
+        ))}
+        {items.filter((i) => !ACTION_KINDS.has(i.kind) && !CODE_KINDS.has(i.kind)).map((item) => (
           <div key={`${item.kind}-${item.id}`} className="card" style={{ padding: '12px' }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', justifyContent: 'space-between', marginBottom: '6px' }}>
               <strong>{item.id}</strong>
               <span style={{ fontSize: '0.8rem', opacity: 0.8 }}>
-                {item.kind.replace('_', ' ')}
+                {item.kind.replace(/_/g, ' ')}
                 {item.audience ? ` · ${item.audience === 'owner' ? 'to Owner' : 'between agents'}` : ''}
               </span>
             </div>

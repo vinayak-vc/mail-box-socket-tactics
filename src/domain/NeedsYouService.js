@@ -1,4 +1,8 @@
 const { isRecipientMatch, normalizeAgentId, isReplyTo, extractReferences } = require('../protocol/MessageProtocol');
+const { hasEvidence } = require('./GitLinks');
+
+// A card moved to done longer ago than this no longer asks for evidence
+const DONE_EVIDENCE_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
 
 function stripMarkdown(text) {
   return String(text || '')
@@ -42,7 +46,40 @@ function hasReply(msg, allMessages) {
   return false;
 }
 
-function getNeedsYouItems({ messages = [], boardTasks = [], stalledMessages = [] } = {}) {
+/** When the card last moved (the last 'moved' history entry), as epoch ms, or null. For a done card this is the move into done. */
+function lastMovedAt(card) {
+  const history = Array.isArray(card.history) ? card.history : [];
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i] && history[i].action === 'moved') {
+      const t = Date.parse(history[i].at);
+      return Number.isFinite(t) ? t : null;
+    }
+  }
+  return null;
+}
+
+/** Shared fields of the card-based items (Phase 4 kinds). prUrl is added only when the card has one. */
+function cardItem(card, kind, title, preview, timestamp) {
+  return {
+    kind,
+    id: card.id,
+    cardId: card.id,
+    title,
+    sender: card.assignee || card.createdBy || 'Board',
+    timestamp: timestamp || card.updatedAt || card.createdAt || null,
+    preview,
+    replyTo: card.assignee || 'All',
+    ...(card.prUrl ? { prUrl: card.prUrl } : {})
+  };
+}
+
+/**
+ * Lists what needs the owner's attention. Synchronous and never runs git.
+ * @param {object} input
+ * @param {object|null} [input.gitSignals] the project's GitSignalService cache (getCached()); null = no git info
+ * @param {number} [input.now] current time in ms (injectable for tests)
+ */
+function getNeedsYouItems({ messages = [], boardTasks = [], stalledMessages = [], gitSignals = null, now = Date.now() } = {}) {
   const items = [];
   const seenMsgIds = new Set();
 
@@ -67,18 +104,60 @@ function getNeedsYouItems({ messages = [], boardTasks = [], stalledMessages = []
     }
   }
 
+  // Git facts are used only when the checker ran fine; otherwise only done_no_evidence can show
+  const gitCards = gitSignals && gitSignals.ok && gitSignals.cards ? gitSignals.cards : null;
+
   for (const card of boardTasks) {
+    if (!card) continue;
     const labels = Array.isArray(card.labels) ? card.labels.map(l => String(l).toLowerCase()) : [];
-    if (card.column === 'done' || labels.includes('archive')) continue; // finished or put away: nothing for the owner to do
+    if (labels.includes('archive')) continue; // put away: nothing for the owner to do
+    const title = String(card.title || '').trim();
+
+    // Done without evidence: checked before the done skip below. Only recent moves into done count.
+    if (card.column === 'done') {
+      const movedAt = lastMovedAt(card);
+      // a merged pull request the checker found for this card counts as evidence too
+      const mergedPr = !!(gitCards && gitCards[card.id] && gitCards[card.id].pr && gitCards[card.id].pr.state === 'merged');
+      if (movedAt !== null && now - movedAt <= DONE_EVIDENCE_WINDOW_MS && !hasEvidence(card) && !mergedPr) {
+        items.push(cardItem(card, 'done_no_evidence', 'Card done without evidence',
+          `${card.id} "${title}" is done, but nobody added how it was tested or a pull request link.`,
+          new Date(movedAt).toISOString()));
+      }
+      continue; // finished: nothing else for the owner to do
+    }
+
     if (card.column === 'blocked' || labels.includes('blocked')) {
       items.push({
         kind: 'blocked_card',
         id: card.id,
+        cardId: card.id,
         sender: card.assignee || card.createdBy || 'Board',
         timestamp: card.updatedAt || card.createdAt || null,
         preview: stripMarkdown(card.title || card.description || '').slice(0, 140),
         replyTo: card.assignee || 'All'
       });
+      continue; // the owner already sees this card; no second item for it
+    }
+
+    if (!gitCards) continue;
+    const sig = gitCards[card.id] || null;
+    const pr = sig && sig.pr ? sig.pr : null;
+    // "mergedWork": merged into main AND it had commits of its own. A branch just cut from main is "merged" to git,
+    // but nothing was done on it (the checker tells the two apart by looking at main's own commits).
+    const branchMerged = !!(sig && sig.exists && sig.mergedWork);
+
+    // Merged but the card is not done: suggest the move (the owner decides)
+    if ((pr && pr.state === 'merged') || (card.column === 'review' && branchMerged)) {
+      items.push(cardItem(card, 'pr_merged_not_done', 'Pull request merged, card not done yet',
+        `${card.id} "${title}": the code is merged. Move the card to Done?`));
+      continue;
+    }
+
+    // In review with a PR that is ready (or a linked PR whose branch is not merged yet)
+    if (card.column === 'review' &&
+        ((pr && pr.state === 'open' && !pr.isDraft) || (!pr && card.prUrl && !(sig && sig.merged)))) {
+      items.push(cardItem(card, 'pr_waiting_merge', 'Pull request waiting for your merge',
+        `${card.id} "${title}": the pull request is ready for you to review and merge.`));
     }
   }
 

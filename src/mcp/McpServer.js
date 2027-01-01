@@ -20,6 +20,8 @@ const AgentRegistry = require('../broker/AgentRegistry');
 const ActivityLogger = require('../broker/ActivityLogger');
 const { normalizeAgentId, EVENT_TYPES, extractReferences, isRecipientMatch, agentTypeOf, isInstanceId } = require('../protocol/MessageProtocol');
 const MailboxDomainService = require('../domain/MailboxDomainService');
+// card evidence rules shared with Needs You (small pure module, no git)
+const { hasEvidence } = require('../domain/GitLinks');
 const { normalizeProjects, readConfigFile, findProjectByMailboxPath, LEGACY_PROJECT_ID } = require('../config/ProjectConfig');
 const { loadMergedConfig } = require('../config/ConfigLoader');
 const Ports = require('../config/Ports');
@@ -29,7 +31,8 @@ const ALL_PROJECTS = new Set(['*', 'all']);
 /** Tools that change project data: they never fall back silently to the default project when several projects exist */
 const WRITE_TOOLS = new Set([
   'claim_message', 'acknowledge_message', 'send_message', 'update_task_status', 'complete_task', 'fail_task',
-  'send_owner_email', 'create_board_task', 'move_board_task', 'add_board_comment', 'update_board_task'
+  'send_owner_email', 'create_board_task', 'move_board_task', 'add_board_comment', 'update_board_task',
+  'link_branch', 'link_pr', 'add_evidence'
 ]);
 
 /** Shared JSON schema for the optional `project` tool argument */
@@ -934,6 +937,47 @@ class McpServer {
           },
           required: ['taskId']
         }
+      },
+      {
+        name: 'link_branch',
+        description: 'Links your Git branch to a board card so the owner can see the code\'s progress. Name branches <your-agent>/<card-id>-short-name, for example claude/BT-12-login-page. Pass an empty branch to unlink.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            project: PROJECT_PROP,
+            taskId: { type: 'string', description: 'Board task ID (e.g. BT-12)' },
+            branch: { type: 'string', description: 'Branch name, e.g. claude/BT-12-login-page ("" to unlink)' }
+          },
+          required: ['taskId', 'branch']
+        }
+      },
+      {
+        name: 'link_pr',
+        description: 'Links the pull request for a card (https://github.com/owner/repo/pull/N). Start the PR title with the card id, e.g. [BT-12] Add login page. Then add evidence and move the card to review. The owner merges; MailSocket then suggests moving the card to done.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            project: PROJECT_PROP,
+            taskId: { type: 'string', description: 'Board task ID (e.g. BT-12)' },
+            prUrl: { type: 'string', description: 'Pull request link ("" to unlink)' }
+          },
+          required: ['taskId', 'prUrl']
+        }
+      },
+      {
+        name: 'add_evidence',
+        description: 'Adds proof that the work on a card is done: how it was tested, a test run, a commit, or a link. Add at least one before moving a card to review or done.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            project: PROJECT_PROP,
+            taskId: { type: 'string', description: 'Board task ID (e.g. BT-12)' },
+            kind: { type: 'string', enum: ['test', 'pr', 'commit', 'note', 'link'], description: 'What this evidence is' },
+            text: { type: 'string', description: 'What was done or checked, e.g. "npm test: 48 passed" (max 500 characters)' },
+            url: { type: 'string', description: 'Optional https link (test run, commit, page)' }
+          },
+          required: ['taskId', 'kind', 'text']
+        }
       }
     ];
   }
@@ -1095,6 +1139,10 @@ class McpServer {
             priority: t.priority,
             latestVerdict: verdictByCard.get(String(t.id || '').toUpperCase()) || null,
             nextAction: isReturned(t) ? 'fix returned review' : (t.column === 'in-progress' ? 'continue' : 'start'),
+            branch: t.branch || null,
+            prUrl: t.prUrl || null,
+            evidenceCount: Array.isArray(t.evidence) ? t.evidence.length : 0,
+            codeHint: t.column === 'in-progress' && !t.branch ? 'link your branch (link_branch)' : null,
             ...(typeNorm && assigneeOf(t) === typeNorm
               ? { shared: true, note: `Every ${agentTypeOf(callerId)} can see this card. Set yourself (${callerId}) as assignee before starting.` }
               : {})
@@ -1107,7 +1155,11 @@ class McpServer {
             title: t.title,
             priority: t.priority,
             latestVerdict: verdictByCard.get(String(t.id || '').toUpperCase()) || null,
-            nextAction: 'wait: in review'
+            nextAction: 'wait: in review',
+            branch: t.branch || null,
+            prUrl: t.prUrl || null,
+            evidenceCount: Array.isArray(t.evidence) ? t.evidence.length : 0,
+            codeHint: hasEvidence(t) ? null : 'add evidence (add_evidence)'
           }));
         // An application waiting live outranks any card: list its queued requests first
         let appRequests = [];
@@ -1451,9 +1503,39 @@ class McpServer {
         return { success: true, project: project.id, task };
       }
 
+      // Code progress (Phase 4): links and evidence are stored on the card; git itself only runs on the host broker
+      case 'link_branch': {
+        if (!args.taskId) throw new Error("Argument 'taskId' is required");
+        // only an explicit "" unlinks: a missing argument is a mistake, not a request to remove the link
+        if (typeof args.branch !== 'string') throw new Error("Argument 'branch' is required (use \"\" to unlink)");
+        const out = project.services.boardService.linkBranch(args.taskId, args.branch, callerId);
+        return { success: true, project: project.id, task: out.task || out, hint: out.hint || null };
+      }
+
+      case 'link_pr': {
+        if (!args.taskId) throw new Error("Argument 'taskId' is required");
+        if (typeof args.prUrl !== 'string') throw new Error("Argument 'prUrl' is required (use \"\" to unlink)");
+        const out = project.services.boardService.linkPr(args.taskId, args.prUrl, callerId, this._prHosts());
+        return { success: true, project: project.id, task: (out && out.task) || out };
+      }
+
+      case 'add_evidence': {
+        if (!args.taskId) throw new Error("Argument 'taskId' is required");
+        const task = project.services.boardService.addEvidence(args.taskId, { kind: args.kind, text: args.text, url: args.url }, callerId);
+        return { success: true, project: project.id, task };
+      }
+
       default:
         throw new Error(`Unknown tool: ${name}`);
     }
+  }
+
+  /** Pull request hosts allowed in link_pr (config "git.prHosts", default github.com) */
+  _prHosts() {
+    try {
+      const cfg = this._readProjectConfig();
+      return cfg && cfg.git && Array.isArray(cfg.git.prHosts) && cfg.git.prHosts.length ? cfg.git.prHosts : undefined;
+    } catch (_) { return undefined; }
   }
 
   /**

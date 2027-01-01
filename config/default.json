@@ -13,6 +13,13 @@
     "stalledEmailOwner": false
   },
   "projects": {},
+  "git": {
+    "enabled": true,
+    "intervalMinutes": 3,
+    "prIntervalMinutes": 10,
+    "gh": true,
+    "prHosts": ["github.com"]
+  },
   "zrok": {
     "target": "http://127.0.0.1:8766"
   },

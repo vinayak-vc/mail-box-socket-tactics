@@ -3,7 +3,7 @@
  * Real-time WebSocket connection manager and REST client for MailSocketTactics Control Center.
  */
 
-import { SystemSnapshot, Agent, Task, ActivityEvent, UsageSummary, ProgressData, BoardData, BoardTask, BoardComment, ProjectsResponse, CreateProjectInput, CreateProjectResponse, AgentSetupResponse, ProjectInspection, AgentKey, AgentKeysResponse, AddComputerResponse, NewComputerKeyResponse } from './types';
+import { SystemSnapshot, Agent, Task, ActivityEvent, UsageSummary, ProgressData, BoardData, BoardTask, BoardComment, BoardEvidenceKind, ProjectsResponse, CreateProjectInput, CreateProjectResponse, AgentSetupResponse, ProjectInspection, AgentKey, AgentKeysResponse, AddComputerResponse, NewComputerKeyResponse } from './types';
 
 // Vite dev server: the page is on Vite's own port, so API calls go to the broker directly. The broker's HTTP port is
 // read by vite.config.ts from the live broker's runtime file (it moves off busy ports). The built dashboard is served
@@ -655,6 +655,43 @@ class ControlCenterClient {
     }
     const data = await res.json();
     return data.comment;
+  }
+
+  /** Links a Git branch and/or pull request to a card. An empty string unlinks. `hint` is a naming tip or null. */
+  public async linkBoardTask(taskId: string, links: { branch?: string; prUrl?: string }, project?: string): Promise<{ task: BoardTask; hint: string | null }> {
+    const res = await fetch(apiUrl(`/api/board/tasks/${encodeURIComponent(taskId)}/link`, project), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${getAuthToken()}` },
+      body: JSON.stringify(links)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Could not link the card');
+    return { task: data.task, hint: data.hint || null };
+  }
+
+  /** Adds proof of work to a card (how it was tested, a commit, a link). The url is optional and must be https. */
+  public async addBoardEvidence(taskId: string, evidence: { kind: BoardEvidenceKind; text: string; url?: string }, project?: string): Promise<BoardTask> {
+    const res = await fetch(apiUrl(`/api/board/tasks/${encodeURIComponent(taskId)}/evidence`, project), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${getAuthToken()}` },
+      body: JSON.stringify(evidence)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Could not add the evidence');
+    return data.task;
+  }
+
+  /** Sets (or clears, with '') the project's code folder. Owner only, and only on the computer running MailSocket. */
+  public async setProjectWorkingDir(projectId: string, workingDir: string): Promise<{ id: string; workingDir: string | null }> {
+    // Same shape as deleteProject: the project id is in the path, so no ?project= is added
+    const res = await fetch(`${API_BASE}/api/projects/${encodeURIComponent(projectId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${getAuthToken()}` },
+      body: JSON.stringify({ workingDir })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Could not save the code folder (${res.status})`);
+    return data.project;
   }
 
   // ── App gateway (Apps tab) and the owner buttons in Needs You ──

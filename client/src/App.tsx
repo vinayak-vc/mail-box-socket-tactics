@@ -139,7 +139,7 @@ export const App: React.FC = () => {
       case 'apps':
         return <AppsView />;
       case 'needs-you':
-        return <NeedsYouView projectId={snapshot?.project?.id || 'default'} refreshKey={snapshot?.needsYouCount} onRefresh={refreshSnapshot} />;
+        return <NeedsYouView projectId={snapshot?.project?.id || 'default'} refreshKey={snapshot?.needsYouCount} onRefresh={refreshSnapshot} onOpenCard={(cardId) => { setFocusCardId(cardId); setActiveTab('board'); }} />;
       case 'overview':
         return <OverviewView snapshot={snapshot} onRefresh={refreshSnapshot} />;
       case 'agents':

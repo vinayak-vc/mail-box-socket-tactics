@@ -19,7 +19,7 @@ import {
   Archive,
   ArchiveRestore
 } from 'lucide-react';
-import { SystemSnapshot, BoardTask, BoardColumn, BoardPriority, BoardComment, AgentKey } from '../types';
+import { SystemSnapshot, BoardTask, BoardColumn, BoardPriority, BoardComment, AgentKey, GitSignals } from '../types';
 import { client, getProject, getActiveProjectId, onProjectChange } from '../api';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Markdown } from '../components/Markdown';
@@ -63,6 +63,114 @@ const orderedLabels = (labels: string[]) => [...labels].sort((a, b) => Number(is
 const labelStyle = (lbl: string) => isBlockedLabel(lbl)
   ? { background: 'rgba(239,68,68,0.16)', color: '#f87171', fontWeight: 600 }
   : { background: 'rgba(99,102,241,0.12)', color: '#818cf8' };
+
+// ── Code section (branch, pull request, evidence) ────────
+// Git facts come from snapshot.git (the broker checks the code folder in the background; nothing runs from here).
+/** The broker may send unix seconds, milliseconds or an ISO date: turn any of them into an ISO string (or null) */
+const toIso = (v: number | string | null | undefined): string | null => {
+  if (v === null || v === undefined || v === '') return null;
+  const ms = typeof v === 'number' ? (v < 1e12 ? v * 1000 : v) : Date.parse(v);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+};
+const isHttps = (u?: string | null): u is string => !!u && /^https:\/\//i.test(u);
+const EVIDENCE_LABELS: Record<string, string> = { test: 'Test', pr: 'PR', commit: 'Commit', note: 'Note', link: 'Link' };
+const REVIEW_WORDS: Record<string, string> = { APPROVED: 'approved', CHANGES_REQUESTED: 'changes requested', REVIEW_REQUIRED: 'waiting for review' };
+const PR_PILLS: Record<string, { label: string; bg: string; text: string }> = {
+  open:   { label: 'Open',   bg: 'rgba(16,185,129,0.15)',  text: '#34d399' },
+  draft:  { label: 'Draft',  bg: 'rgba(107,114,128,0.18)', text: '#9ca3af' },
+  merged: { label: 'Merged', bg: 'rgba(139,92,246,0.18)',  text: '#a78bfa' },
+  closed: { label: 'Closed', bg: 'rgba(239,68,68,0.15)',   text: '#f87171' },
+};
+
+/** Same rule as the broker's "Pull request merged, card not done yet" Needs You item */
+const isMergedNotDone = (task: BoardTask, git: GitSignals | null | undefined): boolean => {
+  const sig = git && git.ok ? git.cards?.[task.id] : undefined;
+  if (!sig || task.column === 'done') return false;
+  if (isBlocked(task) || (task.column as string) === 'blocked') return false; // the owner already sees blocked cards
+  return sig.pr?.state === 'merged' || (task.column === 'review' && sig.exists && !!sig.mergedWork);
+};
+
+interface CodeSectionProps {
+  task: BoardTask;
+  git: GitSignals | null | undefined;
+  timeAgo: (iso: string) => string;
+  onMoveDone: () => void;
+}
+
+const CodeSection: React.FC<CodeSectionProps> = ({ task, git, timeAgo, onMoveDone }) => {
+  const sig = git?.cards?.[task.id];
+  const evidence = Array.isArray(task.evidence) ? task.evidence : [];
+  const branch = sig?.branch || task.branch || null;
+  const prUrl = sig?.pr?.url || task.prUrl || null;
+  // Nothing to show: no branch, no pull request, no evidence and nothing found by the broker
+  if (!task.branch && !task.prUrl && evidence.length === 0 && !sig) return null;
+
+  const pr = sig?.pr || null;
+  const prNumber = pr?.number || (prUrl ? Number((prUrl.match(/\/pull\/(\d+)/) || [])[1]) || null : null);
+  const pill = pr ? PR_PILLS[pr.isDraft && pr.state === 'open' ? 'draft' : pr.state] : null;
+  const review = pr && pr.state === 'open' && pr.reviewDecision ? REVIEW_WORDS[pr.reviewDecision] : null;
+  const lastCommit = toIso(sig?.lastCommitAt);
+  const checkedAt = toIso(git?.at);
+  const muted = { fontSize: '12px', color: 'var(--text-muted)' };
+
+  return (
+    <div style={{ padding: '10px 0', borderBottom: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px' }}>
+      <div className="form-label">Code</div>
+
+      {isMergedNotDone(task, git) && (
+        <div role="status" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '8px', padding: '8px', borderRadius: '6px', background: 'rgba(16,185,129,0.12)' }}>
+          <span>The code for this card is merged. Move it to Done?</span>
+          <button className="btn btn-primary btn-sm" onClick={onMoveDone}>Move to Done</button>
+        </div>
+      )}
+
+      {branch && (
+        <div style={{ overflowWrap: 'anywhere' }}>
+          Branch: <code>{branch}</code>{sig?.source === 'found' ? ' (found by name)' : ''}
+          {sig && !sig.exists && (
+            <div style={muted}>This branch was not found in the code folder (as of your last pull).</div>
+          )}
+          {sig && sig.exists && (
+            <div style={muted}>{sig.mergedWork ? `Merged into ${git?.base || 'main'}` : sig.merged ? 'No new commits on this branch yet' : lastCommit ? `Last commit ${timeAgo(lastCommit)}` : ''}</div>
+          )}
+        </div>
+      )}
+
+      {isHttps(prUrl) && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px' }}>
+          <a href={prUrl} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent-primary)' }}>
+            Pull request{prNumber ? ` #${prNumber}` : ''}
+          </a>
+          {pill && (
+            <span style={{ fontSize: '11px', padding: '1px 7px', borderRadius: '5px', background: pill.bg, color: pill.text }}>{pill.label}</span>
+          )}
+          {review && <span style={muted}>{review}</span>}
+        </div>
+      )}
+
+      {evidence.map((ev, idx) => (
+        <div key={idx} style={{ overflowWrap: 'anywhere' }}>
+          [{EVIDENCE_LABELS[ev.kind] || ev.kind}] {ev.text} <span style={muted}>· {ev.by}, {timeAgo(ev.at)}</span>
+          {isHttps(ev.url) && (
+            <> <a href={ev.url} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent-primary)' }}>Open</a></>
+          )}
+        </div>
+      ))}
+      {evidence.length === 0 && task.column === 'done' && <div style={muted}>No evidence yet.</div>}
+
+      {git && (
+        <div style={{ ...muted, fontSize: '11px' }}>
+          {git.ok
+            ? `Checked ${checkedAt ? timeAgo(checkedAt) : 'recently'}, from your computer's copy of the code (as of your last pull).`
+            : git.reason}
+        </div>
+      )}
+      {git && (git.gh === 'missing' || git.gh === 'unavailable') && task.prUrl && (
+        <div style={{ ...muted, fontSize: '11px' }}>Pull request status needs the GitHub app 'gh', signed in.</div>
+      )}
+    </div>
+  );
+};
 
 type DoneLimit = 'all' | '5' | '10' | '20' | '50' | '0'; // '0' = hide the Done column's cards
 interface BoardSettings {
@@ -1048,6 +1156,14 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
                 </div>
               </div>
             )}
+
+            {/* Code: branch, pull request and evidence */}
+            <CodeSection
+              task={selectedTask}
+              git={snapshot.git}
+              timeAgo={timeAgo}
+              onMoveDone={() => handleMove(selectedTask.id, 'done')}
+            />
 
             {/* Linked Messages */}
             {linkedMessages.length > 0 && (

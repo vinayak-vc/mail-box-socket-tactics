@@ -87,6 +87,11 @@ class EventBroker {
     this.stalledEmailOwner = Boolean(config.stalledEmailOwner);
     this.stalledCheckIntervalMs = config.stalledCheckIntervalMs || 60000;
     this.backupConfig = config.backup || {};
+    // Code progress on cards (Phase 4). Off unless configured (the app passes config/default.json "git"), so tests and
+    // embedded brokers never start git processes by surprise.
+    this.gitConfig = config.git && config.git.enabled !== false ? config.git : null;
+    this.gitTimer = null;
+    this.gitFirstRun = null;
     this.backupIntervalMs = config.backupIntervalMs || null;
     this.rootDir = config.rootDir || null;
     this.stalledTimer = null;
@@ -289,6 +294,8 @@ class EventBroker {
       }
     }
 
+    ctx.gitSignals = this._makeGitSignals(ctx);
+
     if (ctx.watcher) {
       ctx.watcher.on('new_message', (msg) => {
         this.publishMessage(msg, ctx);
@@ -324,6 +331,51 @@ class EventBroker {
     }
 
     return ctx;
+  }
+
+  /** The read-only git/gh checker of one project, or null (off, no code folder, or it could not start: never fatal) */
+  _makeGitSignals(ctx) {
+    if (!this.gitConfig || ctx.def.placeholder) return null;
+    try {
+      const { GitSignalService } = require('../domain/GitSignalService');
+      return new GitSignalService({
+        projectId: ctx.id,
+        workingDir: ctx.def.workingDir || null,
+        getBoard: () => ctx.services.boardService.getBoard(),
+        config: { gh: this.gitConfig.gh !== false, prIntervalMinutes: this.gitConfig.prIntervalMinutes || 10 },
+        logger: this.logger,
+        broadcast: (event, data) => this.broadcastDashboardEvent(event, { ...(data || {}), project: ctx.id })
+      });
+    } catch (err) {
+      console.warn(`[EventBroker] Code progress is off for project '${ctx.id}': ${err.message}`);
+      return null;
+    }
+  }
+
+  /** Checks every project's code folder, one project at a time (background timer only; never inside a request or a lock) */
+  async refreshGitSignals() {
+    if (this._gitRunning) return;
+    this._gitRunning = true;
+    try {
+      for (const ctx of Array.from(this.projects.values())) {
+        if (!ctx.gitSignals) continue;
+        try { await ctx.gitSignals.refresh(); } catch (err) { console.warn(`[EventBroker] Git check failed for '${ctx.id}': ${err.message}`); }
+      }
+    } finally {
+      this._gitRunning = false;
+    }
+  }
+
+  /** Every Needs You item of a project: the list and the badge count come from here, so they always match */
+  _needsYouAll(ctx, messages) {
+    const { getNeedsYouItems } = require('../domain/NeedsYouService');
+    const items = getNeedsYouItems({
+      messages,
+      boardTasks: ctx.services && ctx.services.boardService ? (ctx.services.boardService.getBoard().tasks || []) : [],
+      stalledMessages: ctx.stateStore ? ctx.stateStore.getStalledTasks() : [],
+      gitSignals: ctx.gitSignals ? ctx.gitSignals.getCached() : null
+    });
+    return [...items, ...this._needsYouExtras(ctx)];
   }
 
   /**
@@ -442,6 +494,7 @@ class EventBroker {
     const ctx = this.projects.get(id);
     if (!ctx) return;
     if (ctx.watcher) ctx.watcher.stop();
+    if (ctx.gitSignals) { try { ctx.gitSignals.stop(); } catch (_) { /* nothing running */ } }
     this.projects.delete(id);
     this._purgeProjectRuntimeState(id);
   }
@@ -654,6 +707,13 @@ class EventBroker {
     if (this.stalledTimer.unref) this.stalledTimer.unref();
     this.appSweepTimer = setInterval(() => this._guarded('app sweep', () => this.appGateway.sweep()), this.appSweepIntervalMs);
     if (this.appSweepTimer.unref) this.appSweepTimer.unref();
+    if (this.gitConfig) {
+      const everyMs = Math.max(1, Number(this.gitConfig.intervalMinutes) || 3) * 60 * 1000;
+      this.gitTimer = setInterval(() => this._guarded('git signals', () => this.refreshGitSignals()), everyMs);
+      if (this.gitTimer.unref) this.gitTimer.unref();
+      this.gitFirstRun = setTimeout(() => this._guarded('git signals', () => this.refreshGitSignals()), 15000);
+      if (this.gitFirstRun.unref) this.gitFirstRun.unref();
+    }
     const backupEnabled = this.backupConfig.enabled !== false;
     if (backupEnabled) {
       const intervalMs = this.backupIntervalMs || ((this.backupConfig.intervalHours || 24) * 60 * 60 * 1000);
@@ -2577,6 +2637,35 @@ class EventBroker {
       return;
     }
 
+    // PATCH /api/projects/<id> { workingDir } (owner, on this computer only): the project's code folder for code progress
+    if (req.method === 'PATCH' && /^\/api\/projects\/[^/]+$/.test(url.pathname)) {
+      if (denyUnlessOwner()) return;
+      if (!this.isLocalBrowserRequest(req) || !req.headers.origin) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'This can only be done in MailSocket on this computer.' }));
+      }
+      const id = decodeURIComponent(url.pathname.split('/').pop()).toLowerCase();
+      readJsonBody().then((body) => {
+        try {
+          const target = this.getProject(id);
+          const saved = ProjectCreator.setProjectWorkingDir(id, body && body.workingDir, { localPath: this.localConfigPath });
+          target.def.workingDir = saved;
+          if (target.gitSignals) { try { target.gitSignals.stop(); } catch (_) { /* nothing running */ } }
+          target.gitSignals = this._makeGitSignals(target);
+          if (target.gitSignals) this._guarded('git signals', () => target.gitSignals.refresh());
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ success: true, project: { id, workingDir: saved } }));
+        } catch (err) {
+          res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: err.message }));
+        }
+      }).catch(err => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      });
+      return;
+    }
+
     // DELETE /api/projects/<id> (stop watching and unlist; mailbox, board and state files are kept)
     if (req.method === 'DELETE' && /^\/api\/projects\/[^/]+$/.test(url.pathname)) {
       if (!verifyAuth()) this.metrics.authFailures++;
@@ -2796,13 +2885,9 @@ class EventBroker {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ error: 'Unauthorized' }));
       }
-      const { getNeedsYouItems } = require('../domain/NeedsYouService');
       this.getMailboxMessages(ctx).then((messages) => {
-        const boardTasks = ctx.services && ctx.services.boardService ? (ctx.services.boardService.getBoard().tasks || []) : [];
-        const stalledMessages = ctx.stateStore ? ctx.stateStore.getStalledTasks() : [];
-        const items = getNeedsYouItems({ messages, boardTasks, stalledMessages });
         const pausedLoops = this.loopDetector ? this.loopDetector.getPausedPairs(ctx.id) : [];
-        const allItems = [...items, ...this._needsYouExtras(ctx)];
+        const allItems = this._needsYouAll(ctx, messages);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ project: ctx.id, count: allItems.length, items: allItems, pausedLoops }));
       }).catch((err) => {
@@ -2986,11 +3071,9 @@ class EventBroker {
             stalledCount: ctx.stateStore.getStalledTasks().length,
             stalledMessages: ctx.stateStore.getStalledTasks()
           },
-          needsYouCount: require('../domain/NeedsYouService').getNeedsYouItems({
-            messages,
-            boardTasks: ctx.services && ctx.services.boardService ? (ctx.services.boardService.getBoard().tasks || []) : [],
-            stalledMessages: ctx.stateStore.getStalledTasks()
-          }).length + this._needsYouExtras(ctx).length,
+          needsYouCount: this._needsYouAll(ctx, messages).length,
+          // code progress on cards (branch, pull request, merged); null when off or no code folder
+          git: ctx.gitSignals ? ctx.gitSignals.getCached() : null,
           usage: this.domainServices ? this.domainServices.usageService.getUsageSummary() : null,
           board: ctx.services.boardService.getBoard(),
           logs: this.logger.getEvents({ limit: 100, project: ctx.id })
@@ -3663,6 +3746,47 @@ class EventBroker {
       return;
     }
 
+    // 16g2. POST /api/board/tasks/:id/link { branch?, prUrl? } and /evidence { kind, text, url? } (Phase 4: code progress)
+    const boardCodeMatch = url.pathname.match(/^\/api\/board\/tasks\/([^/]+)\/(link|evidence)$/);
+    if (req.method === 'POST' && boardCodeMatch) {
+      if (!verifyAuth()) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Unauthorized' }));
+      }
+      const taskId = decodeURIComponent(boardCodeMatch[1]);
+      readJsonBody().then((body) => {
+        ctx = this._projectFromBody(body, ctx);
+        const by = actorName(body && body.by, 'Dashboard');
+        const board = ctx.services.boardService;
+        try {
+          if (boardCodeMatch[2] === 'evidence') {
+            const task = board.addEvidence(taskId, { kind: body.kind, text: body.text, url: body.url }, by);
+            res.writeHead(201, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: true, task }));
+          }
+          let out = null;
+          const prHosts = (this.gitConfig && this.gitConfig.prHosts) || undefined;
+          // check the pull request link first, so a bad link never leaves the branch half-saved
+          if (body && Object.prototype.hasOwnProperty.call(body, 'prUrl')) require('../domain/GitLinks').normalizePrUrl(body.prUrl, prHosts);
+          if (body && Object.prototype.hasOwnProperty.call(body, 'branch')) out = board.linkBranch(taskId, body.branch, by);
+          if (body && Object.prototype.hasOwnProperty.call(body, 'prUrl')) {
+            const task = board.linkPr(taskId, body.prUrl, by, prHosts);
+            out = { task: (task && task.task) || task, hint: out && out.hint };
+          }
+          if (!out) throw new Error("Send 'branch' or 'prUrl'.");
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ success: true, task: out.task || out, hint: out.hint || null }));
+        } catch (err) {
+          res.writeHead(err.message.includes('not found') ? 404 : 400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: err.message }));
+        }
+      }).catch(err => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      });
+      return;
+    }
+
     // 16h. DELETE /api/board/tasks/:id (Delete a board task)
     const boardDeleteMatch = url.pathname.match(/^\/api\/board\/tasks\/([^/]+)$/);
     if (req.method === 'DELETE' && boardDeleteMatch) {
@@ -3836,6 +3960,11 @@ class EventBroker {
     if (this.backupTimer) {
       clearInterval(this.backupTimer);
       this.backupTimer = null;
+    }
+    if (this.gitTimer) { clearInterval(this.gitTimer); this.gitTimer = null; }
+    if (this.gitFirstRun) { clearTimeout(this.gitFirstRun); this.gitFirstRun = null; }
+    for (const ctx of this.projects.values()) {
+      if (ctx.gitSignals) { try { ctx.gitSignals.stop(); } catch (_) { /* nothing running */ } }
     }
     if (this.appSweepTimer) {
       clearInterval(this.appSweepTimer);
