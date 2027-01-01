@@ -3,7 +3,7 @@
  * Real-time WebSocket connection manager and REST client for MailSocketTactics Control Center.
  */
 
-import { SystemSnapshot, Agent, Task, ActivityEvent, UsageSummary, ProgressData, BoardData, BoardTask, BoardComment, BoardEvidenceKind, ProjectsResponse, CreateProjectInput, CreateProjectResponse, AgentSetupResponse, ProjectInspection, AgentKey, AgentKeysResponse, AddComputerResponse, NewComputerKeyResponse } from './types';
+import { SystemSnapshot, Agent, Task, ActivityEvent, UsageSummary, ProgressData, BoardData, BoardTask, BoardComment, BoardEvidenceKind, ProjectsResponse, CreateProjectInput, CreateProjectResponse, AgentSetupResponse, ProjectInspection, AgentKey, AgentKeysResponse, AddComputerResponse, NewComputerKeyResponse, TeamStatus, TeamTestResult } from './types';
 
 // Vite dev server: the page is on Vite's own port, so API calls go to the broker directly. The broker's HTTP port is
 // read by vite.config.ts from the live broker's runtime file (it moves off busy ports). The built dashboard is served
@@ -706,6 +706,8 @@ class ControlCenterClient {
       // Keep the HTTP status on the error so views can tell "not the owner" (403) from other problems
       const err: any = new Error(data.error || `HTTP ${res.status}`);
       err.status = res.status;
+      // The full answer too (e.g. the 409 "already part of a team" asks the user to confirm)
+      err.data = data;
       throw err;
     }
     return data;
@@ -715,15 +717,44 @@ class ControlCenterClient {
   /** Every computer key, with online / last seen. `problem` is a plain-language note from the server, if any. */
   public async listAgentKeys(): Promise<AgentKeysResponse> {
     const data = await this.ownerCall('GET', '/api/agent-keys');
-    return { keys: Array.isArray(data.keys) ? (data.keys as AgentKey[]) : [], problem: data.problem || null };
+    return {
+      keys: Array.isArray(data.keys) ? (data.keys as AgentKey[]) : [],
+      problem: data.problem || null,
+      hostAddress: typeof data.hostAddress === 'string' && data.hostAddress ? data.hostAddress : null
+    };
   }
-  /** Adds a computer: one key per ticked AI helper. The joinFile comes back once and is never shown again. */
-  public async addComputer(label: string, agents: string[]): Promise<AddComputerResponse> {
-    return this.ownerCall('POST', '/api/agent-keys', { label, agents });
+  /** Adds a computer: one key per ticked AI helper. The joinFile comes back once and is never shown again.
+   *  hostAddress (optional) is saved as "Address other computers use" before the join text is made. */
+  public async addComputer(label: string, agents: string[], hostAddress?: string): Promise<AddComputerResponse> {
+    return this.ownerCall('POST', '/api/agent-keys', hostAddress ? { label, agents, hostAddress } : { label, agents });
   }
   /** Replaces one computer key; the old key stops working right away */
-  public async newComputerKey(id: string): Promise<NewComputerKeyResponse> {
-    return this.ownerCall('POST', `/api/agent-keys/${encodeURIComponent(id)}/rotate`, {});
+  public async newComputerKey(id: string, hostAddress?: string): Promise<NewComputerKeyResponse> {
+    return this.ownerCall('POST', `/api/agent-keys/${encodeURIComponent(id)}/rotate`, hostAddress ? { hostAddress } : {});
+  }
+  /** Saves "Address other computers use" on this computer ("" clears it). Returns the saved address (null when cleared). */
+  public async setHostAddress(hostAddress: string): Promise<{ ok: true; hostAddress: string | null }> {
+    const data = await this.ownerCall('PUT', '/api/agent-keys/host-address', { hostAddress });
+    return { ok: true, hostAddress: typeof data.hostAddress === 'string' && data.hostAddress ? data.hostAddress : null };
+  }
+
+  // ── Team (this computer joins another computer's MailSocket). Owner only, on this computer only. ──
+  /** Whether this computer is part of a team. No network call; never returns keys. */
+  public async getTeam(): Promise<TeamStatus> {
+    const d = await this.ownerCall('GET', '/api/team');
+    return { joined: !!d.joined, host: d.host || null, agents: Array.isArray(d.agents) ? d.agents : [], fileProblem: d.fileProblem || null };
+  }
+  /** Joins with the pasted join text. Errors keep err.status and err.data (409 = needs confirm, 400 = {state, error}). */
+  public async joinTeam(text: string, replace = false): Promise<TeamTestResult> {
+    return this.ownerCall('POST', '/api/team/join', replace ? { text, replace: true } : { text });
+  }
+  /** Tests the saved team settings against the host */
+  public async testTeam(): Promise<TeamTestResult> {
+    return this.ownerCall('POST', '/api/team/test', {});
+  }
+  /** Leaves the team (deletes this computer's team settings; the key on the host is not revoked) */
+  public async leaveTeam(): Promise<void> {
+    await this.ownerCall('DELETE', '/api/team');
   }
   public async removeComputer(id: string): Promise<void> {
     await this.ownerCall('DELETE', `/api/agent-keys/${encodeURIComponent(id)}`);

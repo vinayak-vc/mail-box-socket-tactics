@@ -120,10 +120,11 @@ function _removeIfStale(lockPath, staleMs) {
  * Writes JSON atomically: readers see either the old or the new file, never a half-written one.
  * Retries the rename briefly because Windows refuses it while another process has the file open.
  */
-function writeJsonAtomicSync(targetPath, data) {
+function writeJsonAtomicSync(targetPath, data, { mode } = {}) {
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  // mode (e.g. 0o600 for files holding keys) applies from the first byte, not after the rename
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), mode ? { encoding: 'utf8', mode } : 'utf8');
   for (let attempt = 1; ; attempt++) {
     try {
       fs.renameSync(tmpPath, targetPath);

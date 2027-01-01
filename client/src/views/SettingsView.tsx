@@ -1,10 +1,286 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { client } from '../api';
-import { Settings, Shield, Server, FileText, Download, Copy, Check, Eye, EyeOff, FolderKanban, Plug } from 'lucide-react';
-import { SystemSnapshot } from '../types';
+import { Settings, Shield, Server, FileText, Download, Copy, Check, Eye, EyeOff, FolderKanban, Plug, Users } from 'lucide-react';
+import { SystemSnapshot, TeamStatus, TeamTestResult } from '../types';
 import { getAuthToken } from '../api';
 import { AgentSetupPanel, ProjectsCard } from '../components/ProjectDialogs';
 import { SetupResult } from '../components/SetupResult';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+
+// ─── Settings > Team: join another computer's MailSocket ───────
+const JOIN_TEXT_MAX = 16 * 1024;
+const NOT_JOIN_TEXT = 'This is not a MailSocket join text. Copy the whole text from the host again.';
+
+/** "Claude", "Claude and Codex", "Claude, Codex and Antigravity" */
+const joinNames = (names: string[]) => names.length <= 1 ? (names[0] || 'your AI helpers') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+
+/** The host's name from the pasted text, for messages when the server did not send one. Never shows the key. */
+function hostFromText(text: string): string {
+  try { return new URL(JSON.parse(text).url).host; } catch (_) { return 'the host'; }
+}
+
+/** A Join / Test connection answer in plain words. warnings: helpers that could not join (shown in orange). */
+type TeamMsg = { good: boolean; lines: string[]; warnings?: string[] };
+
+/** One plain sentence (or two) for a Join / Test connection answer */
+function teamMessage(r: TeamTestResult, fallbackHost: string, serverError?: string): TeamMsg {
+  const host = r.host || fallbackHost;
+  const okAgents = (r.agents || []).filter(a => a.ok);
+  const failedAgents = (r.agents || []).filter(a => !a.ok);
+  const reopen = `Close and reopen ${joinNames(okAgents.map(a => a.agent))} on this computer so they start using the team.`;
+  // Some helpers joined and some did not: say who is connected, then name each helper that failed
+  // (the error text is the server's and never holds keys)
+  const warnings = okAgents.length > 0
+    ? failedAgents.map(a => `${a.agent} could not join: ${a.error || 'unknown problem'}`)
+    : [];
+  if (r.ok && okAgents.length > 0 && r.state !== 'connected' && r.state !== 'project_replaced') {
+    return { good: true, lines: [`Connected to ${host} as ${okAgents.map(a => a.connectedAs || a.agent).join(', ')}.`, reopen], warnings };
+  }
+  const result = teamMessageFor(r, host, okAgents, reopen, serverError);
+  return result.good && warnings.length ? { ...result, warnings } : result;
+}
+
+function teamMessageFor(r: TeamTestResult, host: string, okAgents: TeamTestResult['agents'], reopen: string, serverError?: string): TeamMsg {
+  switch (r.state) {
+    case 'connected':
+      return { good: true, lines: [`Connected to ${host} as ${okAgents.map(a => a.connectedAs || a.agent).join(', ')}.`, reopen] };
+    case 'project_replaced':
+      return { good: true, lines: [`Joined, but the host has replaced or removed ${(r.replaced || []).join(', ') || 'some projects'}. Ask the host owner for a new join text so this computer sees the right projects.`, reopen] };
+    case 'unreachable':
+      return { good: false, lines: [`Can't reach the host computer (${host}). Check that it is switched on, MailSocket is running there, and both computers are on the same Tailscale network (or the host's remote access is on).`] };
+    case 'key_refused':
+      return { good: false, lines: ["The host did not accept this computer's key. Ask the person who runs the host to click New key for this computer, then paste the new join text here."] };
+    case 'host_too_old':
+      return { good: false, lines: ['The host runs an older MailSocket. Update MailSocket on the host, then try again.'] };
+    default:
+      // 'error': the server's words, or the first helper's problem
+      return { good: false, lines: [serverError || (r.agents || []).find(a => a.error)?.error || 'Something went wrong while connecting to the host.'] };
+  }
+}
+
+/** Settings > Team card. hostAddress comes from GET /api/agent-keys (undefined while loading).
+ *  onHostAddressSaved: called with the saved address (null = cleared) after Change > Save. */
+const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddressSaved: (addr: string | null) => void }> = ({ hostAddress, onHostAddressSaved }) => {
+  const [team, setTeam] = useState<TeamStatus | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<TeamMsg | null>(null);
+  // A computer that already joined can still paste a new join text (another helper, or a different host)
+  const [formOpen, setFormOpen] = useState(false);
+  // "Address other computers use" > Change (null = not editing)
+  const [addrEdit, setAddrEdit] = useState<string | null>(null);
+  const [addrBusy, setAddrBusy] = useState(false);
+  const [addrError, setAddrError] = useState<string | null>(null);
+
+  const saveAddress = async () => {
+    if (addrEdit === null || addrBusy) return;
+    setAddrBusy(true);
+    setAddrError(null);
+    try {
+      const res = await client.setHostAddress(addrEdit.trim()); // "" clears it
+      onHostAddressSaved(res.hostAddress || null);
+      setAddrEdit(null);
+    } catch (err: any) {
+      // The server's own words, shown plainly
+      setAddrError(err?.message || 'Could not save the address.');
+    } finally {
+      setAddrBusy(false);
+    }
+  };
+  const [confirm, setConfirm] = useState<{ newHost: string; error: string } | null>(null);
+  const [askLeave, setAskLeave] = useState(false);
+  const fileRef = React.useRef<HTMLInputElement>(null);
+
+  const load = React.useCallback(async () => {
+    try {
+      setTeam(await client.getTeam());
+      setLoadError(null);
+    } catch (err: any) {
+      setLoadError(err?.message || 'Could not read the team settings.');
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+    // Joining or leaving (here or in another window) sends TEAM_CHANGED
+    const off = client.subscribe((eventType) => { if (eventType === 'TEAM_CHANGED') load(); });
+    return () => { off(); };
+  }, [load]);
+
+  // Join, or re-join with replace=true after the user confirmed leaving the old team
+  const join = async (replace = false) => {
+    if (!text.trim() || busy) return;
+    setBusy(true);
+    setMessage(null);
+    setConfirm(null);
+    try {
+      const res = await client.joinTeam(text.trim(), replace);
+      setMessage(teamMessage(res, hostFromText(text)));
+      setText(''); // the text holds this computer's key: do not keep it on screen
+      setFormOpen(false);
+      load();
+    } catch (err: any) {
+      const data = err?.data || {};
+      if (err?.status === 409 && data.needsConfirm) setConfirm({ newHost: data.newHost || hostFromText(text), error: data.error || err.message });
+      else if (data.state) setMessage(teamMessage({ ok: data.ok, state: data.state, host: data.host || null, agents: data.agents || [], replaced: data.replaced || [] }, hostFromText(text), data.error));
+      else setMessage({ good: false, lines: [err?.message || 'Could not join the team.'] });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const test = async () => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      setMessage(teamMessage(await client.testTeam(), team?.host || 'the host'));
+    } catch (err: any) {
+      setMessage({ good: false, lines: [err?.message || 'Could not test the connection.'] });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const leave = async () => {
+    setAskLeave(false);
+    // Only deletes a local file (no network), so no "Connecting..." line here
+    try {
+      await client.leaveTeam();
+      setMessage(null);
+      load();
+    } catch (err: any) {
+      setMessage({ good: false, lines: [err?.message || 'Could not leave the team.'] });
+    }
+  };
+
+  // Open file: read a downloaded remote.json into the box (same 16 KB limit as the server)
+  const openFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = ''; // picking the same file again still fires onChange
+    if (!file) return;
+    if (file.size > JOIN_TEXT_MAX) { setMessage({ good: false, lines: [NOT_JOIN_TEXT] }); return; }
+    const reader = new FileReader();
+    reader.onload = () => { setText(String(reader.result || '')); setMessage(null); setConfirm(null); };
+    reader.onerror = () => setMessage({ good: false, lines: [NOT_JOIN_TEXT] });
+    reader.readAsText(file);
+  };
+
+  const joined = !!team?.joined;
+  const damaged = !!team?.fileProblem;
+  const showJoinForm = !joined || damaged || formOpen;
+
+  return (
+    <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
+      <div className="metric-title">
+        <span>Team</span>
+        <Users size={16} color="var(--accent-primary)" />
+      </div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '10px', fontSize: '13px' }}>
+        {loadError && <div role="alert" style={{ color: 'var(--color-danger)' }}>{loadError}</div>}
+
+        {damaged && (
+          <div role="alert" style={{ color: 'var(--color-warning)' }}>
+            The team settings on this computer are damaged, so your AI helpers are using this computer's own board. Paste the join text again, or click Leave team.
+          </div>
+        )}
+
+        {team && joined && !damaged && !message && (
+          <div>Part of {team.host}'s team ({joinNames(team.agents)}).</div>
+        )}
+
+        {team && !joined && !damaged && (
+          <>
+            <div>Other computers can join this MailSocket. Go to AI Agents &gt; Add a computer to create a join text.</div>
+            {hostAddress !== undefined && addrEdit === null && (
+              <div style={{ color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <span>Address other computers use: <span className="mono-cell">{hostAddress || 'not set yet'}</span></span>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setAddrEdit(hostAddress || ''); setAddrError(null); }}>Change</button>
+              </div>
+            )}
+            {addrEdit !== null && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <label className="form-label" htmlFor="team-host-address" style={{ margin: 0 }}>Address other computers use</label>
+                <input id="team-host-address" className="form-input" type="url" value={addrEdit} maxLength={300} autoFocus
+                  placeholder="https://this-computer.your-tailnet.ts.net"
+                  onChange={(e) => setAddrEdit(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') saveAddress(); if (e.key === 'Escape') setAddrEdit(null); }} />
+                <span style={{ color: 'var(--text-muted)', fontSize: '12px' }}>Leave it empty and click Save to clear it. Home Wi-Fi addresses like 192.168.x.x do not work.</span>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <button type="button" className="btn btn-primary btn-sm" onClick={saveAddress} disabled={addrBusy}>{addrBusy ? 'Saving...' : 'Save'}</button>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setAddrEdit(null); setAddrError(null); }} disabled={addrBusy}>Cancel</button>
+                </div>
+              </div>
+            )}
+            {addrError && <div role="alert" style={{ color: 'var(--color-danger)' }}>{addrError}</div>}
+          </>
+        )}
+
+        {team && showJoinForm && (
+          <div style={{ marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+            <strong>Join a team</strong>
+            <span style={{ color: 'var(--text-muted)' }}>Paste the join text you got from the host computer.</span>
+            <textarea className="form-input" aria-label="Join text" rows={4} value={text} spellCheck={false} autoComplete="off"
+              maxLength={JOIN_TEXT_MAX} onChange={(e) => { setText(e.target.value); setConfirm(null); }}
+              style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px', resize: 'vertical' }} />
+            <input ref={fileRef} type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={openFile} />
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => fileRef.current?.click()} disabled={busy}>Open file</button>
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => join(false)} disabled={busy || !text.trim()}>Join</button>
+              {formOpen && joined && !damaged && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setFormOpen(false); setText(''); setConfirm(null); }} disabled={busy}>Cancel</button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {busy && <div role="status">Connecting to the host...</div>}
+
+        {confirm && (
+          <div role="alert" style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+            <span style={{ color: 'var(--color-warning)' }}>{confirm.error}</span>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => join(true)} disabled={busy}>Join {confirm.newHost} instead</button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setConfirm(null)} disabled={busy}>Cancel</button>
+            </div>
+          </div>
+        )}
+
+        {message && (
+          <div role={message.good ? 'status' : 'alert'} style={{ color: message.good ? 'var(--color-success)' : 'var(--color-danger)' }}>
+            {message.lines.map((l, i) => <div key={i}>{l}</div>)}
+            {(message.warnings || []).map((w, i) => <div key={`w${i}`} style={{ color: 'var(--color-warning)' }}>{w}</div>)}
+          </div>
+        )}
+
+        {(joined || damaged) && (
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            {joined && !damaged && <button type="button" className="btn btn-secondary btn-sm" onClick={test} disabled={busy}>Test connection</button>}
+            {joined && !damaged && !formOpen && (
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setFormOpen(true); setMessage(null); }} disabled={busy}>Paste a new join text</button>
+            )}
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAskLeave(true)} disabled={busy}>Leave team</button>
+          </div>
+        )}
+
+        {team && !joined && (
+          <div className="setup-note" style={{ margin: 0 }}>AI helpers not set up on this computer yet? Use Connect agents below.</div>
+        )}
+      </div>
+
+      {askLeave && (
+        <ConfirmDialog
+          title="Leave team"
+          message={`Leave ${team?.host ? `${team.host}'s` : 'the'} team? Your AI helpers on this computer will go back to this computer's own board after you reopen them. The host owner can remove this computer's key under AI Agents.`}
+          confirmLabel="Leave team"
+          danger
+          onConfirm={leave}
+          onCancel={() => setAskLeave(false)}
+        />
+      )}
+    </div>
+  );
+};
 
 interface SettingsViewProps {
   snapshot: SystemSnapshot | null;
@@ -78,9 +354,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
   const [codeDirNote, setCodeDirNote] = useState<string | null>(null);
   const [codeDirError, setCodeDirError] = useState<string | null>(null);
   const [notOwner, setNotOwner] = useState(false);
+  // "Address other computers use" for the Team card (undefined = not loaded)
+  const [hostAddress, setHostAddress] = useState<string | null | undefined>(undefined);
   React.useEffect(() => {
     // Only the owner can set the folder: the computer-keys list answers 403 for anyone else, so hide the box then
-    client.listAgentKeys().catch((err: any) => { if (err?.status === 403) setNotOwner(true); });
+    client.listAgentKeys()
+      .then((res) => setHostAddress(res.hostAddress))
+      .catch((err: any) => { if (err?.status === 403) setNotOwner(true); });
   }, []);
 
   // clear=true removes the folder (asked first); Save never sends an empty folder, so it cannot clear one by accident
@@ -160,7 +440,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
                   </button>
                 )}
               </div>
-              {codeDirError && <span role="alert" style={{ fontSize: '12px', color: 'var(--color-error)' }}>{codeDirError}</span>}
+              {codeDirError && <span role="alert" style={{ fontSize: '12px', color: 'var(--color-danger)' }}>{codeDirError}</span>}
               {codeDirNote && <span style={{ fontSize: '12px', color: 'var(--color-success)' }}>{codeDirNote}</span>}
               {snapshot.git && (
                 <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
@@ -170,6 +450,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
             </div>
           )}
         </div>
+
+        {/* Team: join another computer's MailSocket (owner only, on this computer only) */}
+        {!notOwner && <TeamCard hostAddress={hostAddress} onHostAddressSaved={setHostAddress} />}
 
         {/* Connect agents */}
         <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
@@ -186,7 +469,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
               {autoSetupBusy ? 'Setting up...' : 'Set up automatically'}
             </button>
             {autoSetupError && (
-              <span style={{ fontSize: '12px', color: 'var(--color-error)' }}>{autoSetupError}</span>
+              <span style={{ fontSize: '12px', color: 'var(--color-danger)' }}>{autoSetupError}</span>
             )}
           </div>
           <SetupResult result={autoSetupResult} />
@@ -212,7 +495,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
               {doctorReport.checks.map((c: any, idx: number) => (
                 <div key={idx} style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '8px', padding: '6px 8px', borderRadius: 'var(--radius-sm)', background: 'var(--bg-secondary)' }}>
                   <span>
-                    <strong style={{ color: c.status === 'fail' ? 'var(--color-error)' : c.status === 'warn' ? 'var(--color-warning)' : 'var(--color-success)' }}>
+                    <strong style={{ color: c.status === 'fail' ? 'var(--color-danger)' : c.status === 'warn' ? 'var(--color-warning)' : 'var(--color-success)' }}>
                       [{String(c.status || 'pass').toUpperCase()}]
                     </strong>{' '}
                     {c.id && <code style={{ fontSize: '11px', opacity: 0.75, marginRight: '6px' }}>{c.id}</code>}

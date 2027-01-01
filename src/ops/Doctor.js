@@ -119,6 +119,65 @@ function appChecks({ rootDir, homeDir, channelOverride }) {
   return out;
 }
 
+/**
+ * Team checks: only run when <configDir>/remote.json exists (this computer has joined another computer's team).
+ * "team" says whether the saved team settings are readable; "team_host" asks the host computer if it answers.
+ * Messages carry the host name (host:port) and agent names only: never a computer key or the full URL.
+ * options.teamProbe(data) can be injected (tests); the default is TeamConfig.testTeam with a 5 s timeout.
+ */
+async function teamChecks(configDir, options = {}) {
+  const out = [];
+  // Loaded lazily so the Doctor still works on its own if the team module cannot be loaded.
+  let TeamConfig = null;
+  let read;
+  try {
+    TeamConfig = require('../setup/TeamConfig');
+    read = TeamConfig.readTeamFile(configDir);
+  } catch (err) {
+    read = { exists: true, data: null, error: 'could not read the team settings.' };
+  }
+  const fixTeam = 'Open Settings > Team and paste the join text again, or click Leave team.';
+  if (!read || read.error || !read.data) {
+    const why = (read && read.error) || 'the file is empty.';
+    out.push({ id: 'team', status: 'fail', message: `This computer's team settings are damaged or incomplete: ${why}`, fix: fixTeam });
+    return out;
+  }
+  const data = read.data;
+  const agentNames = Object.keys(data.tokens || {});
+  // A file without any computer key cannot connect to anything: treat it as incomplete.
+  if (agentNames.length === 0) {
+    out.push({ id: 'team', status: 'fail', message: "This computer's team settings are damaged or incomplete: it has no computer key.", fix: fixTeam });
+    return out;
+  }
+  const host = TeamConfig.hostOf(data.url) || 'the host';
+  out.push({ id: 'team', status: 'pass', message: `Part of ${host}'s team (${agentNames.join(', ')}).` });
+
+  // Ask the host. A probe that throws counts as "could not check", never as a crash of the whole Doctor.
+  const probe = options.teamProbe || ((d) => TeamConfig.testTeam(d, { timeoutMs: 5000 }));
+  let res = null;
+  try { res = await probe(data); } catch (_) { res = null; }
+  const h = (res && res.host) || host;
+  const state = res && res.state;
+  if (state === 'connected') {
+    out.push({ id: 'team_host', status: 'pass', message: `Host ${h} answered${res.version ? ` (MailSocket ${res.version})` : ''}.` });
+  } else if (state === 'unreachable') {
+    out.push({ id: 'team_host', status: 'warn', message: `Can't reach the host computer (${h}) right now.`, fix: 'Check that the host is on and MailSocket is running there.' });
+  } else if (state === 'key_refused') {
+    // Name the agent(s) whose key was refused; fall back to all agents if the probe did not say.
+    const refused = (Array.isArray(res.agents) ? res.agents.filter(a => !a.ok).map(a => a.agent) : []);
+    const who = (refused.length ? refused : agentNames).join(', ');
+    out.push({ id: 'team_host', status: 'fail', message: `The host refused this computer's key for ${who}.`, fix: 'Ask the host owner for a New key, then paste it in Settings > Team.' });
+  } else if (state === 'project_replaced') {
+    const names = (Array.isArray(res.replaced) ? res.replaced : []).join(', ');
+    out.push({ id: 'team_host', status: 'warn', message: `The host replaced or removed: ${names}.`, fix: 'Ask the host owner for a new join text.' });
+  } else if (state === 'host_too_old') {
+    out.push({ id: 'team_host', status: 'warn', message: `The host computer (${h}) runs an older MailSocket.`, fix: 'Update MailSocket on the host, then try again.' });
+  } else {
+    out.push({ id: 'team_host', status: 'warn', message: `Could not check the host computer (${h}).`, fix: 'Open Settings > Team and click Test connection.' });
+  }
+  return out;
+}
+
 async function runDoctor(options = {}) {
   // rootDir given (tests, --root): code and home are the same folder. Otherwise code = this install, home = MAILSOCKET_HOME / user data / repo.
   const rootDir = options.rootDir || Paths.codeRoot();
@@ -144,14 +203,20 @@ async function runDoctor(options = {}) {
   const homeSource = options.rootDir ? 'root option' : Paths.homeSource();
   checks.push({ id: 'home', status: 'pass', message: `Home folder: ${homeDir} (${homeSource}${Paths.isPackaged() ? ', packaged app' : ''}).` });
   checks.push(...appChecks({ rootDir, homeDir, channelOverride: options.updateConfig }));
+  // Team checks run only on a computer that has joined another computer's team (remote.json exists).
+  const configDir = path.join(homeDir, 'config');
+  const joinedTeam = fs.existsSync(path.join(configDir, 'remote.json'));
+  if (joinedTeam) checks.push(...await teamChecks(configDir, options));
 
   // 1. MAILBOX_AUTH_TOKEN
   const token = String(env.MAILBOX_AUTH_TOKEN || '').trim();
   if (!token || PLACEHOLDER_TOKENS.has(token.toLowerCase())) {
+    // On a joined computer the AI helpers use the host's board, so the local token only matters for this
+    // computer's own board: a warning, not a failure.
     checks.push({
       id: 'auth_token',
-      status: 'fail',
-      message: 'MAILBOX_AUTH_TOKEN is missing or using a placeholder value.',
+      status: joinedTeam ? 'warn' : 'fail',
+      message: `MAILBOX_AUTH_TOKEN is missing or using a placeholder value${joinedTeam ? " (this computer's own board only)" : ''}.`,
       fix: 'Run "npm run setup" or set a strong MAILBOX_AUTH_TOKEN in config/.env.'
     });
   } else {
@@ -396,4 +461,4 @@ function formatDoctorReport(result) {
   return lines.join('\n');
 }
 
-module.exports = { runDoctor, formatDoctorReport };
+module.exports = { runDoctor, formatDoctorReport, teamChecks };

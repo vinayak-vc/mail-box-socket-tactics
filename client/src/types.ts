@@ -121,6 +121,8 @@ export interface AgentKey {
 export interface AgentKeysResponse {
   keys: AgentKey[];
   problem: string | null;
+  /** The address other computers use to reach this host (zrok address or the saved one); null when not set yet */
+  hostAddress: string | null;
 }
 
 /** Answer to "Add a computer". joinFile is the remote.json text, shown only once. */
@@ -132,8 +134,6 @@ export interface AddComputerResponse {
   hostAddressKnown: boolean;
   /** helpers whose keys are in joinFile */
   agents?: string[];
-  /** helpers already set up on that computer (their keys are not in joinFile) */
-  otherAgents?: string[];
 }
 
 /** Answer to "New key" for one computer key */
@@ -143,7 +143,30 @@ export interface NewComputerKeyResponse {
   joinFile: string;
   hostAddressKnown: boolean;
   agents?: string[];
-  otherAgents?: string[];
+}
+
+/** This computer's team (GET /api/team). Never holds keys or the full address. */
+export interface TeamStatus {
+  joined: boolean;
+  /** The host's "name:port", e.g. "office-pc.tailnet.ts.net" */
+  host: string | null;
+  /** AI helpers that use the team on this computer */
+  agents: string[];
+  /** Plain-language note when the team settings file is damaged */
+  fileProblem?: string | null;
+}
+
+export type TeamTestState = 'connected' | 'unreachable' | 'key_refused' | 'host_too_old' | 'project_replaced' | 'error';
+
+/** Answer to Join / Test connection (POST /api/team/join and /api/team/test) */
+export interface TeamTestResult {
+  ok?: boolean;
+  state: TeamTestState;
+  host: string | null;
+  version?: string | null;
+  agents: { agent: string; connectedAs: string | null; ok: boolean; error: string | null }[];
+  /** Names of projects the host replaced or removed */
+  replaced: string[];
 }
 
 export interface CreateProjectInput {
@@ -239,7 +262,6 @@ export interface SystemSnapshot {
     enabled: boolean;
     status: 'CONNECTED' | 'DISCONNECTED' | 'ERROR' | 'STARTING' | 'DISABLED';
     publicUrl: string | null;
-    shareToken?: string | null;
     target?: string;
     tokenConfigured?: boolean;
     tokenMasked?: string | null;
@@ -285,6 +307,14 @@ export interface SystemSnapshot {
   needsYouCount?: number;
   /** Branches and pull requests for this project's cards (Phase 4) */
   git?: GitSignals | null;
+  /** Set when this computer has joined another computer's team (no keys, no full address) */
+  team?: {
+    joined: boolean;
+    host: string | null;
+    agents: string[];
+    /** true when the team settings file exists but cannot be used (joined is false then) */
+    damaged?: boolean;
+  } | null;
 }
 
 // ─── Kanban Board Types ───────────────────────────────────────────

@@ -52,6 +52,27 @@ function argValue(argv, name) {
 }
 
 /**
+ * Checks a host address. Returns { url } (origin + path, no trailing slash) or { error } with a plain-language message.
+ * Plain http:// is only allowed on a private link (this computer or Tailscale), or with MAILBOX_REMOTE_ALLOW_HTTP=1.
+ */
+function checkRemoteUrl(rawUrl, env = {}) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl).trim());
+  } catch (_) {
+    return { error: `The host address "${rawUrl}" is not a web address. It should look like https://host-computer.your-tailnet.ts.net` };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { error: `The host address must start with https:// (got "${parsed.protocol}").` };
+  }
+  // The key travels with every call: never send it in the clear over a network that is not already private
+  if (parsed.protocol === 'http:' && !isPrivateLink(parsed.hostname) && (env || {}).MAILBOX_REMOTE_ALLOW_HTTP !== '1') {
+    return { error: `The host address uses plain http:// on an open network, which would expose this computer's key. Use the https:// address of the host (for example from "tailscale serve").` };
+  }
+  return { url: parsed.origin + parsed.pathname.replace(/\/+$/, '') };
+}
+
+/**
  * Works out whether this process should run in join mode. Returns null for normal (local) mode, otherwise
  * { url, agent, token, project, error? }. `error` is a plain-language problem with the settings (shown on every call).
  */
@@ -72,20 +93,9 @@ function resolveRemoteConfig({ argv = process.argv.slice(2), env = process.env, 
   const projectUuids = file && file.projectUuids && typeof file.projectUuids === 'object' ? { ...file.projectUuids } : {};
   const cfg = { url: '', agent, token: String(token || ''), project: env.MAILBOX_PROJECT || null, projectUuids };
 
-  let parsed;
-  try {
-    parsed = new URL(String(rawUrl).trim());
-  } catch (_) {
-    return { ...cfg, error: `The host address "${rawUrl}" is not a web address. It should look like https://host-computer.your-tailnet.ts.net` };
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return { ...cfg, error: `The host address must start with https:// (got "${parsed.protocol}").` };
-  }
-  // The key travels with every call: never send it in the clear over a network that is not already private
-  if (parsed.protocol === 'http:' && !isPrivateLink(parsed.hostname) && env.MAILBOX_REMOTE_ALLOW_HTTP !== '1') {
-    return { ...cfg, error: `The host address uses plain http:// on an open network, which would expose this computer's key. Use the https:// address of the host (for example from "tailscale serve").` };
-  }
-  cfg.url = parsed.origin + parsed.pathname.replace(/\/+$/, '');
+  const checked = checkRemoteUrl(rawUrl, env);
+  if (checked.error) return { ...cfg, error: checked.error };
+  cfg.url = checked.url;
   if (!cfg.token) {
     cfg.error = `This computer has no key for ${agent}. Join the host again from the MailSocket app, or set ${envKey}.`;
   }
@@ -349,4 +359,4 @@ class RemoteMcpServer {
   }
 }
 
-module.exports = { RemoteMcpServer, RemoteToolClient, resolveRemoteConfig, isPrivateLink };
+module.exports = { RemoteMcpServer, RemoteToolClient, resolveRemoteConfig, checkRemoteUrl, isPrivateLink };

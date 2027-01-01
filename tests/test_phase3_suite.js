@@ -313,13 +313,12 @@ function request(port, method, urlPath, { token, body } = {}) {
       assert.strictEqual((await waiting).status, 401);
     });
 
-    await test('Review fix: New key for one helper says which other helpers on that computer must be kept', async () => {
+    await test('New key for one helper gives a join text with only that helper\'s key (joining adds it to the others, Phase 5)', async () => {
       const add = await request(httpPort, 'POST', '/api/agent-keys', { token: OWNER, body: { label: 'Laptop', agents: ['Codex'] } });
       assert.strictEqual(add.status, 200, JSON.stringify(add.json));
-      assert.deepStrictEqual(add.json.otherAgents, ['Claude']);
       const rot = await request(httpPort, 'POST', '/api/agent-keys/Codex-Laptop/rotate', { token: OWNER });
       assert.deepStrictEqual(rot.json.agents, ['Codex']);
-      assert.deepStrictEqual(rot.json.otherAgents, ['Claude']);
+      assert.deepStrictEqual(Object.keys(JSON.parse(rot.json.joinFile).tokens), ['Codex']);
       await request(httpPort, 'DELETE', '/api/agent-keys/Codex-Laptop', { token: OWNER });
     });
 

@@ -199,6 +199,16 @@ export const App: React.FC = () => {
             <button className="btn btn-secondary btn-sm" onClick={() => setFallbackNotice(null)}>Dismiss</button>
           </div>
         )}
+        {/* Join mode: this computer's AI helpers work on another computer's board. Not dismissible on purpose. */}
+        {snapshot?.team?.joined && (
+          <div role="status" className="alert-banner">
+            <span>
+              This computer is part of {snapshot.team.host || 'another computer'}'s team. Your AI helpers work on the host's board.
+              The board and messages shown here are only this computer's own.
+            </span>
+            <button className="btn btn-secondary btn-sm" onClick={() => setActiveTab('settings')}>Team settings</button>
+          </div>
+        )}
         {error && snapshot && (
           <div role="alert" style={{ padding: '8px 24px', background: 'var(--color-danger-bg)', color: 'var(--color-danger)', fontSize: '13px' }}>
             Broker not reachable: the data below may be out of date. Retrying automatically. ({error})

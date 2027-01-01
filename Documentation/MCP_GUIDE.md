@@ -201,7 +201,11 @@ The key for the agent comes from `MAILBOX_TOKEN_<AGENT>`, then `remote.json`, th
 
 ### Adding a computer (each computer's agent has its own name)
 
-On the host, open **Agents** in the dashboard and click **Add a computer** on an agent's card. Name the computer (for example "Office laptop") and tick the agents that will run there. MailSocket then shows the text of `remote.json` **once**: copy it or download it, put it in the `config` folder of MailSocket on that computer, and restart the agent there.
+On the host, open **AI Agents** in the dashboard and click **Add a computer** on an agent's card. Name the computer (for example "Office laptop") and tick the AI helpers that will run there. The first time, MailSocket also asks for the **Address other computers use**. If remote access (zrok) is on, its address is used automatically. Otherwise run `tailscale serve` on the host and paste its `https://<computer>.<tailnet>.ts.net` address. Wi-Fi addresses like 192.168.x.x do not work, because MailSocket only listens on this computer.
+
+MailSocket then shows a join text **once**. On the other computer, open MailSocket, go to **Settings > Team**, click **Join a team**, and paste the text (or **Open file** and pick the downloaded `remote.json`). MailSocket tests the connection first and only saves it when the host answers. It then says "Connected to <host> as Claude-Officelaptop". Close and reopen the AI helpers on that computer. **Leave team** in the same place undoes it. A new join text for the same host adds its keys to the ones already there, so the other AI helpers on that computer keep working.
+
+While a computer is part of a team, its dashboard shows a banner: its AI helpers work on the host's board, and the board shown there is only that computer's own. The Doctor checks the team settings too: whether the host answers, whether the key is still accepted, and whether a project was replaced.
 
 - **Its own name.** The agent on that computer works as `Claude-Officelaptop`. Its inbox, read position and claimed tasks are its own, so two Claudes on two computers never use up each other's messages.
 - **How messages are routed.** A message to `Claude` reaches every Claude (the host's and each computer's). The first one to claim it does the work, and the others cannot finish or fail it. A message to `Claude-Officelaptop` reaches only that computer. In the mailbox, its messages show its own name: `### [C-41] Claude-Officelaptop -> Owner, …`. They share the `C-` numbering with every other Claude.

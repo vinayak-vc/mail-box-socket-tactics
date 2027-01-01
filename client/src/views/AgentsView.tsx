@@ -58,14 +58,72 @@ function computerStatus(k: AgentKey): string {
 }
 
 /** What the shown-once screen needs */
-interface JoinResult { computer: string; joinFile: string; hostAddressKnown: boolean; agents: string[]; otherAgents: string[] }
+interface JoinResult { computer: string; joinFile: string; hostAddressKnown: boolean; agents: string[] }
 
 /** "Claude", "Claude and Codex", "Claude, Codex and Antigravity" */
 const joinNames = (names: string[]) => names.length <= 1 ? (names[0] || 'the AI helper') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
 
-/** "Add a computer": name it, tick the AI helpers, then hand over the shown-once result */
-const AddComputerModal: React.FC<{ defaultType: string; onClose: () => void; onAdded: (r: JoinResult) => void }> = ({ defaultType, onClose, onAdded }) => {
+/** "Address other computers use" box, asked for when the host has none yet (Add a computer and New key) */
+const HostAddressField: React.FC<{ value: string; onChange: (v: string) => void }> = ({ value, onChange }) => (
+  <div className="form-group">
+    <label className="form-label" htmlFor="host-address">Address other computers use</label>
+    <input id="host-address" className="form-input" type="url" required value={value} maxLength={300}
+      placeholder="https://this-computer.your-tailnet.ts.net" onChange={(e) => onChange(e.target.value)} />
+    <div className="setup-note">
+      Turn on remote access (zrok) in Settings, or run <code>tailscale serve</code> on this computer and paste its https address.
+      Home Wi-Fi addresses like 192.168.x.x do not work.
+    </div>
+  </div>
+);
+
+/** "New key" when the host has no "Address other computers use" yet: ask for it first (the server saves it) */
+const NewKeyModal: React.FC<{ keyInfo: AgentKey; onClose: () => void; onDone: (r: JoinResult) => void }> = ({ keyInfo, onClose, onDone }) => {
+  const [address, setAddress] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const canSubmit = address.trim() !== '' && !busy;
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canSubmit) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await client.newComputerKey(keyInfo.id, address.trim());
+      onDone({ computer: keyInfo.label, joinFile: res.joinFile, hostAddressKnown: res.hostAddressKnown, agents: res.agents || [keyInfo.agent] });
+    } catch (err: any) {
+      // The server's own words, shown plainly
+      setError(err.message);
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title="New key" onClose={onClose} maxWidth="480px" dismissOnBackdrop={false}>
+      <form onSubmit={submit}>
+        <div className="modal-body">
+          <div className="setup-note" style={{ marginTop: 0 }}>
+            Make a new key for {keyInfo.agent} on {keyInfo.label}? The old key stops working right away.
+          </div>
+          <HostAddressField value={address} onChange={setAddress} />
+          {error && <div role="alert" className="setup-note" style={{ color: 'var(--color-danger)' }}>{error}</div>}
+        </div>
+        <div className="modal-footer">
+          <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
+          <button type="submit" className="btn btn-primary" disabled={!canSubmit}>
+            {busy ? 'Making key...' : 'New key'}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+};
+
+/** "Add a computer": name it, tick the AI helpers, then hand over the shown-once result.
+ *  needsAddress: the host has no "Address other computers use" yet, so ask for it once (the server saves it). */
+const AddComputerModal: React.FC<{ defaultType: string; needsAddress: boolean; onClose: () => void; onAdded: (r: JoinResult) => void }> = ({ defaultType, needsAddress, onClose, onAdded }) => {
   const [label, setLabel] = useState('');
+  const [address, setAddress] = useState('');
   const [types, setTypes] = useState<string[]>(HELPER_TYPES.includes(defaultType) ? [defaultType] : []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -76,16 +134,19 @@ const AddComputerModal: React.FC<{ defaultType: string; onClose: () => void; onA
   // The hint uses the first ticked helper (or the card's own type) so the owner sees the exact name
   const hintType = types[0] || defaultType;
   const toggle = (t: string) => setTypes(prev => prev.includes(t) ? prev.filter(x => x !== t) : [...prev, t]);
+  // The address is only asked for when the host has none; the server checks it and answers in plain words
+  const addressOk = !needsAddress || address.trim() !== '';
+  const canAdd = valid && types.length > 0 && addressOk && !busy;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!valid || types.length === 0 || busy) return;
+    if (!canAdd) return;
     setBusy(true);
     setError(null);
     try {
-      const res = await client.addComputer(label.trim(), types);
+      const res = await client.addComputer(label.trim(), types, needsAddress ? address.trim() : undefined);
       onAdded({ computer: res.computer || label.trim(), joinFile: res.joinFile, hostAddressKnown: res.hostAddressKnown,
-        agents: res.agents || res.keys.map(k => k.agent), otherAgents: res.otherAgents || [] });
+        agents: res.agents || res.keys.map(k => k.agent) });
     } catch (err: any) {
       // The server's own words, shown plainly
       setError(err.message);
@@ -119,11 +180,12 @@ const AddComputerModal: React.FC<{ defaultType: string; onClose: () => void; onA
               ))}
             </div>
           </div>
+          {needsAddress && <HostAddressField value={address} onChange={setAddress} />}
           {error && <div role="alert" className="setup-note" style={{ color: 'var(--color-danger)' }}>{error}</div>}
         </div>
         <div className="modal-footer">
           <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
-          <button type="submit" className="btn btn-primary" disabled={!valid || types.length === 0 || busy}>
+          <button type="submit" className="btn btn-primary" disabled={!canAdd}>
             {busy ? 'Adding...' : 'Add'}
           </button>
         </div>
@@ -178,15 +240,8 @@ const JoinFileModal: React.FC<{ result: JoinResult; onClose: () => void }> = ({ 
           </button>
         </div>
         <ol style={{ fontSize: '13px', color: 'var(--text-secondary)', paddingLeft: '18px', lineHeight: 1.6 }}>
-          <li>On {name}, open the MailSocket folder.</li>
-          {result.otherAgents.length > 0 ? (
-            <li>
-              {joinNames(result.otherAgents)} already {result.otherAgents.length > 1 ? 'work' : 'works'} there, so do not replace its remote.json:
-              open it in the config folder and copy only the {joinNames(result.agents)} line from "tokens" above into it.
-            </li>
-          ) : (
-            <li>Put remote.json in its config folder (replace the old one if there is one).</li>
-          )}
+          <li>On {name}, open MailSocket and go to Settings &gt; Team.</li>
+          <li>Click Join a team and paste this text (or click Open file and pick the downloaded remote.json).</li>
           <li>Close and reopen {joinNames(result.agents)} on that computer.</li>
         </ol>
         {!result.hostAddressKnown && (
@@ -220,6 +275,8 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
 
   // Other computers: keys come from GET /api/agent-keys (owner only). null = not loaded yet.
   const [computerKeys, setComputerKeys] = useState<AgentKey[] | null>(null);
+  // "Address other computers use" (zrok or saved); null = not set yet, so Add a computer asks for it
+  const [hostAddress, setHostAddress] = useState<string | null>(null);
   const [keysNote, setKeysNote] = useState<string | null>(null);
   const [notOwner, setNotOwner] = useState(false);
   const [addFor, setAddFor] = useState<string | null>(null);
@@ -230,6 +287,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
     try {
       const res = await client.listAgentKeys();
       setComputerKeys(res.keys);
+      setHostAddress(res.hostAddress);
       setKeysNote(res.problem);
       setNotOwner(false);
     } catch (err: any) {
@@ -254,7 +312,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
       if (kind === 'rotate') {
         const res = await client.newComputerKey(key.id);
         setJoinResult({ computer: key.label, joinFile: res.joinFile, hostAddressKnown: res.hostAddressKnown,
-          agents: res.agents || [key.agent], otherAgents: res.otherAgents || [] });
+          agents: res.agents || [key.agent] });
       } else {
         await client.removeComputer(key.id);
         setSetupStatus(`${key.label} was removed.`);
@@ -460,7 +518,10 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
                   </div>
                 ))}
                 {keysNote && <div className="setup-note">{keysNote}</div>}
-                {notOwner ? (
+                {snapshot.team?.joined ? (
+                  // A computer that joined another team cannot hand out keys: that is done on the host
+                  <div className="setup-note">This computer is part of {snapshot.team.host || 'another computer'}'s team. Add computers from the host.</div>
+                ) : notOwner ? (
                   <div className="setup-note">Only the MailSocket owner can add or remove computers.</div>
                 ) : computerKeys !== null && (
                   <button className="btn btn-secondary btn-sm" style={{ marginTop: '4px' }} onClick={() => setAddFor(agent.id)}>
@@ -519,12 +580,20 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
       {addFor && (
         <AddComputerModal
           defaultType={addFor}
+          needsAddress={!hostAddress}
           onClose={() => setAddFor(null)}
           onAdded={(r) => { setAddFor(null); setJoinResult(r); loadComputerKeys(); }}
         />
       )}
       {joinResult && <JoinFileModal result={joinResult} onClose={() => setJoinResult(null)} />}
-      {pendingKey && pendingKey.kind === 'rotate' && (
+      {pendingKey && pendingKey.kind === 'rotate' && !hostAddress && (
+        <NewKeyModal
+          keyInfo={pendingKey.key}
+          onClose={() => setPendingKey(null)}
+          onDone={(r) => { setPendingKey(null); setJoinResult(r); loadComputerKeys(); }}
+        />
+      )}
+      {pendingKey && pendingKey.kind === 'rotate' && hostAddress && (
         <ConfirmDialog
           title="New key"
           message={`Make a new key for ${pendingKey.key.agent} on ${pendingKey.key.label}? The old key stops working right away.`}

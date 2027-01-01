@@ -2182,12 +2182,112 @@ class EventBroker {
     return { error: 'Unauthorized' };
   }
 
-  /** The address another computer uses to reach this one (the remote-access link when it is on), else null */
+  /**
+   * The address another computer uses to reach this one: the remote-access (zrok) link while it is connected, else the
+   * address the owner saved ("Address other computers use", e.g. a tailscale serve https address), else null.
+   */
   _hostAddress() {
     try {
-      const u = this.zrokManager ? this.zrokManager.getStatus().publicUrl : null;
-      return u ? String(u).replace(/\/+$/, '') : null;
+      const z = this.zrokManager ? this.zrokManager.getStatus() : null;
+      if (z && z.status === 'CONNECTED' && z.publicUrl) return String(z.publicUrl).replace(/\/+$/, '');
+    } catch (_) { /* fall back to the saved address */ }
+    try {
+      const saved = readJsonFile(this.localConfigPath);
+      const addr = saved && saved.team && typeof saved.team.hostAddress === 'string' ? saved.team.hostAddress : null;
+      return addr ? addr.replace(/\/+$/, '') : null;
     } catch (_) { return null; }
+  }
+
+  /** Saves "Address other computers use" after the same safety checks the joining computer makes (https, or Tailscale) */
+  _saveHostAddress(raw) {
+    const { checkRemoteUrl } = require('../mcp/RemoteMcpServer');
+    const checked = checkRemoteUrl(String(raw || '').trim(), {});
+    if (checked.error) { const err = new Error(checked.error); err.statusCode = 400; throw err; }
+    const { updateLocalConfig } = require('../config/ConfigLoader');
+    updateLocalConfig((cfg) => { cfg.team = { ...(cfg.team || {}), hostAddress: checked.url }; return cfg; }, { localPath: this.localConfigPath });
+    return checked.url;
+  }
+
+  /** zrok status for the dashboard and /health, without the share token (it lets anyone manage the share) */
+  _publicZrokStatus() {
+    if (!this.zrokManager) return { enabled: false, status: 'DISABLED', publicUrl: null };
+    const { shareToken, ...rest } = this.zrokManager.getStatus() || {};
+    return rest;
+  }
+
+  /** This computer's team settings (config/remote.json next to local.json): never the keys, only the host name */
+  _teamStatus() {
+    try {
+      const TeamConfig = require('../setup/TeamConfig');
+      const file = TeamConfig.readTeamFile(path.dirname(this.localConfigPath));
+      if (!file.exists) return { joined: false, host: null, agents: [], fileProblem: null };
+      if (file.error || !file.data) return { joined: true, host: null, agents: [], fileProblem: file.error || 'The team settings file on this computer is damaged.' };
+      return { joined: true, host: TeamConfig.hostOf(file.data.url), agents: Object.keys(file.data.tokens || {}), fileProblem: null };
+    } catch (_) {
+      return { joined: false, host: null, agents: [], fileProblem: null };
+    }
+  }
+
+  /**
+   * Join or leave a team from this computer's dashboard (Settings > Team). Owner only, on this computer only: it writes
+   * config/remote.json, which the AI helpers read when they start.
+   */
+  async _handleTeam(req, res, url, readJsonBody) {
+    const send = (status, payload) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    const TeamConfig = require('../setup/TeamConfig');
+    const dir = path.dirname(this.localConfigPath);
+    const hostLabel = (data) => { try { return TeamConfig.hostOf(data.url); } catch (_) { return null; } };
+    try {
+      if (url.pathname === '/api/team' && req.method === 'GET') return send(200, this._teamStatus());
+
+      if (url.pathname === '/api/team/join' && req.method === 'POST') {
+        const body = await readJsonBody();
+        let incoming;
+        try { incoming = TeamConfig.parseJoinText(body && body.text); } catch (err) { return send(400, { error: err.message }); }
+        const current = TeamConfig.readTeamFile(dir);
+        const merged = TeamConfig.mergeTeam(current.exists && current.data ? current.data : null, incoming);
+        if (merged.replacesOtherHost && !(body && body.replace === true)) {
+          const currentHost = hostLabel(current.data);
+          const newHost = hostLabel(incoming);
+          return send(409, { needsConfirm: true, currentHost, newHost, error: `This computer is already part of ${currentHost}'s team. Joining ${newHost} will leave that team.` });
+        }
+        const result = await TeamConfig.testTeam(merged.data, { timeoutMs: 8000 });
+        // never leave this computer half-joined: nothing is written unless at least one AI helper got in
+        if (!result.agents || !result.agents.some(a => a.ok)) {
+          const firstError = (result.agents || []).map(a => a.error).find(Boolean);
+          return send(400, { state: result.state, host: result.host, error: firstError || `Could not join the team (${result.state}).` });
+        }
+        // keys the host refused (removed or replaced there) are not kept: they would fail on every start
+        for (const a of result.agents) if (a.refused) delete merged.data.tokens[a.agent];
+        TeamConfig.writeTeamFile(dir, merged.data);
+        try { this.logger.log({ level: 'INFO', type: 'TEAM_JOINED', summary: `Joined ${result.host}'s team (${Object.keys(merged.data.tokens).join(', ')})` }); } catch (_) { /* logging never blocks */ }
+        this.broadcastDashboardEvent('TEAM_CHANGED', {});
+        return send(200, { ok: true, ...result });
+      }
+
+      if (url.pathname === '/api/team/test' && req.method === 'POST') {
+        const current = TeamConfig.readTeamFile(dir);
+        if (!current.exists) return send(404, { error: 'This computer is not part of a team.' });
+        if (current.error || !current.data) return send(400, { state: 'error', error: current.error || 'The team settings file on this computer is damaged.' });
+        const result = await TeamConfig.testTeam(current.data, { timeoutMs: 8000 });
+        return send(200, { ok: true, ...result });
+      }
+
+      if (url.pathname === '/api/team' && req.method === 'DELETE') {
+        const current = TeamConfig.readTeamFile(dir);
+        TeamConfig.removeTeamFile(dir);
+        const who = current.data ? `${hostLabel(current.data)}'s` : 'the';
+        try { this.logger.log({ level: 'INFO', type: 'TEAM_LEFT', summary: `Left ${who} team` }); } catch (_) { /* logging never blocks */ }
+        this.broadcastDashboardEvent('TEAM_CHANGED', {});
+        return send(200, { ok: true });
+      }
+      return send(405, { error: 'Not supported' });
+    } catch (err) {
+      return send(err.statusCode || 400, { error: err.message });
+    }
   }
 
   /**
@@ -2220,15 +2320,9 @@ class EventBroker {
     for (const c of this.projects.values()) if (!c.def.placeholder && c.def.uuid) projectUuids[c.id] = c.def.uuid;
     const tokens = {};
     for (const k of keys) tokens[k.agent] = k.key;
-    // Other helpers already set up on the same computer: their keys cannot be shown again, so the owner must edit
-    // remote.json there instead of replacing it (the dashboard says so)
-    const slugOf = (id) => String(id).split('-').slice(1).join('-').toLowerCase();
-    const slugs = new Set(keys.map(k => slugOf(k.id)));
-    const given = new Set(keys.map(k => String(k.agent).toLowerCase()));
-    const otherAgents = this.agentKeys.list().filter(e => slugs.has(slugOf(e.id)) && !given.has(String(e.agent).toLowerCase())).map(e => e.agent);
+    // Pasting this in Settings > Team on that computer ADDS these keys to the ones it already has (other helpers keep working)
     return {
       agents: keys.map(k => k.agent),
-      otherAgents,
       hostAddressKnown: Boolean(host),
       joinFile: JSON.stringify({ url: host || 'https://PUT-HOST-ADDRESS-HERE', tokens, projectUuids }, null, 2)
     };
@@ -2264,17 +2358,38 @@ class EventBroker {
     const parts = url.pathname.split('/').filter(Boolean); // ['api', 'agent-keys', id?, 'rotate'?]
     const id = parts[2] ? decodeURIComponent(parts[2]) : null;
     try {
+      // "Address other computers use" can come with Add a computer / New key (only from this computer's own dashboard)
+      const maybeSaveAddress = (body) => {
+        if (body && typeof body.hostAddress === 'string' && body.hostAddress.trim() && this.isLocalBrowserRequest(req)) this._saveHostAddress(body.hostAddress);
+      };
+      // PUT /api/agent-keys/host-address { hostAddress }: change (or clear with "") the address other computers use
+      if (id === 'host-address' && parts.length === 3 && req.method === 'PUT') {
+        if (!this.isLocalBrowserRequest(req) || !req.headers.origin) return send(403, { ok: false, error: 'This can only be done in MailSocket on this computer.' });
+        const body = await readJsonBody();
+        const raw = body && typeof body.hostAddress === 'string' ? body.hostAddress.trim() : '';
+        if (raw) {
+          this._saveHostAddress(raw);
+        } else {
+          const { updateLocalConfig } = require('../config/ConfigLoader');
+          updateLocalConfig((cfg) => { if (cfg.team) delete cfg.team.hostAddress; return cfg; }, { localPath: this.localConfigPath });
+        }
+        return send(200, { ok: true, hostAddress: this._hostAddress() });
+      }
       if (!id && req.method === 'GET') {
         const keys = this.agentKeys.list().map(k => ({ ...k, online: this._remoteSeenRecently(k.id) }));
-        return send(200, { ok: true, keys, problem: this.agentKeys.problem || null });
+        return send(200, { ok: true, keys, problem: this.agentKeys.problem || null, hostAddress: this._hostAddress() });
       }
       if (!id && req.method === 'POST') {
         const body = await readJsonBody();
+        maybeSaveAddress(body);
         const made = this.agentKeys.createMany({ label: body && body.label, agents: body && body.agents });
         for (const k of made.keys) changed('AGENT_KEY_CREATED', { id: k.id, agent: k.agent, label: made.computer });
         return send(200, { ok: true, computer: made.computer, keys: made.keys.map(k => ({ id: k.id, agent: k.agent })), ...this._joinFile(made.keys) });
       }
       if (id && parts[3] === 'rotate' && parts.length === 4 && req.method === 'POST') {
+        let body = null;
+        try { body = await readJsonBody(); } catch (_) { body = null; } // New key may come without a body
+        maybeSaveAddress(body);
         const { entry, key } = this.agentKeys.rotate(id);
         this._forgetInstance(entry.id);
         changed('AGENT_KEY_ROTATED', entry);
@@ -2291,7 +2406,7 @@ class EventBroker {
       return send(405, { ok: false, error: 'Not supported' });
     } catch (err) {
       // the store's messages are written for people ("You already have Claude on Office laptop.")
-      return send(400, { ok: false, error: err.message });
+      return send(err.statusCode || 400, { ok: false, error: err.message });
     }
   }
 
@@ -2539,6 +2654,16 @@ class EventBroker {
     // POST /api/v1/mcp/call   run one MailSocket tool here, on this computer, as the agent the token belongs to
     if (url.pathname === '/api/v1/hello' || url.pathname === '/api/v1/mcp/call') {
       return this._handleRemoteV1(req, res, url, resolveHttpIdentity(), readJsonBody);
+    }
+
+    // ─── Team (this computer joins another computer's team): owner, on this computer only ───
+    if (url.pathname === '/api/team' || url.pathname === '/api/team/join' || url.pathname === '/api/team/test') {
+      if (denyUnlessOwner()) return;
+      if (!this.isLocalBrowserRequest(req) || (req.method !== 'GET' && !req.headers.origin)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'This can only be done in MailSocket on this computer.' }));
+      }
+      return this._handleTeam(req, res, url, readJsonBody);
     }
 
     // ─── Computer keys (owner only): let an agent on another computer join ─────────────
@@ -2816,7 +2941,7 @@ class EventBroker {
         status: 'UP',
         timestamp: new Date().toISOString(),
         metrics: this.metrics,
-        zrok: this.zrokManager ? this.zrokManager.getStatus() : { enabled: false, status: 'DISABLED', publicUrl: null },
+        zrok: this._publicZrokStatus(),
         activeTasks: Array.from(ctx.stateStore.tasks.values()).filter(t => t.status === PROCESSING_STATUS.CLAIMED || t.status === PROCESSING_STATUS.RUNNING),
         completedCount: Array.from(ctx.stateStore.tasks.values()).filter(t => t.status === PROCESSING_STATUS.COMPLETED).length,
         deadLetterCount: ctx.stateStore.deadLetters.size,
@@ -3040,7 +3165,10 @@ class EventBroker {
             metrics: this.metrics,
             lastError: this.lastError
           },
-          zrok: this.zrokManager ? this.zrokManager.getStatus() : { enabled: false, status: 'DISABLED', publicUrl: null },
+          zrok: this._publicZrokStatus(),
+          // this computer's team (Phase 5): joined, host name and AI helpers; never the keys
+          // joined only with a usable file (a damaged one means the AI helpers use this computer's own board)
+          team: (({ joined, host, agents, fileProblem }) => ({ joined: joined && !fileProblem, host, agents, damaged: Boolean(fileProblem) }))(this._teamStatus()),
           project: { id: ctx.id, name: ctx.name, isDefault: ctx.isDefault, headerFormat: ctx.def.headerFormat || 'broker' },
           defaultProject: this.defaultProjectId,
           projects: this.listProjects(),
