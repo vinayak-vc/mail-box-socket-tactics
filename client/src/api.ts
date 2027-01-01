@@ -3,7 +3,7 @@
  * Real-time WebSocket connection manager and REST client for MailSocketTactics Control Center.
  */
 
-import { SystemSnapshot, Agent, Task, ActivityEvent, UsageSummary, ProgressData, BoardData, BoardTask, BoardComment, BoardEvidenceKind, ProjectsResponse, CreateProjectInput, CreateProjectResponse, AgentSetupResponse, ProjectInspection, AgentKey, AgentKeysResponse, AddComputerResponse, NewComputerKeyResponse, TeamStatus, TeamTestResult, TeamLookupResult, TeamRequestCheck, JoinRequest } from './types';
+import { SystemSnapshot, Agent, Task, ActivityEvent, UsageSummary, ProgressData, BoardData, BoardTask, BoardComment, BoardEvidenceKind, ProjectsResponse, CreateProjectInput, CreateProjectResponse, AgentSetupResponse, ProjectInspection, AgentKey, AgentKeysResponse, AddComputerResponse, NewComputerKeyResponse, TeamStatus, TeamTestResult, TeamLookupResult, TeamRequestCheck, JoinRequest, Profile, ProfileResponse, HouseId, ThemeLook, ChatResponse, ChatMessage } from './types';
 
 // Vite dev server: the page is on Vite's own port, so API calls go to the broker directly. The broker's HTTP port is
 // read by vite.config.ts from the live broker's runtime file (it moves off busy ports). The built dashboard is served
@@ -68,6 +68,11 @@ function apiUrl(pathAndQuery: string, project?: string): string {
   if (!target) return `${API_BASE}${pathAndQuery}`;
   const sep = pathAndQuery.includes('?') ? '&' : '?';
   return `${API_BASE}${pathAndQuery}${sep}project=${encodeURIComponent(target)}`;
+}
+
+/** Address of the owner's own crest image for a house on this computer (only used when GET /api/profile says it exists) */
+export function crestUrl(house: string): string {
+  return `${API_BASE}/api/theme/crest/${encodeURIComponent(house)}`;
 }
 
 export function getAuthToken(): string {
@@ -808,6 +813,45 @@ class ControlCenterClient {
   }
   public async resumeLoop(agentA: string, agentB: string): Promise<any> { return this.ownerCall('POST', '/api/loops/resume', { agentA, agentB }); }
   public async acceptIntegrity(): Promise<any> { return this.ownerCall('POST', '/api/integrity/accept', {}); }
+
+  // ── Profile (house, character, look) and chat. Owner only. ──
+  /** This computer's profile plus the houses, each house's cast and the names already taken in this Room */
+  /** The owner's own footer quotes (quotes.txt on this computer), or null when there is no such file */
+  public async getQuotes(): Promise<string[] | null> {
+    const r: any = await this.ownerCall('GET', '/api/theme/quotes');
+    return r && Array.isArray(r.quotes) ? r.quotes : null;
+  }
+
+  public async getProfile(): Promise<ProfileResponse> {
+    const d = await this.ownerCall('GET', '/api/profile');
+    return {
+      ok: !!d.ok,
+      profile: d.profile || null,
+      houses: Array.isArray(d.houses) ? d.houses : [],
+      cast: d.cast && typeof d.cast === 'object' ? d.cast : {},
+      taken: Array.isArray(d.taken) ? d.taken : [],
+      crests: d.crests && typeof d.crests === 'object' ? d.crests : {}
+    };
+  }
+  /** Saves house / character / look. A house without a character gets one assigned by the server. */
+  public async setProfile(changes: { house?: HouseId; character?: string; theme?: ThemeLook }): Promise<{ ok: true; profile: Profile }> {
+    return this.ownerCall('PUT', '/api/profile', changes);
+  }
+  /** Room and one-to-one messages newer than `since` (message id), plus the Room's members */
+  public async getChat(since?: number): Promise<ChatResponse> {
+    const q = typeof since === 'number' && since > 0 ? `?since=${encodeURIComponent(String(since))}` : '';
+    const d = await this.ownerCall('GET', `/api/chat${q}`);
+    return {
+      ok: !!d.ok,
+      me: typeof d.me === 'string' ? d.me : 'host',
+      members: Array.isArray(d.members) ? d.members : [],
+      messages: Array.isArray(d.messages) ? d.messages : []
+    };
+  }
+  /** Sends a message to the Room (to omitted) or to one member */
+  public async sendChat(text: string, to?: string | null): Promise<{ ok: true; message: ChatMessage }> {
+    return this.ownerCall('POST', '/api/chat', to ? { text, to } : { text });
+  }
 
   public async deleteBoardTask(taskId: string, project?: string): Promise<void> {
     const res = await fetch(apiUrl(`/api/board/tasks/${encodeURIComponent(taskId)}`, project), {

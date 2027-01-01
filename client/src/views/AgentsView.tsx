@@ -24,6 +24,7 @@ import { Agent, SystemSnapshot, AgentKey, JoinRequest } from '../types';
 import { client, onProjectChange } from '../api';
 import { Modal } from '../components/Modal';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { useTheme } from '../theme/ThemeContext';
 
 // ─── Other computers (per-computer keys) ───────────────────────
 // The AI helper types a computer can run. The card's own type is ticked by default.
@@ -327,6 +328,7 @@ const JoinFileModal: React.FC<{ result: JoinResult; onClose: () => void }> = ({ 
   const [copied, setCopied] = useState(false);
   const boxRef = React.useRef<HTMLTextAreaElement>(null);
   const name = result.computer;
+  const { t } = useTheme();
 
   const copy = async () => {
     try {
@@ -368,8 +370,8 @@ const JoinFileModal: React.FC<{ result: JoinResult; onClose: () => void }> = ({ 
           </button>
         </div>
         <ol style={{ fontSize: '13px', color: 'var(--text-secondary)', paddingLeft: '18px', lineHeight: 1.6 }}>
-          <li>On {name}, open MailSocket and go to Settings &gt; Team.</li>
-          <li>Click Join a team and paste this text (or click Open file and pick the downloaded remote.json).</li>
+          <li>On {name}, open MailSocket and go to {t('team.settingsPath', 'Settings > Team')}.</li>
+          <li>Click {t('team.join', 'Join a team')} and paste this text (or click Open file and pick the downloaded remote.json).</li>
           <li>Close and reopen {joinNames(result.agents)} on that computer.</li>
         </ol>
         {!result.hostAddressKnown && (
@@ -394,6 +396,7 @@ interface AgentsViewProps {
 export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) => {
   // Only the id is stored; the drawer always shows the live agent from the snapshot (never a stale copy)
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const { t } = useTheme();
   const selectedAgent: Agent | null = selectedAgentId ? ((snapshot?.agents || []).find(a => a.id === selectedAgentId) || null) : null;
   const setSelectedAgent = (a: Agent | null) => setSelectedAgentId(a ? a.id : null);
   useEffect(() => onProjectChange(() => { setSelectedAgentId(null); setTestResult(null); }), []);
@@ -592,7 +595,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
         <div>
           <h2 className="section-title">
             <Bot size={20} />
-            <span>Registered AI Coding Agents</span>
+            <span>{t('page.agents', 'Registered AI Coding Agents')}</span>
           </h2>
           <p style={{ fontSize: '13px', color: 'var(--text-muted)', marginTop: '4px' }}>
             Multi-agent team coordinating asynchronously via local WebSocket notifications and TEAM_MAILBOX.md.
@@ -658,7 +661,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
             )}
             <ol style={{ margin: 0, paddingLeft: '18px', lineHeight: 1.6, color: 'var(--text-secondary)' }}>
               <li>On the other computer: install MailSocket and set up its AI helpers (Settings &gt; Connect agents).</li>
-              <li>There, open Settings &gt; Team, enter this computer's address and click Ask to join.</li>
+              <li>There, open {t('team.settingsPath', 'Settings > Team')}, enter this computer's address and click Ask to join.</li>
               <li>Approve it here (the codes must match).</li>
             </ol>
             <div style={{ color: 'var(--text-muted)', fontSize: '12px' }}>Or click Add a computer on a helper's card to make a join text.</div>
@@ -792,7 +795,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
                 {keysNote && <div className="setup-note">{keysNote}</div>}
                 {snapshot.team?.joined ? (
                   // A computer that joined another team cannot hand out keys: that is done on the host
-                  <div className="setup-note">This computer is part of {snapshot.team.host || 'another computer'}'s team. Add computers from the host.</div>
+                  <div className="setup-note">This computer is part of {snapshot.team.host || 'another computer'}'s {t('team.word', 'team')}. Add computers from the host.</div>
                 ) : notOwner ? (
                   <div className="setup-note">Only the MailSocket owner can add or remove computers.</div>
                 ) : computerKeys !== null && (

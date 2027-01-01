@@ -14,6 +14,7 @@ import {
 import { MailboxMessage, SystemSnapshot, AgentKey } from '../types';
 import { client, getProject, onProjectChange } from '../api';
 import { Markdown, markdownToPlainText } from '../components/Markdown';
+import { useTheme } from '../theme/ThemeContext';
 
 const VIEW_MODE_KEY = 'mst_message_view';
 type ViewMode = 'rendered' | 'raw';
@@ -35,6 +36,7 @@ interface MailboxViewProps {
 }
 
 export const MailboxView: React.FC<MailboxViewProps> = ({ snapshot, onRefresh, focusMessageId, onClearFocusMessage, onOpenCard }) => {
+  const { t } = useTheme();
   const [searchTerm, setSearchTerm] = useState('');
   const [senderFilter, setSenderFilter] = useState('all');
   const [selectedMessage, setSelectedMessage] = useState<MailboxMessage | null>(null);
@@ -157,7 +159,7 @@ export const MailboxView: React.FC<MailboxViewProps> = ({ snapshot, onRefresh, f
         <div>
           <h2 className="section-title">
             <Mail size={20} />
-            <span>Authoritative Team Mailbox</span>
+            <span>{t('page.mailbox', 'Authoritative Team Mailbox')}</span>
           </h2>
           <p style={{ fontSize: '13px', color: 'var(--text-muted)', marginTop: '4px' }}>
             Reading directly from <code>{snapshot.mailbox.path || 'TEAM_MAILBOX.md'}</code> under mutex synchronization.

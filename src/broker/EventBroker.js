@@ -33,6 +33,8 @@ const { computeMessageChecksum, detectIntegrityViolations } = require('../domain
 const { computeFlowMetrics } = require('../domain/FlowMetricsService');
 const { ownedBy: workerBelongsTo, isHolder } = require('../domain/TaskDomainService');
 const AgentKeyStore = require('./AgentKeyStore');
+const ChatStore = require('./ChatStore');
+const HogwartsCast = require('../config/HogwartsCast');
 const JoinRequests = require('./JoinRequests');
 const MailboxDomainService = require('../domain/MailboxDomainService');
 const { backupProject } = require('../ops/BackupManager');
@@ -129,6 +131,8 @@ class EventBroker {
     });
     // Keys for agents on other computers ("Claude-Officelaptop"), made in the dashboard: only their sha256 is stored
     this.agentKeys = new AgentKeyStore({ filePath: config.agentKeysPath || path.join(gatewayDataDir, 'agent_keys.json'), logger: this.logger });
+    // Room chat and one-to-one chats between the people on this host and its joined computers (see ChatStore.js)
+    this.chatStore = new ChatStore({ filePath: config.chatPath || path.join(gatewayDataDir, 'chat.json'), logger: this.logger });
     // other computers asking to join (approved by the owner); kept in memory only
     this.joinRequests = new JoinRequests({ now: () => Date.now() });
     this.appRequestSockets = new Map(); // "app:requestId" -> socket that sent it
@@ -2659,6 +2663,327 @@ class EventBroker {
     }
   }
 
+  // ─── Profile (house, character, look), Room members and chat ─────────────────────────────────────────
+
+  /** This computer's person from local.json "profile": { house, character, theme }, or null when not set or not valid */
+  _readProfile() {
+    try {
+      return HogwartsCast.cleanProfile((readJsonFile(this.localConfigPath) || {}).profile);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /** MailSocket's writable folder on this computer (the one holding config/); crest pictures go in <home>/crests */
+  _homeDir() {
+    return path.dirname(path.dirname(this.localConfigPath));
+  }
+
+  /**
+   * The crest picture the owner put on this computer for a house: { file, type } or null. Only the four house ids are
+   * accepted and the file name is built here, never taken from the request.
+   */
+  _crestFile(house) {
+    const id = HogwartsCast.houseId(house);
+    if (!id || id !== house) return null;
+    const types = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', svg: 'image/svg+xml', webp: 'image/webp' };
+    for (const ext of Object.keys(types)) {
+      const file = path.join(this._homeDir(), 'crests', `${id}.${ext}`);
+      try {
+        const st = fs.statSync(file);
+        if (st.isFile() && st.size > 0 && st.size <= 5 * 1024 * 1024) return { file, type: types[ext] };
+      } catch (_) { /* not there: try the next kind */ }
+    }
+    return null;
+  }
+
+  /** Lines of <home>/quotes.txt (at most 500 lines of 300 characters), or null when there is no such file */
+  _ownQuotes() {
+    try {
+      const file = path.join(this._homeDir(), 'quotes.txt');
+      const st = fs.statSync(file);
+      if (!st.isFile() || st.size > 512 * 1024) return null;
+      const lines = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/)
+        .map(l => l.trim()).filter(l => l && !l.startsWith('#')).map(l => l.slice(0, 300)).slice(0, 500);
+      return lines.length ? lines : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /** { gryffindor: true|false, ... }: which houses have a crest picture on this computer */
+  _crestsAvailable() {
+    const out = {};
+    for (const id of HogwartsCast.HOUSE_IDS) out[id] = Boolean(this._crestFile(id));
+    return out;
+  }
+
+  /** GET /api/theme/crest/:house: sends the owner's crest picture for that house */
+  _handleCrest(req, res, url) {
+    const fail = (status, error) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error }));
+    };
+    if (req.method !== 'GET' && req.method !== 'HEAD') return fail(405, 'Use GET');
+    let house = '';
+    try { house = decodeURIComponent(url.pathname.slice('/api/theme/crest/'.length)); } catch (_) { house = ''; }
+    const crest = this._crestFile(house);
+    if (!crest) return fail(404, 'There is no crest picture for that house on this computer.');
+    let data;
+    try { data = fs.readFileSync(crest.file); } catch (_) { return fail(404, 'The crest picture could not be read.'); }
+    res.writeHead(200, {
+      'Content-Type': crest.type,
+      'Content-Length': data.length,
+      'Cache-Control': 'no-cache',
+      'X-Content-Type-Options': 'nosniff',
+      // an SVG opened on its own must not run scripts in the dashboard's address
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
+    });
+    return res.end(req.method === 'HEAD' ? undefined : data);
+  }
+
+  /** 'Claude-Pc28' -> 'Pc28': the computer (Room member) a computer key belongs to */
+  _memberOfInstance(instanceId) {
+    const s = String(instanceId || '');
+    const i = s.indexOf('-');
+    const m = i > 0 ? s.slice(i + 1) : '';
+    return m && m.toLowerCase() !== 'host' ? m : null; // "host" is the host's own member id
+  }
+
+  _chatSeenRecently(member) {
+    const t = this._chatSeen && this._chatSeen.get(String(member).toLowerCase());
+    return Boolean(t && Date.now() - t < 2 * 60 * 1000);
+  }
+
+  /**
+   * Everyone in this Room: the host (always online) and one member per joined computer (from the computer keys; several
+   * keys of one computer are one member). name = the character when known, else the computer's label.
+   */
+  _roomMembers() {
+    const hostProfile = this._readProfile();
+    const hostLabel = require('os').hostname();
+    const members = [{
+      member: 'host',
+      name: hostProfile ? hostProfile.character : hostLabel,
+      house: hostProfile ? hostProfile.house : null,
+      character: hostProfile ? hostProfile.character : null,
+      label: hostLabel,
+      online: true
+    }];
+    const computers = new Map();
+    for (const k of this.agentKeys.list()) {
+      const member = this._memberOfInstance(k.id);
+      if (!member) continue;
+      const e = computers.get(member.toLowerCase()) || { member, label: k.label, ids: [] };
+      e.ids.push(k.id);
+      computers.set(member.toLowerCase(), e);
+    }
+    for (const e of computers.values()) {
+      const p = this.chatStore.getProfile(e.member);
+      members.push({
+        member: e.member,
+        name: p ? p.character : e.label,
+        house: p ? p.house : null,
+        character: p ? p.character : null,
+        label: e.label,
+        online: e.ids.some(id => this._remoteSeenRecently(id)) || this._chatSeenRecently(e.member)
+      });
+    }
+    return members;
+  }
+
+  /** What `me` sees: { ok, me, members, messages (id > since, last 200 at most) } */
+  _chatView(me, since) {
+    const n = Number.parseInt(since, 10);
+    return { ok: true, me, members: this._roomMembers(), messages: this.chatStore.listFor(me, Number.isFinite(n) && n > 0 ? n : 0) };
+  }
+
+  /** Checks "to" (null = the Room) and saves a message from `from`; tells this host's dashboards */
+  _postChatMessage(from, body) {
+    const bad = (msg) => { const e = new Error(msg); e.statusCode = 400; return e; };
+    if (!body || typeof body !== 'object') throw bad('Write a message first.');
+    const members = this._roomMembers();
+    const me = members.find(m => m.member === from);
+    let to = null;
+    if (body.to !== undefined && body.to !== null && body.to !== '') {
+      if (typeof body.to !== 'string') throw bad('Say who the message is for.');
+      const target = members.find(m => m.member === body.to) || members.find(m => m.member.toLowerCase() === body.to.toLowerCase());
+      if (!target) throw bad('That person is not in this Room any more.');
+      if (target.member === from) throw bad('You cannot send a one-to-one message to yourself.');
+      to = target.member;
+    }
+    const message = this.chatStore.add({ from, fromName: me ? me.name : from, fromHouse: me ? me.house : null, to, text: body.text });
+    // no text in the event: a one-to-one message between two other computers is not for the host's dashboard
+    this.broadcastDashboardEvent('CHAT_MESSAGE', { id: message.id, from: message.from, to: message.to });
+    return message;
+  }
+
+  /** The host this computer joined (config/remote.json): { url, token, host } when usable, else null */
+  _joinedTeam() {
+    try {
+      const TeamConfig = require('../setup/TeamConfig');
+      const file = TeamConfig.readTeamFile(path.dirname(this.localConfigPath));
+      if (!file.exists || file.error || !file.data) return null;
+      const { checkRemoteUrl } = require('../mcp/RemoteMcpServer');
+      const checked = checkRemoteUrl(file.data.url, {});
+      if (checked.error) return null;
+      const token = Object.values(file.data.tokens || {}).find(t => typeof t === 'string' && t.startsWith('msk_'));
+      if (!token) return null;
+      return { url: checked.url, token, host: TeamConfig.hostOf(checked.url) };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /** Calls the host's /api/v1/chat with this computer's key. Throws an Error with a plain message and a status. */
+  async _hostChatCall(team, method, apiPath, body, timeoutMs = 8000) {
+    const fail = (status, msg) => { const e = new Error(msg); e.statusCode = status; return e; };
+    let r;
+    try {
+      r = await fetch(team.url + apiPath, {
+        method,
+        headers: { Authorization: `Bearer ${team.token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+    } catch (_) {
+      throw fail(502, "Can't reach the host computer for the chat. Check that it is on, MailSocket is running there, and remote access is on.");
+    }
+    let json = null;
+    try { json = await r.json(); } catch (_) { /* not MailSocket */ }
+    if (r.status === 404) throw fail(502, 'The host runs an older MailSocket without chat. Update MailSocket on the host.');
+    if (!json) throw fail(502, 'The host did not answer like MailSocket. Its address may have changed: join the team again.');
+    if (r.status === 401) throw fail(502, "The host did not accept this computer's key (it was removed or replaced). Join the team again.");
+    if (!r.ok || json.ok === false) {
+      const status = r.status === 429 ? 429 : r.status >= 500 ? 502 : 400;
+      throw fail(status, typeof json.error === 'string' ? json.error : `The host answered with an error (HTTP ${r.status}).`);
+    }
+    return json;
+  }
+
+  /** Character names other people in this Room already use (on a joined computer: asked from the host) */
+  async _roomTaken() {
+    const team = this._joinedTeam();
+    if (team) {
+      try {
+        const json = await this._hostChatCall(team, 'GET', `/api/v1/chat?since=${Number.MAX_SAFE_INTEGER}`, null, 4000);
+        return (Array.isArray(json.members) ? json.members : []).filter(m => m && m.member !== json.me && typeof m.character === 'string').map(m => m.character);
+      } catch (_) {
+        return []; // the host is not reachable now: the house default is fine
+      }
+    }
+    return this._roomMembers().filter(m => m.member !== 'host' && m.character).map(m => m.character);
+  }
+
+  /** GET/PUT /api/profile (the caller already checked owner, and for PUT this computer + Origin) */
+  async _handleProfile(req, res, readJsonBody) {
+    const send = (status, payload) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(payload));
+    };
+    try {
+      if (req.method === 'GET') {
+        return send(200, {
+          ok: true,
+          profile: this._readProfile(),
+          houses: HogwartsCast.HOUSES,
+          cast: HogwartsCast.CAST,
+          taken: await this._roomTaken(),
+          crests: this._crestsAvailable()
+        });
+      }
+      if (req.method !== 'PUT') return send(405, { ok: false, error: 'Use GET or PUT' });
+      let body;
+      try { body = await readJsonBody(); } catch (_) { return send(400, { ok: false, error: 'The request was not valid JSON.' }); }
+      // only needed when the server picks the character (a house without one)
+      const needsTaken = body && typeof body === 'object' && body.house && !body.character;
+      const taken = needsTaken ? await this._roomTaken() : [];
+      const saved = HogwartsCast.applyProfileChange(this._readProfile(), body, taken);
+      const { updateLocalConfig } = require('../config/ConfigLoader');
+      updateLocalConfig((cfg) => { cfg.profile = saved; return cfg; }, { localPath: this.localConfigPath });
+      this.broadcastDashboardEvent('PROFILE_CHANGED', { profile: saved });
+      return send(200, { ok: true, profile: saved });
+    } catch (err) {
+      return send(err.statusCode || 400, { ok: false, error: err.message });
+    }
+  }
+
+  /** /api/chat on this computer's dashboard: the host's own chat, or passed on to the host when this computer joined one */
+  async _handleChat(req, res, url, readJsonBody) {
+    const send = (status, payload) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(payload));
+    };
+    try {
+      if (req.method !== 'GET' && req.method !== 'POST') return send(405, { ok: false, error: 'Use GET or POST' });
+      let body = null;
+      if (req.method === 'POST') {
+        try { body = await readJsonBody(); } catch (_) { return send(400, { ok: false, error: 'The request was not valid JSON.' }); }
+      }
+      const team = this._joinedTeam();
+      if (!team) {
+        // this computer is its own Room
+        if (req.method === 'GET') return send(200, { ...this._chatView('host', url.searchParams.get('since')), joined: false, host: null });
+        return send(200, { ok: true, message: this._postChatMessage('host', body) });
+      }
+      // joined: the host keeps the chat. This computer's house and character go along so the host can show them.
+      const profile = this._readProfile();
+      if (req.method === 'GET') {
+        const q = new URLSearchParams();
+        const n = Number.parseInt(url.searchParams.get('since'), 10);
+        q.set('since', String(Number.isFinite(n) && n > 0 ? n : 0));
+        if (profile) { q.set('house', profile.house); q.set('character', profile.character); }
+        const json = await this._hostChatCall(team, 'GET', `/api/v1/chat?${q}`);
+        return send(200, { ok: true, me: json.me, members: json.members || [], messages: json.messages || [], joined: true, host: team.host });
+      }
+      const json = await this._hostChatCall(team, 'POST', '/api/v1/chat', {
+        text: body && body.text,
+        to: body && body.to,
+        profile: profile ? { house: profile.house, character: profile.character } : undefined
+      });
+      if (json.message) this.broadcastDashboardEvent('CHAT_MESSAGE', { id: json.message.id, from: json.message.from, to: json.message.to });
+      return send(200, { ok: true, message: json.message || null });
+    } catch (err) {
+      return send(err.statusCode || 400, { ok: false, error: err.message });
+    }
+  }
+
+  /** /api/v1/chat on the host: a person on a joined computer, signed in with one of that computer's keys */
+  async _handleChatV1(req, res, url, identity, readJsonBody) {
+    const send = (status, payload) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(payload));
+    };
+    try {
+      if (!identity.ok) {
+        this.metrics.authFailures++;
+        return send(401, { ok: false, error: "This computer is not allowed to chat here: its key is missing, wrong, or was removed or replaced. Join the team again." });
+      }
+      // chat is between people on computers: the owner key and AI helper type keys are not a computer
+      const member = identity.instance && !identity.isShared ? this._memberOfInstance(identity.instance) : null;
+      if (!member) return send(403, { ok: false, error: "Chat here is only for joined computers. Use one of this computer's keys from its team settings." });
+      if (req.method !== 'GET' && req.method !== 'POST') return send(405, { ok: false, error: 'Use GET or POST' });
+      if (!this._chatSeen) this._chatSeen = new Map();
+      this._chatSeen.set(member.toLowerCase(), Date.now());
+      // the house and character that computer uses (shown to everyone in the Room); ignored when not valid
+      const remember = (p) => {
+        const clean = HogwartsCast.cleanProfile(p);
+        if (clean) this.chatStore.setProfile(member, { house: clean.house, character: clean.character });
+      };
+      if (req.method === 'GET') {
+        if (url.searchParams.get('house')) remember({ house: url.searchParams.get('house'), character: url.searchParams.get('character') });
+        return send(200, this._chatView(member, url.searchParams.get('since')));
+      }
+      let body;
+      try { body = await readJsonBody(); } catch (_) { return send(400, { ok: false, error: 'The request was not valid JSON.' }); }
+      if (body && body.profile) remember(body.profile);
+      return send(200, { ok: true, message: this._postChatMessage(member, body) });
+    } catch (err) {
+      return send(err.statusCode || 400, { ok: false, error: err.message });
+    }
+  }
+
   async _handleRemoteV1(req, res, url, identity, readJsonBody) {
     const send = (status, payload) => {
       res.writeHead(status, { 'Content-Type': 'application/json' });
@@ -2806,7 +3131,7 @@ class EventBroker {
         }
       } catch (_) {}
     }
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
     if (req.method === 'OPTIONS') {
@@ -2962,6 +3287,46 @@ class EventBroker {
     if (url.pathname === '/api/agent-keys' || url.pathname.startsWith('/api/agent-keys/')) {
       if (denyUnlessOwner()) return;
       return this._handleAgentKeys(req, res, url, readJsonBody);
+    }
+
+    // ─── Profile: this computer's house, character and look (owner; changes only in MailSocket on this computer) ───
+    // GET /api/profile -> { ok, profile|null, houses, cast, taken, crests }     PUT /api/profile { house?, character?, theme? }
+    if (url.pathname === '/api/profile') {
+      if (denyUnlessOwner()) return;
+      if (req.method === 'PUT' && (!this.isLocalBrowserRequest(req) || !req.headers.origin)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: false, error: 'This can only be done in MailSocket on this computer.' }));
+      }
+      return this._handleProfile(req, res, readJsonBody);
+    }
+
+    // ─── House crest pictures the owner put in <home>/crests (never shipped with the app): GET /api/theme/crest/:house ───
+    // (the read-only gate above already asks a remote viewer for a key)
+    if (url.pathname.startsWith('/api/theme/crest/')) {
+      return this._handleCrest(req, res, url);
+    }
+
+    // ─── The owner's own footer quotes: <home>/quotes.txt, one per line (never shipped with the app) ───
+    if (req.method === 'GET' && url.pathname === '/api/theme/quotes') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, quotes: this._ownQuotes() }));
+    }
+
+    // ─── Chat on this computer's dashboard (owner): GET /api/chat?since=<id>, POST /api/chat { text, to? } ───
+    // On a joined computer these are passed on to the host; otherwise this computer is its own Room.
+    if (url.pathname === '/api/chat') {
+      if (denyUnlessOwner()) return;
+      if (req.method === 'POST' && (!this.isLocalBrowserRequest(req) || !req.headers.origin)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: false, error: 'This can only be done in MailSocket on this computer.' }));
+      }
+      return this._handleChat(req, res, url, readJsonBody);
+    }
+
+    // ─── Chat for joined computers (a person on another computer, signed in with one of that computer's keys) ───
+    // GET /api/v1/chat?since=<id>[&house=&character=], POST /api/v1/chat { text, to?, profile?: { house, character } }
+    if (url.pathname === '/api/v1/chat') {
+      return this._handleChatV1(req, res, url, resolveHttpIdentity(), readJsonBody);
     }
 
     // Project scope: ?project=<id> (default project when omitted). POST bodies may
@@ -3459,6 +3824,8 @@ class EventBroker {
           // this computer's team (Phase 5): joined, host name and AI helpers; never the keys
           // joined only with a usable file (a damaged one means the AI helpers use this computer's own board)
           team: (({ joined, host, agents, fileProblem }) => ({ joined: joined && !fileProblem, host, agents, damaged: Boolean(fileProblem) }))(this._teamStatus()),
+          // this computer's person: { house, character, theme } or null (the dashboard then asks "Which house are you in?")
+          profile: this._readProfile(),
           project: { id: ctx.id, name: ctx.name, isDefault: ctx.isDefault, headerFormat: ctx.def.headerFormat || 'broker' },
           defaultProject: this.defaultProjectId,
           projects: this.listProjects(),

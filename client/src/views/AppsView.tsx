@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { client } from '../api';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { useTheme } from '../theme/ThemeContext';
 
 interface AppRow {
   name: string;
@@ -43,6 +44,7 @@ function ago(ms: number | null): string {
 }
 
 export const AppsView: React.FC = () => {
+  const { t } = useTheme();
   const [apps, setApps] = useState<AppRow[]>([]);
   const [log, setLog] = useState<LogRow[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -107,7 +109,7 @@ export const AppsView: React.FC = () => {
   return (
     <div className="content-view" style={{ maxWidth: '900px', margin: '0 auto' }}>
       <div className="section-header">
-        <h2 className="section-title">Apps</h2>
+        <h2 className="section-title">{t('page.apps', 'Apps')}</h2>
         <p style={{ fontSize: '13px', color: 'var(--text-muted)', marginTop: '4px' }}>
           Applications that ask an AI a question over the socket. They get their own token, can only chat (no board, no mailbox), and are answered by a Claude or Antigravity chat that runs <code>npm run app-watch</code>.
         </p>

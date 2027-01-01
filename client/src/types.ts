@@ -345,6 +345,71 @@ export interface SystemSnapshot {
     /** true when the team settings file exists but cannot be used (joined is false then) */
     damaged?: boolean;
   } | null;
+  /** This computer's person (house, character, look). null = not chosen yet (the first-run "Which house?" dialog shows). */
+  profile?: Profile | null;
+}
+
+// ─── Houses, characters and chat ─────────────────────────────────
+
+export type HouseId = 'gryffindor' | 'slytherin' | 'ravenclaw' | 'hufflepuff';
+export type ThemeLook = 'default' | 'hogwarts';
+
+export interface House {
+  id: HouseId;
+  name: string;
+  animal: string;
+  colors: { primary: string; accent: string };
+  founder: string;
+  traits: string;
+}
+
+export interface CastMember {
+  name: string;
+  role: 'Student' | 'Professor' | 'Founder' | 'Ghost' | 'Alumnus' | string;
+}
+
+export interface Profile {
+  house: HouseId;
+  character: string;
+  theme: ThemeLook;
+}
+
+export interface ProfileResponse {
+  ok: boolean;
+  profile: Profile | null;
+  houses: House[];
+  cast: Partial<Record<HouseId, CastMember[]>>;
+  /** Character names already used by someone in this Room */
+  taken: string[];
+  /** Houses that have the owner's own crest image on this computer (served at /api/theme/crest/<house>) */
+  crests?: Partial<Record<HouseId, boolean>>;
+}
+
+export interface ChatMember {
+  member: string;
+  name: string;
+  house: HouseId | null;
+  character: string | null;
+  label: string;
+  online: boolean;
+}
+
+export interface ChatMessage {
+  id: number;
+  at: string;
+  from: string;
+  fromName: string;
+  fromHouse: HouseId | null;
+  /** null = the Room (everyone) */
+  to: string | null;
+  text: string;
+}
+
+export interface ChatResponse {
+  ok: boolean;
+  me: string;
+  members: ChatMember[];
+  messages: ChatMessage[];
 }
 
 // ─── Kanban Board Types ───────────────────────────────────────────

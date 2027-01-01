@@ -3,6 +3,7 @@ import { RefreshCw, MessageSquare, AlertCircle, FileText } from 'lucide-react';
 import { ProgressData, TaskBucket } from '../types';
 import { client, getProject, onProjectChange } from '../api';
 import { formatDateTime } from '../format';
+import { useTheme } from '../theme/ThemeContext';
 
 const BUCKETS: TaskBucket[] = ['done', 'built', 'doing', 'blocked', 'todo', 'other'];
 const BUCKET_LABEL: Record<TaskBucket, string> = {
@@ -37,6 +38,7 @@ const ProgressBar: React.FC<{ percent: number | null }> = ({ percent }) => {
 };
 
 export const ProgressView: React.FC = () => {
+  const { t } = useTheme();
   const [data, setData] = useState<ProgressData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -102,7 +104,7 @@ export const ProgressView: React.FC = () => {
   if (!data) {
     return (
       <div className="view-container">
-        <div className="section-header"><h2 className="section-title">Project Progress</h2></div>
+        <div className="section-header"><h2 className="section-title">{t('page.progress', 'Project Progress')}</h2></div>
         <div className="pv-card">{error ? <span style={{ color: 'var(--color-danger)' }}>{error}</span> : 'Loading progress…'}</div>
       </div>
     );
@@ -114,7 +116,7 @@ export const ProgressView: React.FC = () => {
   return (
     <div className="view-container">
       <div className="section-header">
-        <h2 className="section-title">Project Progress</h2>
+        <h2 className="section-title">{t('page.progress', 'Project Progress')}</h2>
         <button className="btn btn-secondary btn-sm" onClick={load} disabled={loading}>
           <RefreshCw size={13} /> <span>{loading ? 'Refreshing…' : 'Refresh'}</span>
         </button>

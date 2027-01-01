@@ -2,12 +2,14 @@ import React from 'react';
 import { Activity, Radio, AlertCircle, CheckCircle2, Clock } from 'lucide-react';
 import { SystemSnapshot } from '../types';
 import { formatDateTime, fullDateTime } from '../format';
+import { useTheme } from '../theme/ThemeContext';
 
 interface ActivityTimelineViewProps {
   snapshot: SystemSnapshot | null;
 }
 
 export const ActivityTimelineView: React.FC<ActivityTimelineViewProps> = ({ snapshot }) => {
+  const { t } = useTheme();
   if (!snapshot) return null;
   const logs = snapshot.logs || [];
 
@@ -17,7 +19,7 @@ export const ActivityTimelineView: React.FC<ActivityTimelineViewProps> = ({ snap
         <div>
           <h2 className="section-title">
             <Activity size={20} />
-            <span>High-Density Activity Timeline</span>
+            <span>{t('page.timeline', 'High-Density Activity Timeline')}</span>
           </h2>
           <p style={{ fontSize: '13px', color: 'var(--text-muted)', marginTop: '4px' }}>
             Sequential event stream of notifications, claims, execution leases, and status transitions.

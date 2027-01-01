@@ -1,6 +1,9 @@
 import React from 'react';
-import { Bot, Mail, BellRing, Activity, Settings, TrendingUp, LayoutGrid, Plug } from 'lucide-react';
+import HouseSaying from './HouseSaying';
+import { Bot, Mail, BellRing, Activity, Settings, TrendingUp, LayoutGrid, Plug, MessageCircle } from 'lucide-react';
 import { SystemSnapshot } from '../types';
+import { useTheme } from '../theme/ThemeContext';
+import { HouseEmblem } from '../theme/HouseEmblem';
 
 export type NavTab = 
   | 'progress'
@@ -15,6 +18,7 @@ export type NavTab =
   | 'ai-usage'
   | 'apps'
   | 'add-agent' 
+  | 'chat'
   | 'settings';
 
 interface SidebarProps {
@@ -28,18 +32,20 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, onTabChange, snapsh
   const totalMessagesCount = snapshot?.mailbox.totalMessages || 0;
 
   const needsYouCount = snapshot?.needsYouCount || 0;
+  const { look, house, character, t } = useTheme();
 
   // Monitoring-only navigation. The broker task queue, logs, usage and agent wizard views still exist
   // in the codebase but are not offered here.
   const navItems = [
-    { id: 'progress', label: 'Progress', icon: TrendingUp },
-    { id: 'needs-you', label: 'Needs You', icon: BellRing, badge: needsYouCount > 0 ? `${needsYouCount}` : undefined },
-    { id: 'board', label: 'Board', icon: LayoutGrid, badge: (snapshot?.board?.taskCount || 0) > 0 ? `${snapshot?.board?.taskCount}` : undefined },
-    { id: 'mailbox', label: 'Mailbox', icon: Mail, badge: totalMessagesCount ? `${totalMessagesCount}` : undefined },
-    { id: 'agents', label: 'AI Agents', icon: Bot, badge: connectedAgentsCount ? `${connectedAgentsCount}` : undefined },
-    { id: 'apps', label: 'Apps', icon: Plug },
-    { id: 'timeline', label: 'Activity', icon: Activity },
-    { id: 'settings', label: 'Settings', icon: Settings },
+    { id: 'progress', label: t('nav.progress', 'Progress'), icon: TrendingUp },
+    { id: 'needs-you', label: t('nav.needs-you', 'Needs You'), icon: BellRing, badge: needsYouCount > 0 ? `${needsYouCount}` : undefined },
+    { id: 'board', label: t('nav.board', 'Board'), icon: LayoutGrid, badge: (snapshot?.board?.taskCount || 0) > 0 ? `${snapshot?.board?.taskCount}` : undefined },
+    { id: 'mailbox', label: t('nav.mailbox', 'Mailbox'), icon: Mail, badge: totalMessagesCount ? `${totalMessagesCount}` : undefined },
+    { id: 'agents', label: t('nav.agents', 'AI Agents'), icon: Bot, badge: connectedAgentsCount ? `${connectedAgentsCount}` : undefined },
+    { id: 'apps', label: t('nav.apps', 'Apps'), icon: Plug },
+    { id: 'timeline', label: t('nav.timeline', 'Activity'), icon: Activity },
+    { id: 'chat', label: t('nav.chat', 'Chat'), icon: MessageCircle },
+    { id: 'settings', label: t('nav.settings', 'Settings'), icon: Settings },
   ];
 
   return (
@@ -47,10 +53,16 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, onTabChange, snapsh
       <div className="sidebar-header">
         <div className="brand-icon">MST</div>
         <div className="brand-text">
-          <h1>Control Center</h1>
+          <h1>{t('app.title', 'Control Center')}</h1>
           <span>Localhost</span>
         </div>
       </div>
+      {look === 'hogwarts' && house && (
+        <div className="sidebar-house">
+          <HouseEmblem house={house.id} size={26} label="" />
+          <span>{character ? `${character} of ${house.name}` : house.name}</span>
+        </div>
+      )}
 
       <nav className="sidebar-nav">
         {navItems.map((item) => {
@@ -72,6 +84,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, onTabChange, snapsh
       </nav>
 
       <div className="sidebar-footer">
+        <HouseSaying />
         {snapshot?.appVersion ? <div>MailSocket {snapshot.appVersion}</div> : null}
         {snapshot?.broker.port ? <div>Broker: ws://{snapshot.broker.host || '127.0.0.1'}:{snapshot.broker.port}</div> : null}
         {(snapshot?.broker.httpPort || window.location.port) ? <div>HTTP API: :{snapshot?.broker.httpPort || window.location.port}</div> : null}

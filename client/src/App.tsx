@@ -19,13 +19,16 @@ import { SystemSnapshot } from './types';
 import { client, promptNewAuthToken, getProject, setProject, onProjectChange, onProjectFallback } from './api';
 import { NewProjectModal } from './components/ProjectDialogs';
 import { Modal } from './components/Modal';
+import { ChatView } from './views/ChatView';
+import { ThemeProvider } from './theme/ThemeContext';
+import { HouseFirstRun } from './components/HouseDialog';
 
 export const App: React.FC = () => {
   const getInitialTab = (): NavTab => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const tabParam = params.get('tab') as NavTab;
-      const validTabs: NavTab[] = ['progress', 'needs-you', 'overview', 'agents', 'tasks', 'board', 'mailbox', 'logs', 'timeline', 'ai-usage', 'apps', 'add-agent', 'settings'];
+      const validTabs: NavTab[] = ['progress', 'needs-you', 'overview', 'agents', 'tasks', 'board', 'mailbox', 'logs', 'timeline', 'ai-usage', 'apps', 'add-agent', 'chat', 'settings'];
       if (tabParam && validTabs.includes(tabParam)) return tabParam;
       const hash = window.location.hash.replace(/^#/, '') as NavTab;
       if (hash && validTabs.includes(hash)) return hash;
@@ -172,6 +175,8 @@ export const App: React.FC = () => {
         return <ActivityTimelineView snapshot={snapshot} />;
       case 'ai-usage':
         return <AiUsageView snapshot={snapshot} onRefresh={refreshSnapshot} />;
+      case 'chat':
+        return <ChatView />;
       case 'add-agent':
         return <AddAgentWizard onAgentAdded={refreshSnapshot} />;
       case 'settings':
@@ -182,6 +187,7 @@ export const App: React.FC = () => {
   };
 
   return (
+    <ThemeProvider profile={snapshot ? snapshot.profile : undefined}>
     <div className="app-container">
       <Sidebar activeTab={activeTab} onTabChange={setActiveTab} snapshot={snapshot} />
       <div className="main-wrapper">
@@ -301,7 +307,10 @@ export const App: React.FC = () => {
           </div>
         </Modal>
       )}
+      {/* First run: "Which house are you in?" (owner only; waits for the other first-run dialogs) */}
+      <HouseFirstRun blocked={showNewProject || !!setupPrompt} onSaved={refreshSnapshot} />
     </div>
+    </ThemeProvider>
   );
 };
 

@@ -7,6 +7,8 @@ import { AgentSetupPanel, ProjectsCard } from '../components/ProjectDialogs';
 import { SetupResult } from '../components/SetupResult';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ZrokSwitch, useZrokStartingPoll } from './AgentsView';
+import { useTheme } from '../theme/ThemeContext';
+import { LookCard } from '../components/LookCard';
 
 // ─── Settings > Team: join another computer's MailSocket ───────
 const JOIN_TEXT_MAX = 16 * 1024;
@@ -79,6 +81,11 @@ const JoinByAddress: React.FC<{ onJoined: (msg: TeamMsg) => void }> = ({ onJoine
   const [address, setAddress] = useState('');
   const [stage, setStage] = useState<JoinStage>({ step: 'enter' });
   const [computer, setComputer] = useState('');
+  // "Name of this computer" starts as this computer's character (e.g. "Hermione Granger") when one is set
+  const { character } = useTheme();
+  useEffect(() => {
+    if (stage.step === 'found' && character) setComputer(c => c || character);
+  }, [stage.step, character]);
   const [picked, setPicked] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -248,6 +255,7 @@ const JoinByAddress: React.FC<{ onJoined: (msg: TeamMsg) => void }> = ({ onJoine
  *  onHostAddressSaved: called with the saved address (null = cleared) after Change > Save. */
 const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddressSaved: (addr: string | null) => void; zrokUrl?: string | null }> = ({ hostAddress, onHostAddressSaved, zrokUrl = null }) => {
   const [team, setTeam] = useState<TeamStatus | null>(null);
+  const { t } = useTheme();
   const [loadError, setLoadError] = useState<string | null>(null);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
@@ -361,7 +369,7 @@ const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddress
   return (
     <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
       <div className="metric-title">
-        <span>Team</span>
+        <span>{t('team.title', 'Team')}</span>
         <Users size={16} color="var(--accent-primary)" />
       </div>
       <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '10px', fontSize: '13px' }}>
@@ -374,7 +382,7 @@ const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddress
         )}
 
         {team && joined && !damaged && !message && (
-          <div>Part of {team.host}'s team ({joinNames(team.agents)}).</div>
+          <div>{t('team.partOf', "Part of {host}'s team ({names}).", { host: team.host || '', names: joinNames(team.agents) })}</div>
         )}
 
         {team && !joined && !damaged && (
@@ -406,7 +414,7 @@ const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddress
 
         {team && showJoinForm && (
           <div style={{ marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-            <strong>Join a team</strong>
+            <strong>{t('team.join', 'Join a team')}</strong>
             {!joined && (
               <span>First set up the AI helpers on this computer (Connect agents below), then enter the host's address.</span>
             )}
@@ -462,7 +470,7 @@ const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddress
             {joined && !damaged && !formOpen && (
               <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setFormOpen(true); setMessage(null); }} disabled={busy}>Join with a new address</button>
             )}
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAskLeave(true)} disabled={busy}>Leave team</button>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAskLeave(true)} disabled={busy}>{t('team.leave', 'Leave team')}</button>
           </div>
         )}
 
@@ -473,9 +481,9 @@ const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddress
 
       {askLeave && (
         <ConfirmDialog
-          title="Leave team"
+          title={t('team.leave', 'Leave team')}
           message={`Leave ${team?.host ? `${team.host}'s` : 'the'} team? Your AI helpers on this computer will go back to this computer's own board after you reopen them. The host owner can remove this computer's key under AI Agents.`}
-          confirmLabel="Leave team"
+          confirmLabel={t('team.leave', 'Leave team')}
           danger
           onConfirm={leave}
           onCancel={() => setAskLeave(false)}
@@ -496,6 +504,7 @@ interface SettingsViewProps {
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProject, onRefresh }) => {
+  const { t } = useTheme();
   const [showToken, setShowToken] = useState(false);
   const [copied, setCopied] = useState(false);
   const [tokenCopied, setTokenCopied] = useState(false);
@@ -610,7 +619,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
         <div>
           <h2 className="section-title">
             <Settings size={20} />
-            <span>System Settings & Operational Topology</span>
+            <span>{t('page.settings', 'System Settings & Operational Topology')}</span>
           </h2>
           <p style={{ fontSize: '13px', color: 'var(--text-muted)', marginTop: '4px' }}>
             Broker network endpoints, filesystem paths, security parameters, and diagnostics.
@@ -715,6 +724,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
         <p style={groupNoteStyle}>Settings for the whole app on this computer; they are the same for every project.</p>
       </div>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '20px', maxWidth: '900px' }}>
+        {/* Look: Default or Hogwarts, plus this computer's house and character (owner only) */}
+        {!notOwner && <LookCard onSaved={() => onRefresh && onRefresh()} />}
+
         {/* Projects list: create / remove projects (the whole app) */}
         <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
           <div className="metric-title">

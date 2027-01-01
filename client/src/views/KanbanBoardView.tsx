@@ -23,6 +23,7 @@ import { SystemSnapshot, BoardTask, BoardColumn, BoardPriority, BoardComment, Ag
 import { client, getProject, getActiveProjectId, onProjectChange } from '../api';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Markdown } from '../components/Markdown';
+import { useTheme } from '../theme/ThemeContext';
 
 interface KanbanBoardViewProps {
   snapshot: SystemSnapshot | null;
@@ -202,6 +203,7 @@ const loadSettings = (projectId: string): BoardSettings => {
 };
 
 export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardId, onClearFocusCard, onOpenMessage }) => {
+  const { t } = useTheme();
   const activeProjectId: string = snapshot?.project?.id || getActiveProjectId();
   const [settings, setSettings] = useState<BoardSettings>(() => loadSettings(activeProjectId));
   const [showSettings, setShowSettings] = useState(false);
@@ -560,7 +562,7 @@ export const KanbanBoardView: React.FC<any> = ({ snapshot, onRefresh, focusCardI
         <div>
           <h2 className="section-title">
             <LayoutGrid size={20} />
-            <span>Kanban Board</span>
+            <span>{t('page.board', 'Kanban Board')}</span>
           </h2>
           <p style={{ fontSize: '13px', color: 'var(--text-muted)', marginTop: '4px' }}>
             Drag-and-drop task board for agent collaboration. {tasks.length} task{tasks.length !== 1 ? 's' : ''} across {columns.length} columns.

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { client, getProject } from '../api';
+import { useTheme } from '../theme/ThemeContext';
 
 export interface NeedsYouItem {
   kind: 'owner_message' | 'decision_needed' | 'blocked_message' | 'blocked_card' | 'stalled_message' | 'loop_suspected' | 'mailbox_edited' | 'app_unanswered'
@@ -52,6 +53,7 @@ interface NeedsYouViewProps {
 }
 
 export const NeedsYouView: React.FC<NeedsYouViewProps> = ({ projectId, refreshKey, onRefresh, onOpenCard, onOpenAgents }) => {
+  const { t } = useTheme();
   const [items, setItems] = useState<NeedsYouItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [replyText, setReplyText] = useState<Record<string, string>>({});
@@ -143,7 +145,7 @@ export const NeedsYouView: React.FC<NeedsYouViewProps> = ({ projectId, refreshKe
   return (
     <div style={{ padding: '12px', maxWidth: '720px', margin: '0 auto' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-        <h2 style={{ margin: 0, fontSize: '1.2rem' }}>Needs You ({items.length})</h2>
+        <h2 style={{ margin: 0, fontSize: '1.2rem' }}>{t('page.needs-you', 'Needs You ({count})', { count: items.length })}</h2>
         <button className="btn btn-secondary" onClick={() => load()} disabled={loading}>
           {loading ? 'Refreshing...' : 'Refresh'}
         </button>

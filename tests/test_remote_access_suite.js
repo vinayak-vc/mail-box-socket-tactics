@@ -189,6 +189,14 @@ function fakeZrok({ installed = true, signedIn = false } = {}) {
       assert.strictEqual(Z.defaultReservedName('VC-AIML'), 'mailsocket-vc-aiml');
     });
 
+    await test('Footer quotes: the owner\'s own quotes.txt is read (comments and blank lines skipped); none without the file', async () => {
+      const none = await request(httpPort, 'GET', '/api/theme/quotes', { token: OWNER });
+      assert.strictEqual(none.json.quotes, null);
+      fs.writeFileSync(path.join(HOME, 'quotes.txt'), '# my favourites\nFirst line\n\n  Second line  \n');
+      const some = await request(httpPort, 'GET', '/api/theme/quotes', { token: OWNER });
+      assert.deepStrictEqual(some.json.quotes, ['First line', 'Second line']);
+    });
+
     await test('Signed in on this computer already: no token needed', async () => {
       zrok.setup.signedIn = true;
       zrok.token = null;
