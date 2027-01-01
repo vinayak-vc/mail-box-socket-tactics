@@ -1,6 +1,6 @@
 {
   "name": "mailboxsockettactics",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "main": "electron/main.js",
   "scripts": {
     "test": "node tests/test_suite.js",
