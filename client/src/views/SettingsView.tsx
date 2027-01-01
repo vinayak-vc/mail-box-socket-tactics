@@ -59,6 +59,191 @@ function teamMessageFor(r: TeamTestResult, host: string, okAgents: TeamTestResul
   }
 }
 
+// ─── Join by the host's address: look up, tick helpers, ask, wait for the host owner ───
+const POLL_MS = 5000;
+const POLL_LIMIT_MS = 15 * 60 * 1000;
+
+/** "mailsocket-host.shares.zrok.io" -> "https://mailsocket-host.shares.zrok.io" (the server checks the rest) */
+const withScheme = (addr: string) => {
+  const a = addr.trim();
+  return !a || /^[a-z][a-z0-9+.-]*:\/\//i.test(a) ? a : `https://${a}`;
+};
+
+type JoinStage =
+  | { step: 'enter' }
+  | { step: 'found'; hostUrl: string; name: string; agents: string[] }
+  | { step: 'waiting'; hostUrl: string; name: string; agents: string[]; code: string };
+
+/** onJoined gets the plain-words result; the Team card shows it (this form closes once the computer has joined) */
+const JoinByAddress: React.FC<{ onJoined: (msg: TeamMsg) => void }> = ({ onJoined }) => {
+  const [address, setAddress] = useState('');
+  const [stage, setStage] = useState<JoinStage>({ step: 'enter' });
+  const [computer, setComputer] = useState('');
+  const [picked, setPicked] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // Denied / ran out: shown until the user asks again
+  const [ended, setEnded] = useState<string | null>(null);
+
+  // Kept in a ref so a new onJoined from the parent does not restart the polling below
+  const onJoinedRef = React.useRef(onJoined);
+  onJoinedRef.current = onJoined;
+  const finishJoined = React.useCallback((r: any, fallbackHost: string) => {
+    onJoinedRef.current(teamMessage({ ok: true, state: r.testState || 'connected', host: r.host || null, agents: r.agents || [], replaced: r.replaced || [] }, fallbackHost));
+  }, []);
+
+  // A request made before this page was opened (or reloaded) is still waiting: pick it up again
+  useEffect(() => {
+    let live = true;
+    client.teamRequestCheck().then((r: any) => {
+      if (!live) return;
+      if (r.state === 'pending') setStage({ step: 'waiting', hostUrl: '', name: r.name || 'the host', agents: [], code: r.code });
+      else if (r.state === 'joined') finishJoined(r, 'the host');
+    }).catch(() => { /* 404 = nothing waiting; anything else shows up when the user asks */ });
+    return () => { live = false; };
+  }, [finishJoined]);
+
+  // Waiting: ask every 3 s. Stops on unmount, on a final answer, on a real error, or after 15 minutes.
+  const waiting = stage.step === 'waiting';
+  const waitingName = waiting ? stage.name : '';
+  useEffect(() => {
+    if (!waiting) return;
+    let stopped = false;
+    let inFlight = false;
+    const startedAt = Date.now();
+    const stop = () => { stopped = true; clearInterval(timer); };
+    // Back to the form (with the same host and ticks, when known) so the user can ask again
+    const backToForm = () => setStage(s => s.step === 'waiting' && s.hostUrl ? { step: 'found', hostUrl: s.hostUrl, name: s.name, agents: s.agents } : { step: 'enter' });
+    const tick = async () => {
+      if (stopped || inFlight) return;
+      if (Date.now() - startedAt > POLL_LIMIT_MS) {
+        stop();
+        backToForm();
+        setEnded('Stopped waiting after 15 minutes. Ask again.');
+        return;
+      }
+      inFlight = true;
+      try {
+        const r: any = await client.teamRequestCheck();
+        if (stopped) return;
+        setError(null);
+        if (r.state === 'joined') { stop(); finishJoined(r, waitingName); }
+        else if (r.state === 'denied') { stop(); backToForm(); setEnded('The host said no.'); }
+        else if (r.state === 'expired') { stop(); backToForm(); setEnded('The request ran out. Ask again.'); }
+      } catch (err: any) {
+        if (stopped) return;
+        setError(err?.message || 'Could not check with the host.');
+        // approved, but the connection test failed: the approval is kept, so keep trying (it often works a moment later)
+        if (err?.data?.approved) return;
+        // other 400 / 404 will not get better by asking again; a dropped connection might
+        if (err?.status === 400 || err?.status === 404) { stop(); backToForm(); }
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = setInterval(tick, POLL_MS);
+    return stop;
+  }, [waiting, waitingName, finishJoined]);
+
+  const lookUp = async () => {
+    const hostUrl = withScheme(address);
+    if (!hostUrl || busy) return;
+    setBusy(true);
+    setError(null);
+    setEnded(null);
+    try {
+      const r = await client.teamLookup(hostUrl);
+      setStage({ step: 'found', hostUrl, name: r.name || r.host || hostUrl, agents: Array.isArray(r.agents) ? r.agents : [] });
+      setPicked([]);
+    } catch (err: any) {
+      setError(err?.message || 'Could not reach that address.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const ask = async () => {
+    if (stage.step !== 'found' || busy || !computer.trim() || picked.length === 0) return;
+    setBusy(true);
+    setError(null);
+    setEnded(null);
+    try {
+      let r: any;
+      try {
+        r = await client.teamRequest(stage.hostUrl, computer.trim(), picked);
+      } catch (err: any) {
+        // already part of another host's team: ask before leaving it
+        if (err?.status === 409 && err?.data?.needsConfirm && window.confirm(err.message)) {
+          r = await client.teamRequest(stage.hostUrl, computer.trim(), picked, true);
+        } else {
+          throw err;
+        }
+      }
+      setStage({ ...stage, step: 'waiting', code: r.code, name: r.name || stage.name });
+    } catch (err: any) {
+      setError(err?.message || 'Could not send the request.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggle = (agent: string) => setPicked(p => p.includes(agent) ? p.filter(a => a !== agent) : [...p, agent]);
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+      {stage.step !== 'waiting' && (
+        <>
+          <label className="form-label" htmlFor="team-join-address" style={{ margin: 0 }}>Host address</label>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            <input id="team-join-address" className="form-input" type="url" value={address} maxLength={300}
+              placeholder="https://mailsocket-host.shares.zrok.io" style={{ flex: '1 1 260px', minWidth: 0 }}
+              onChange={(e) => { setAddress(e.target.value); if (stage.step === 'found') setStage({ step: 'enter' }); }}
+              onKeyDown={(e) => { if (e.key === 'Enter') lookUp(); }} />
+            <button type="button" className="btn btn-secondary btn-sm" onClick={lookUp} disabled={busy || !address.trim()}>
+              {busy && stage.step === 'enter' ? 'Looking up...' : 'Look up'}
+            </button>
+          </div>
+          <span style={{ color: 'var(--text-muted)', fontSize: '12px' }}>
+            Ask the host owner: it is shown on their computer in AI Agents &gt; Use AI helpers on other computers.
+          </span>
+        </>
+      )}
+
+      {stage.step === 'found' && (
+        <>
+          <div>Found {stage.name}. {stage.agents.length ? `Its AI helpers: ${stage.agents.join(', ')}.` : 'It has no AI helpers set up yet.'}</div>
+          <label className="form-label" htmlFor="team-join-computer" style={{ margin: 0 }}>Name of this computer</label>
+          <input id="team-join-computer" className="form-input" type="text" value={computer} maxLength={40}
+            placeholder="e.g. Office laptop" onChange={(e) => setComputer(e.target.value)} />
+          {stage.agents.length > 0 && (
+            <fieldset style={{ border: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '4px' }}>
+              <legend className="form-label" style={{ margin: '0 0 4px 0', padding: 0 }}>Which AI helpers run on this computer?</legend>
+              {stage.agents.map(a => (
+                <label key={a} style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={picked.includes(a)} onChange={() => toggle(a)} />
+                  <span>{a}</span>
+                </label>
+              ))}
+            </fieldset>
+          )}
+          <div>
+            <button type="button" className="btn btn-primary btn-sm" onClick={ask} disabled={busy || !computer.trim() || picked.length === 0}>
+              {busy ? 'Asking...' : 'Ask to join'}
+            </button>
+          </div>
+        </>
+      )}
+
+      {stage.step === 'waiting' && (
+        <div role="status">Waiting for the host to approve. Your code: <strong>{stage.code}</strong>. Check that the host shows the same code.</div>
+      )}
+
+      {ended && <div role="alert" style={{ color: 'var(--color-danger)' }}>{ended}</div>}
+      {error && <div role="alert" style={{ color: 'var(--color-danger)' }}>{error}</div>}
+    </div>
+  );
+};
+
 /** Settings > Team card. hostAddress comes from GET /api/agent-keys (undefined while loading).
  *  onHostAddressSaved: called with the saved address (null = cleared) after Change > Save. */
 const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddressSaved: (addr: string | null) => void; zrokUrl?: string | null }> = ({ hostAddress, onHostAddressSaved, zrokUrl = null }) => {
@@ -69,6 +254,8 @@ const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddress
   const [message, setMessage] = useState<TeamMsg | null>(null);
   // A computer that already joined can still paste a new join text (another helper, or a different host)
   const [formOpen, setFormOpen] = useState(false);
+  // "Or paste a join text": the older way, folded away under the host-address form
+  const [pasteOpen, setPasteOpen] = useState(false);
   // "Address other computers use" > Change (null = not editing)
   const [addrEdit, setAddrEdit] = useState<string | null>(null);
   const [addrBusy, setAddrBusy] = useState(false);
@@ -192,15 +379,11 @@ const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddress
 
         {team && !joined && !damaged && (
           <>
-            <div>Other computers can join this MailSocket. Go to AI Agents &gt; Add a computer to create a join text.</div>
+            <div>Other computers can join this MailSocket. See AI Agents &gt; Use AI helpers on other computers.</div>
             {hostAddress !== undefined && addrEdit === null && (
               <div style={{ color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <span>This computer's address (the other computer connects here): <span className="mono-cell">{hostAddress || 'not set yet'}</span></span>
-                {zrokUrl && zrokUrl === hostAddress ? (
-                  <span>(from remote access)</span>
-                ) : (
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setAddrEdit(hostAddress || ''); setAddrError(null); }}>Change</button>
-                )}
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setAddrEdit(hostAddress || ''); setAddrError(null); }}>Change</button>
               </div>
             )}
             {addrEdit !== null && (
@@ -225,20 +408,32 @@ const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddress
           <div style={{ marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
             <strong>Join a team</strong>
             {!joined && (
-              <span>First set up the AI helpers on this computer (Connect agents below), then paste the join text from the host.</span>
+              <span>First set up the AI helpers on this computer (Connect agents below), then enter the host's address.</span>
             )}
-            <span style={{ color: 'var(--text-muted)' }}>Paste the join text you got from the host computer.</span>
-            <textarea className="form-input" aria-label="Join text" rows={4} value={text} spellCheck={false} autoComplete="off"
-              maxLength={JOIN_TEXT_MAX} onChange={(e) => { setText(e.target.value); setConfirm(null); }}
-              style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px', resize: 'vertical' }} />
-            <input ref={fileRef} type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={openFile} />
-            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => fileRef.current?.click()} disabled={busy}>Open file</button>
-              <button type="button" className="btn btn-primary btn-sm" onClick={() => join(false)} disabled={busy || !text.trim()}>Join</button>
-              {formOpen && joined && !damaged && (
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setFormOpen(false); setText(''); setConfirm(null); }} disabled={busy}>Cancel</button>
-              )}
-            </div>
+            {/* Main way: the host's address. The join text stays below as the other way. */}
+            <JoinByAddress onJoined={(msg) => { setMessage(msg); setFormOpen(false); setPasteOpen(false); load(); }} />
+            <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: 'flex-start' }}
+              aria-expanded={pasteOpen} onClick={() => setPasteOpen(o => !o)} disabled={busy}>
+              {pasteOpen ? 'Hide the join text box' : 'Or paste a join text'}
+            </button>
+            {pasteOpen && (
+              <>
+                <span style={{ color: 'var(--text-muted)' }}>Paste the join text you got from the host computer.</span>
+                <textarea className="form-input" aria-label="Join text" rows={4} value={text} spellCheck={false} autoComplete="off"
+                  maxLength={JOIN_TEXT_MAX} onChange={(e) => { setText(e.target.value); setConfirm(null); }}
+                  style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: '11px', resize: 'vertical' }} />
+                <input ref={fileRef} type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={openFile} />
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => fileRef.current?.click()} disabled={busy}>Open file</button>
+                  <button type="button" className="btn btn-primary btn-sm" onClick={() => join(false)} disabled={busy || !text.trim()}>Join</button>
+                </div>
+              </>
+            )}
+            {formOpen && joined && !damaged && (
+              <div>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setFormOpen(false); setPasteOpen(false); setText(''); setConfirm(null); }} disabled={busy}>Cancel</button>
+              </div>
+            )}
           </div>
         )}
 
@@ -265,7 +460,7 @@ const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddress
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
             {joined && !damaged && <button type="button" className="btn btn-secondary btn-sm" onClick={test} disabled={busy}>Test connection</button>}
             {joined && !damaged && !formOpen && (
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setFormOpen(true); setMessage(null); }} disabled={busy}>Paste a new join text</button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setFormOpen(true); setMessage(null); }} disabled={busy}>Join with a new address</button>
             )}
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAskLeave(true)} disabled={busy}>Leave team</button>
           </div>
@@ -289,6 +484,10 @@ const TeamCard: React.FC<{ hostAddress: string | null | undefined; onHostAddress
     </div>
   );
 };
+
+/** Group headings on the Settings page */
+const groupHeadStyle: React.CSSProperties = { maxWidth: '900px', marginBottom: '12px', scrollMarginTop: '16px' };
+const groupNoteStyle: React.CSSProperties = { fontSize: '13px', color: 'var(--text-muted)', margin: '4px 0 0 0' };
 
 interface SettingsViewProps {
   snapshot: SystemSnapshot | null;
@@ -423,8 +622,100 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
         </button>
       </div>
 
+      {/* Two groups: the selected project, then the whole app on this computer */}
+      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '16px' }}>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => document.getElementById('settings-project')?.scrollIntoView({ behavior: 'smooth' })}>This project</button>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => document.getElementById('settings-app')?.scrollIntoView({ behavior: 'smooth' })}>MailSocket on this computer</button>
+      </div>
+
+      <div id="settings-project" style={groupHeadStyle}>
+        <h3 style={{ margin: 0, fontSize: '16px' }}>This project ({snapshot.project?.name || 'default'})</h3>
+        <p style={groupNoteStyle}>Settings for the project selected at the top.</p>
+      </div>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '20px', maxWidth: '900px' }}>
-        {/* Projects */}
+        {/* Code folder of the selected project (owner only) */}
+          {!notOwner && snapshot.project?.id && !(snapshot.projects || []).find(p => p.id === snapshot.project?.id)?.placeholder && (
+          <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
+            <div className="metric-title">
+              <span>Code folder</span>
+              <FolderKanban size={16} color="var(--accent-primary)" />
+            </div>
+              <div style={{ marginTop: '14px', display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '13px' }}>
+                <label htmlFor="code-folder" className="form-label" style={{ margin: 0 }}>
+                  Code folder (optional) for {snapshot.project.name}
+                </label>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <input
+                    id="code-folder"
+                    type="text"
+                    className="form-input"
+                    value={codeDir}
+                    onChange={(e) => setCodeDir(e.target.value)}
+                    placeholder="Folder with the project's code (a Git project)"
+                    style={{ flex: '1 1 260px', minWidth: 0 }}
+                  />
+                  <button className="btn btn-primary btn-sm" onClick={() => saveCodeDir(snapshot.project!.id)} disabled={codeDirBusy || !codeDir.trim()}>
+                    {codeDirBusy ? 'Saving...' : 'Save'}
+                  </button>
+                  {snapshot.git && snapshot.git.reason !== "Set this project's code folder to see branches and pull requests." && (
+                    <button className="btn btn-secondary btn-sm" onClick={() => saveCodeDir(snapshot.project!.id, true)} disabled={codeDirBusy}>
+                      Clear
+                    </button>
+                  )}
+                </div>
+                {codeDirError && <span role="alert" style={{ fontSize: '12px', color: 'var(--color-danger)' }}>{codeDirError}</span>}
+                {codeDirNote && <span style={{ fontSize: '12px', color: 'var(--color-success)' }}>{codeDirNote}</span>}
+                {snapshot.git && (
+                  <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                    {snapshot.git.ok ? `Git project found, main branch: ${snapshot.git.base}.` : snapshot.git.reason}
+                  </span>
+                )}
+              </div>
+          </div>
+        )}
+
+        {/* Mailbox Storage */}
+        <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
+          <div className="metric-title">
+            <span>Authoritative Mailbox & Locking</span>
+            <FileText size={16} color="var(--color-info)" />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '10px', fontSize: '13px' }}>
+            <div>
+              <span style={{ color: 'var(--text-muted)' }}>Authoritative Path: </span>
+              <strong className="mono-cell">{snapshot.mailbox.path || 'Documentation/TEAM_MAILBOX.md'}</strong>
+            </div>
+            <div>
+              <span style={{ color: 'var(--text-muted)' }}>Header Format: </span>
+              <strong className="mono-cell">{snapshot.mailbox.headerFormat || 'broker'}</strong>
+            </div>
+            <details>
+              <summary style={{ cursor: 'pointer', fontSize: '12px', color: 'var(--accent-primary)' }}>Advanced</summary>
+              {snapshot.mailbox.mutexName && (
+                <div style={{ marginTop: '8px' }}>
+                  <span style={{ color: 'var(--text-muted)' }}>Lock name: </span>
+                  <strong className="mono-cell">{snapshot.mailbox.mutexName}</strong>
+                </div>
+              )}
+              <div style={{ marginTop: '6px' }}>
+                <span style={{ color: 'var(--text-muted)' }}>State store: </span>
+                <strong className="mono-cell">per project (atomic replace)</strong>
+              </div>
+              <div style={{ marginTop: '6px' }}>
+                <span style={{ color: 'var(--text-muted)' }}>Agent registry path: </span>
+                <strong className="mono-cell">data/agent_registry.json</strong>
+              </div>
+            </details>
+          </div>
+        </div>
+      </div>
+
+      <div id="settings-app" style={{ ...groupHeadStyle, marginTop: '32px' }}>
+        <h3 style={{ margin: 0, fontSize: '16px' }}>MailSocket on this computer</h3>
+        <p style={groupNoteStyle}>Settings for the whole app on this computer; they are the same for every project.</p>
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '20px', maxWidth: '900px' }}>
+        {/* Projects list: create / remove projects (the whole app) */}
         <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
           <div className="metric-title">
             <span>Projects</span>
@@ -435,39 +726,61 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
             onNewProject={() => onNewProject && onNewProject()}
             onChanged={() => onRefresh && onRefresh()}
           />
-          {!notOwner && snapshot.project?.id && !(snapshot.projects || []).find(p => p.id === snapshot.project?.id)?.placeholder && (
-            <div style={{ marginTop: '14px', display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '13px' }}>
-              <label htmlFor="code-folder" className="form-label" style={{ margin: 0 }}>
-                Code folder (optional) for {snapshot.project.name}
-              </label>
-              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                <input
-                  id="code-folder"
-                  type="text"
-                  className="form-input"
-                  value={codeDir}
-                  onChange={(e) => setCodeDir(e.target.value)}
-                  placeholder="Folder with the project's code (a Git project)"
-                  style={{ flex: '1 1 260px', minWidth: 0 }}
-                />
-                <button className="btn btn-primary btn-sm" onClick={() => saveCodeDir(snapshot.project!.id)} disabled={codeDirBusy || !codeDir.trim()}>
-                  {codeDirBusy ? 'Saving...' : 'Save'}
-                </button>
-                {snapshot.git && snapshot.git.reason !== "Set this project's code folder to see branches and pull requests." && (
-                  <button className="btn btn-secondary btn-sm" onClick={() => saveCodeDir(snapshot.project!.id, true)} disabled={codeDirBusy}>
-                    Clear
-                  </button>
-                )}
-              </div>
-              {codeDirError && <span role="alert" style={{ fontSize: '12px', color: 'var(--color-danger)' }}>{codeDirError}</span>}
-              {codeDirNote && <span style={{ fontSize: '12px', color: 'var(--color-success)' }}>{codeDirNote}</span>}
-              {snapshot.git && (
-                <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-                  {snapshot.git.ok ? `Git project found, main branch: ${snapshot.git.base}.` : snapshot.git.reason}
-                </span>
-              )}
+        </div>
+
+        {/* Remote access (zrok): lets other computers reach this one */}
+        <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
+          <div className="metric-title">
+            <span>Remote access (zrok)</span>
+            <span className={`status-pill ${zrokStatus === 'CONNECTED' ? 'status-online' : (zrokStatus === 'STARTING' ? 'status-working' : 'status-stopped')} btn-sm`}>
+              {zrokStatus === 'CONNECTED' ? 'On' : zrokStatus === 'STARTING' ? 'Starting...' : zrokStatus === 'ERROR' ? 'Could not start' : 'Off'}
+            </span>
+          </div>
+          <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: '10px' }}>
+            Turn this on so your AI helpers on other computers can reach this computer over the internet.
+          </div>
+          {!notOwner && (
+            <div style={{ marginTop: '10px' }}>
+              <ZrokSwitch zrok={snapshot.zrok} onRefresh={() => onRefresh && onRefresh()} allowTurnOff />
             </div>
           )}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '15px', marginTop: '12px', fontSize: '13px' }}>
+            <div>
+              <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>This computer's address:</div>
+              {zrokStatus === 'CONNECTED' && snapshot.zrok?.publicUrl ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <a 
+                    href={snapshot.zrok.publicUrl} 
+                    target="_blank" 
+                    rel="noreferrer" 
+                    className="mono-cell" 
+                    style={{ color: 'var(--accent-primary)', textDecoration: 'underline' }}
+                  >
+                    {snapshot.zrok.publicUrl}
+                  </a>
+                  <button 
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      if (snapshot.zrok?.publicUrl) copyText(snapshot.zrok.publicUrl, setUrlCopied);
+                    }}
+                  >
+                    {urlCopied ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+              ) : (
+                <span className="text-muted">{zrokStatus === 'STARTING' ? 'Starting remote access...' : 'Not on'}</span>
+              )}
+            </div>
+            <div>
+              <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>zrok sign-in:</div>
+              {/* Never shows the token itself */}
+              <span>{snapshot.zrok?.signedIn ? 'Signed in on this computer' : (snapshot.zrok?.tokenConfigured ? 'Token saved' : 'Not signed in yet')}</span>
+            </div>
+            <div>
+              <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>Forwards to:</div>
+              <span className="mono-cell">{snapshot.zrok?.target || `http://127.0.0.1:${snapshot.broker.httpPort}`}</span>
+            </div>
+          </div>
         </div>
 
         {/* Team: join another computer's MailSocket (owner only, on this computer only) */}
@@ -493,38 +806,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
           </div>
           <SetupResult result={autoSetupResult} />
           <AgentSetupPanel />
-        </div>
-
-        {/* Health (Doctor) */}
-        <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
-          <div className="metric-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span>Health</span>
-            <button className="btn btn-secondary btn-sm" onClick={runHealthChecks} disabled={doctorBusy}>
-              {doctorBusy ? 'Checking...' : 'Re-run'}
-            </button>
-          </div>
-          {doctorError && (
-            <div role="alert" style={{ marginTop: '10px', fontSize: '12px', color: 'var(--color-danger)', display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-              <span>Health check failed: {doctorError}</span>
-              <button className="btn btn-secondary btn-sm" onClick={runHealthChecks} disabled={doctorBusy}>Retry</button>
-            </div>
-          )}
-          {doctorReport && Array.isArray(doctorReport.checks) && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '10px', fontSize: '12px' }}>
-              {doctorReport.checks.map((c: any, idx: number) => (
-                <div key={idx} style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '8px', padding: '6px 8px', borderRadius: 'var(--radius-sm)', background: 'var(--bg-secondary)' }}>
-                  <span>
-                    <strong style={{ color: c.status === 'fail' ? 'var(--color-danger)' : c.status === 'warn' ? 'var(--color-warning)' : 'var(--color-success)' }}>
-                      [{String(c.status || 'pass').toUpperCase()}]
-                    </strong>{' '}
-                    {c.id && <code style={{ fontSize: '11px', opacity: 0.75, marginRight: '6px' }}>{c.id}</code>}
-                    {c.message || c.name}
-                  </span>
-                  {c.fix && <span style={{ color: 'var(--text-muted)' }}>{c.fix}</span>}
-                </div>
-              ))}
-            </div>
-          )}
         </div>
 
         {/* Network & Endpoints */}
@@ -601,94 +882,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onNewProje
           </div>
         </div>
 
-        {/* Remote access (zrok): lets other computers reach this one */}
+        {/* Health (Doctor) */}
         <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
-          <div className="metric-title">
-            <span>Remote access (zrok)</span>
-            <span className={`status-pill ${zrokStatus === 'CONNECTED' ? 'status-online' : (zrokStatus === 'STARTING' ? 'status-working' : 'status-stopped')} btn-sm`}>
-              {zrokStatus === 'CONNECTED' ? 'On' : zrokStatus === 'STARTING' ? 'Starting...' : zrokStatus === 'ERROR' ? 'Could not start' : 'Off'}
-            </span>
+          <div className="metric-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span>Health</span>
+            <button className="btn btn-secondary btn-sm" onClick={runHealthChecks} disabled={doctorBusy}>
+              {doctorBusy ? 'Checking...' : 'Re-run'}
+            </button>
           </div>
-          <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: '10px' }}>
-            Turn this on so your AI helpers on other computers can reach this computer over the internet.
-          </div>
-          {!notOwner && (
-            <div style={{ marginTop: '10px' }}>
-              <ZrokSwitch zrok={snapshot.zrok} onRefresh={() => onRefresh && onRefresh()} allowTurnOff />
+          {doctorError && (
+            <div role="alert" style={{ marginTop: '10px', fontSize: '12px', color: 'var(--color-danger)', display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <span>Health check failed: {doctorError}</span>
+              <button className="btn btn-secondary btn-sm" onClick={runHealthChecks} disabled={doctorBusy}>Retry</button>
             </div>
           )}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '15px', marginTop: '12px', fontSize: '13px' }}>
-            <div>
-              <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>This computer's address:</div>
-              {zrokStatus === 'CONNECTED' && snapshot.zrok?.publicUrl ? (
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <a 
-                    href={snapshot.zrok.publicUrl} 
-                    target="_blank" 
-                    rel="noreferrer" 
-                    className="mono-cell" 
-                    style={{ color: 'var(--accent-primary)', textDecoration: 'underline' }}
-                  >
-                    {snapshot.zrok.publicUrl}
-                  </a>
-                  <button 
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => {
-                      if (snapshot.zrok?.publicUrl) copyText(snapshot.zrok.publicUrl, setUrlCopied);
-                    }}
-                  >
-                    {urlCopied ? 'Copied' : 'Copy'}
-                  </button>
+          {doctorReport && Array.isArray(doctorReport.checks) && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '10px', fontSize: '12px' }}>
+              {doctorReport.checks.map((c: any, idx: number) => (
+                <div key={idx} style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '8px', padding: '6px 8px', borderRadius: 'var(--radius-sm)', background: 'var(--bg-secondary)' }}>
+                  <span>
+                    <strong style={{ color: c.status === 'fail' ? 'var(--color-danger)' : c.status === 'warn' ? 'var(--color-warning)' : 'var(--color-success)' }}>
+                      [{String(c.status || 'pass').toUpperCase()}]
+                    </strong>{' '}
+                    {c.id && <code style={{ fontSize: '11px', opacity: 0.75, marginRight: '6px' }}>{c.id}</code>}
+                    {c.message || c.name}
+                  </span>
+                  {c.fix && <span style={{ color: 'var(--text-muted)' }}>{c.fix}</span>}
                 </div>
-              ) : (
-                <span className="text-muted">{zrokStatus === 'STARTING' ? 'Starting remote access...' : 'Not on'}</span>
-              )}
+              ))}
             </div>
-            <div>
-              <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>zrok sign-in:</div>
-              {/* Never shows the token itself */}
-              <span>{snapshot.zrok?.signedIn ? 'Signed in on this computer' : (snapshot.zrok?.tokenConfigured ? 'Token saved' : 'Not signed in yet')}</span>
-            </div>
-            <div>
-              <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>Forwards to:</div>
-              <span className="mono-cell">{snapshot.zrok?.target || `http://127.0.0.1:${snapshot.broker.httpPort}`}</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Mailbox Storage */}
-        <div className="metric-card" style={{ gridColumn: '1 / -1' }}>
-          <div className="metric-title">
-            <span>Authoritative Mailbox & Locking</span>
-            <FileText size={16} color="var(--color-info)" />
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '10px', fontSize: '13px' }}>
-            <div>
-              <span style={{ color: 'var(--text-muted)' }}>Authoritative Path: </span>
-              <strong className="mono-cell">{snapshot.mailbox.path || 'Documentation/TEAM_MAILBOX.md'}</strong>
-            </div>
-            <div>
-              <span style={{ color: 'var(--text-muted)' }}>Header Format: </span>
-              <strong className="mono-cell">{snapshot.mailbox.headerFormat || 'broker'}</strong>
-            </div>
-            <details>
-              <summary style={{ cursor: 'pointer', fontSize: '12px', color: 'var(--accent-primary)' }}>Advanced</summary>
-              {snapshot.mailbox.mutexName && (
-                <div style={{ marginTop: '8px' }}>
-                  <span style={{ color: 'var(--text-muted)' }}>Lock name: </span>
-                  <strong className="mono-cell">{snapshot.mailbox.mutexName}</strong>
-                </div>
-              )}
-              <div style={{ marginTop: '6px' }}>
-                <span style={{ color: 'var(--text-muted)' }}>State store: </span>
-                <strong className="mono-cell">per project (atomic replace)</strong>
-              </div>
-              <div style={{ marginTop: '6px' }}>
-                <span style={{ color: 'var(--text-muted)' }}>Agent registry path: </span>
-                <strong className="mono-cell">data/agent_registry.json</strong>
-              </div>
-            </details>
-          </div>
+          )}
         </div>
       </div>
     </div>

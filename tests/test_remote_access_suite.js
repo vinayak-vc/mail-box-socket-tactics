@@ -175,6 +175,20 @@ function fakeZrok({ installed = true, signedIn = false } = {}) {
       assert.strictEqual(m.tokenRejected, true);
     });
 
+    await test('zrok: only THIS computer\'s share is used or cleaned up (one zrok account, several computers)', () => {
+      const Z = require('../src/service/ZrokManager');
+      const shares = [
+        { envZId: 'other00001', target: 'http://127.0.0.1:8766', frontendEndpoints: ['mailsocket.shares.zrok.io'], shareToken: 't-other' },
+        { envZId: 'mine000001', target: 'http://127.0.0.1:8766', frontendEndpoints: ['mailbox-28.shares.zrok.io'], shareToken: 't-mine' }
+      ];
+      assert.strictEqual(Z.pickOwnShare(shares, { envZId: 'mine000001', reservedName: 'mailbox-28' }).shareToken, 't-mine');
+      assert.strictEqual(Z.pickOwnShare(shares, { envZId: 'mine000001', reservedName: 'mailbox-2' }), null, 'exact name only');
+      assert.strictEqual(Z.pickOwnShare(shares, { envZId: 'mine000001', reservedName: 'mailsocket' }), null, 'another computer\'s share is never ours');
+      assert.deepStrictEqual(Z.staleShareTokens({ shares }, { envZId: 'mine000001', reservedName: 'mailbox-28', target: 'http://127.0.0.1:8766' }), ['t-mine']);
+      assert.deepStrictEqual(Z.staleShareTokens({ shares }, { envZId: null, reservedName: 'mailsocket', target: 'http://127.0.0.1:8766' }), [], 'unknown computer: delete nothing');
+      assert.strictEqual(Z.defaultReservedName('VC-AIML'), 'mailsocket-vc-aiml');
+    });
+
     await test('Signed in on this computer already: no token needed', async () => {
       zrok.setup.signedIn = true;
       zrok.token = null;

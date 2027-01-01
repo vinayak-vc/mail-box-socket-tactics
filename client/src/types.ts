@@ -169,6 +169,32 @@ export interface TeamTestResult {
   replaced: string[];
 }
 
+/** Answer to Look up (POST /api/team/lookup): the host's name and its AI helpers */
+export interface TeamLookupResult {
+  ok: true;
+  host: string;
+  name: string;
+  agents: string[];
+  version?: string | null;
+}
+
+/** Where an "Ask to join" request stands (POST /api/team/request and /api/team/request/check) */
+export type TeamRequestCheck =
+  | { ok: true; state: 'pending'; code: string; name?: string }
+  | { ok: true; state: 'denied' }
+  | { ok: true; state: 'expired' }
+  | ({ ok: true; state: 'joined'; testState?: TeamTestState } & Omit<TeamTestResult, 'ok' | 'state'>);
+
+/** A computer asking to join this one (GET /api/join-requests). Never holds keys. */
+export interface JoinRequest {
+  id: string;
+  computer: string;
+  agents: string[];
+  /** 4-digit code the other computer also shows */
+  code: string;
+  createdAt: string;
+}
+
 export interface CreateProjectInput {
   name: string;
   id?: string;
@@ -233,6 +259,8 @@ export interface ProjectsResponse {
 
 export interface SystemSnapshot {
   timestamp: string;
+  /** MailSocket version running on this computer, e.g. "1.2.2" */
+  appVersion?: string;
   /** Project this snapshot is scoped to */
   project?: { id: string; name: string; isDefault: boolean; headerFormat: string };
   defaultProject?: string;

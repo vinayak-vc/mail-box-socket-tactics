@@ -3,7 +3,7 @@ import { client, getProject } from '../api';
 
 export interface NeedsYouItem {
   kind: 'owner_message' | 'decision_needed' | 'blocked_message' | 'blocked_card' | 'stalled_message' | 'loop_suspected' | 'mailbox_edited' | 'app_unanswered'
-    | 'done_no_evidence' | 'pr_waiting_merge' | 'pr_merged_not_done';
+    | 'done_no_evidence' | 'pr_waiting_merge' | 'pr_merged_not_done' | 'join_request';
   audience?: 'owner' | 'between_agents';
   id: string;
   sender: string;
@@ -22,11 +22,18 @@ export interface NeedsYouItem {
   title?: string;
   cardId?: string;
   prUrl?: string;
+  // join_request: another computer asked to join this one (approved in AI Agents)
+  requestId?: string;
+  computer?: string;
+  agents?: string[];
+  code?: string;
 }
 
 const ACTION_KINDS = new Set(['loop_suspected', 'mailbox_edited', 'app_unanswered']);
 // Items about a board card's code (branch, pull request, evidence): shown in their own group, with no reply box
 const CODE_KINDS = new Set(['done_no_evidence', 'pr_waiting_merge', 'pr_merged_not_done']);
+// Computers asking to join: shown in their own small group, answered in AI Agents
+const JOIN_KINDS = new Set(['join_request']);
 const CODE_TITLES: Record<string, string> = {
   done_no_evidence: 'Card done without evidence',
   pr_waiting_merge: 'Pull request waiting for your merge',
@@ -40,9 +47,11 @@ interface NeedsYouViewProps {
   onRefresh?: () => void;
   /** Opens the card on the board (App switches to the Board tab) */
   onOpenCard?: (cardId: string) => void;
+  /** Opens the AI Agents tab (where join requests are approved) */
+  onOpenAgents?: () => void;
 }
 
-export const NeedsYouView: React.FC<NeedsYouViewProps> = ({ projectId, refreshKey, onRefresh, onOpenCard }) => {
+export const NeedsYouView: React.FC<NeedsYouViewProps> = ({ projectId, refreshKey, onRefresh, onOpenCard, onOpenAgents }) => {
   const [items, setItems] = useState<NeedsYouItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [replyText, setReplyText] = useState<Record<string, string>>({});
@@ -208,7 +217,16 @@ export const NeedsYouView: React.FC<NeedsYouViewProps> = ({ projectId, refreshKe
             </div>
           </div>
         ))}
-        {items.filter((i) => !ACTION_KINDS.has(i.kind) && !CODE_KINDS.has(i.kind)).map((item) => (
+        {items.filter((i) => JOIN_KINDS.has(i.kind)).map((item) => (
+          <div key={`${item.kind}-${item.requestId || item.id}`} className="card" data-testid={`needs-you-${item.kind}`} style={{ padding: '12px' }}>
+            <div style={{ marginBottom: '6px' }}><strong>A computer wants to join</strong></div>
+            <p style={{ margin: '0 0 10px 0', wordBreak: 'break-word' }}>{item.summary}</p>
+            {onOpenAgents && (
+              <button className="btn btn-secondary" onClick={onOpenAgents}>Open AI Agents</button>
+            )}
+          </div>
+        ))}
+        {items.filter((i) => !ACTION_KINDS.has(i.kind) && !CODE_KINDS.has(i.kind) && !JOIN_KINDS.has(i.kind)).map((item) => (
           <div key={`${item.kind}-${item.id}`} className="card" style={{ padding: '12px' }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', justifyContent: 'space-between', marginBottom: '6px' }}>
               <strong>{item.id}</strong>

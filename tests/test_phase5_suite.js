@@ -93,11 +93,16 @@ function makeBroker(root, name, ports, extra = {}) {
       assert.strictEqual(list.json.hostAddress, hostUrl);
     });
 
-    await test('Host: an address sent from another computer is ignored; a connected tunnel address wins', async () => {
+    await test('Host: an address sent from another computer is ignored; a saved address wins over the tunnel\'s', async () => {
       await request(hh, 'POST', '/api/agent-keys/Claude-Laptop/rotate', { token: HOST_OWNER, body: { hostAddress: 'https://elsewhere.ts.net' }, headers: { 'X-Forwarded-For': '1.2.3.4' } });
       assert.strictEqual((await request(hh, 'GET', '/api/agent-keys', { token: HOST_OWNER })).json.hostAddress, hostUrl);
       fakeZrok.status = 'CONNECTED';
+      // the owner's saved address is their explicit choice (e.g. a corrected address): it stays
+      assert.strictEqual((await request(hh, 'GET', '/api/agent-keys', { token: HOST_OWNER })).json.hostAddress, hostUrl);
+      // with nothing saved, the connected tunnel's address is used
+      await request(hh, 'PUT', '/api/agent-keys/host-address', { token: HOST_OWNER, body: { hostAddress: '' }, headers: { Origin: hostUrl } });
       assert.strictEqual((await request(hh, 'GET', '/api/agent-keys', { token: HOST_OWNER })).json.hostAddress, 'https://abc.share.zrok.io');
+      await request(hh, 'PUT', '/api/agent-keys/host-address', { token: HOST_OWNER, body: { hostAddress: hostUrl }, headers: { Origin: hostUrl } });
       fakeZrok.status = 'DISCONNECTED';
       // the rotate above replaced the laptop's key: make a fresh join text for the next tests
       const r = await request(hh, 'POST', '/api/agent-keys/Claude-Laptop/rotate', { token: HOST_OWNER });

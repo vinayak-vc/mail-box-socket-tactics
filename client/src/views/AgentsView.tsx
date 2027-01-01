@@ -20,7 +20,7 @@ import {
   Copy,
   Download
 } from 'lucide-react';
-import { Agent, SystemSnapshot, AgentKey } from '../types';
+import { Agent, SystemSnapshot, AgentKey, JoinRequest } from '../types';
 import { client, onProjectChange } from '../api';
 import { Modal } from '../components/Modal';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -70,8 +70,9 @@ type ZrokInfo = SystemSnapshot['zrok'];
 
 /** The address the other computer connects to: the live zrok address when it is on, else the saved one */
 export function effectiveHostAddress(zrok: ZrokInfo | undefined, saved: string | null | undefined): string | null {
-  if (zrok && zrok.status === 'CONNECTED' && zrok.publicUrl) return zrok.publicUrl;
-  return saved || null;
+  // the server's answer (GET /api/agent-keys) already puts a saved address first; zrok's link only fills a gap
+  if (saved) return saved;
+  return zrok && zrok.status === 'CONNECTED' && zrok.publicUrl ? zrok.publicUrl : null;
 }
 
 /** While zrok is starting, refresh the snapshot every 3 s (at most 60 s) so the address shows up without a reload.
@@ -302,11 +303,7 @@ const AddComputerModal: React.FC<{ defaultType: string; knownAddress: string | n
               <div className="form-label">{HOST_ADDRESS_LABEL}</div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '13px' }}>
                 <span className="mono-cell" style={{ overflowWrap: 'anywhere' }}>{knownAddress}</span>
-                {zrok && zrok.status === 'CONNECTED' && zrok.publicUrl === knownAddress ? (
-                  <span style={{ color: 'var(--text-muted)' }}>(from remote access)</span>
-                ) : (
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setAddress(knownAddress); setChanging(true); }}>Change</button>
-                )}
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setAddress(knownAddress); setChanging(true); }}>Change</button>
               </div>
             </div>
           ) : (
@@ -434,6 +431,43 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
     const timer = setInterval(loadComputerKeys, 60000);
     return () => { off(); clearInterval(timer); };
   }, [loadComputerKeys]);
+
+  // Computers asking to join (they typed this computer's address and clicked Ask to join)
+  const [joinRequests, setJoinRequests] = useState<JoinRequest[]>([]);
+  const [joinReqBusy, setJoinReqBusy] = useState<string | null>(null);
+  const [joinReqError, setJoinReqError] = useState<string | null>(null);
+  const [denyFor, setDenyFor] = useState<JoinRequest | null>(null);
+  const loadJoinRequests = React.useCallback(async () => {
+    try {
+      setJoinRequests(await client.listJoinRequests());
+    } catch (err: any) {
+      // Not the owner: there is nothing to approve here
+      if (err?.status === 403) setJoinRequests([]);
+      else setJoinReqError(err?.message || 'Could not load the computers asking to join.');
+    }
+  }, []);
+  useEffect(() => {
+    loadJoinRequests();
+    const off = client.subscribe((eventType) => { if (eventType === 'JOIN_REQUESTS_CHANGED') loadJoinRequests(); });
+    return () => { off(); };
+  }, [loadJoinRequests]);
+
+  const answerJoinRequest = async (req: JoinRequest, approve: boolean) => {
+    setDenyFor(null);
+    setJoinReqBusy(req.id);
+    setJoinReqError(null);
+    try {
+      if (approve) await client.approveJoinRequest(req.id);
+      else await client.denyJoinRequest(req.id);
+    } catch (err: any) {
+      // The server's own words, e.g. "Set this computer's address first..."
+      setJoinReqError(err?.message || (approve ? 'Could not approve.' : 'Could not say no.'));
+    } finally {
+      setJoinReqBusy(null);
+      loadJoinRequests();
+      if (approve) loadComputerKeys();
+    }
+  };
 
   // Remote access (zrok): refresh while it starts, and reload the saved address once it is on
   const zrok = snapshot?.zrok;
@@ -623,10 +657,28 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
               </div>
             )}
             <ol style={{ margin: 0, paddingLeft: '18px', lineHeight: 1.6, color: 'var(--text-secondary)' }}>
-              <li>Click Add a computer on the card of the AI helper you want on the other computer.</li>
               <li>On the other computer: install MailSocket and set up its AI helpers (Settings &gt; Connect agents).</li>
-              <li>There, open Settings &gt; Team &gt; Join a team and paste the join text.</li>
+              <li>There, open Settings &gt; Team, enter this computer's address and click Ask to join.</li>
+              <li>Approve it here (the codes must match).</li>
             </ol>
+            <div style={{ color: 'var(--text-muted)', fontSize: '12px' }}>Or click Add a computer on a helper's card to make a join text.</div>
+            {joinRequests.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' }}>
+                <strong>Computers asking to join</strong>
+                {joinRequests.map(req => (
+                  <div key={req.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', padding: '6px 8px', borderRadius: 'var(--radius-sm)', background: 'var(--bg-secondary)' }}>
+                    <span>{req.computer} wants to join with {joinNames(req.agents || [])}. Code <strong>{req.code}</strong>.</span>
+                    <span style={{ display: 'flex', gap: '8px' }}>
+                      <button type="button" className="btn btn-primary btn-sm" onClick={() => answerJoinRequest(req, true)} disabled={joinReqBusy !== null}>
+                        {joinReqBusy === req.id ? 'Working...' : 'Approve'}
+                      </button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => setDenyFor(req)} disabled={joinReqBusy !== null}>Deny</button>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {joinReqError && <div role="alert" style={{ color: 'var(--color-danger)' }}>{joinReqError}</div>}
           </div>
         </div>
       )}
@@ -824,6 +876,16 @@ export const AgentsView: React.FC<AgentsViewProps> = ({ snapshot, onRefresh }) =
           confirmLabel="New key"
           onConfirm={confirmKeyAction}
           onCancel={() => setPendingKey(null)}
+        />
+      )}
+      {denyFor && (
+        <ConfirmDialog
+          title="Deny this computer?"
+          message={`${denyFor.computer} will not join. It can ask again later.`}
+          confirmLabel="Deny"
+          danger
+          onConfirm={() => answerJoinRequest(denyFor, false)}
+          onCancel={() => setDenyFor(null)}
         />
       )}
       {pendingKey && pendingKey.kind === 'remove' && (

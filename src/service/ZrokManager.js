@@ -8,7 +8,54 @@
 
 const { spawn, execSync, execFileSync, execFile } = require('child_process');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+
+/**
+ * The default share name for THIS computer ("mailsocket-vc-aiml"). One zrok account is often shared by several people's
+ * computers: a common name like "mailsocket" would make them take over each other's address.
+ */
+function defaultReservedName(hostname = os.hostname()) {
+  const slug = String(hostname || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 20).replace(/-+$/, '');
+  return slug ? `mailsocket-${slug}` : 'mailsocket';
+}
+
+/**
+ * The zrok environment id of THIS computer (from zrok's own environment.json), or null when it cannot be read.
+ * Every share in the account overview says which environment made it: only this computer's shares are ever used or
+ * cleaned up, never another computer's on the same account.
+ */
+function ownEnvZId(home = os.homedir()) {
+  for (const dir of ['.zrok2', '.zrok']) {
+    try {
+      const j = JSON.parse(fs.readFileSync(path.join(home, dir, 'environment.json'), 'utf8'));
+      if (j && typeof j.ziti_identity === 'string' && j.ziti_identity.trim()) return j.ziti_identity.trim();
+    } catch (_) { /* not there: try the next one */ }
+  }
+  return null;
+}
+
+/** This computer's share for our reserved name (exact name, this environment only), or null */
+function pickOwnShare(shares, { envZId, reservedName }) {
+  if (!envZId) return null; // not knowing which computer this is: never take a share that could be someone else's
+  const mine = (s) => s.envZId === envZId;
+  const named = (s) => (s.frontendEndpoints || []).some((ep) => String(ep).replace(/^https?:\/\//, '').split('.')[0] === reservedName);
+  return (shares || []).find((s) => mine(s) && named(s)) || null;
+}
+
+/** Share tokens safe to delete as stale: this computer's environment only, and only our name or our exact target */
+function staleShareTokens(overview, { envZId, reservedName, target }) {
+  if (!envZId) return []; // do not know which shares are ours: delete nothing
+  const t = String(target || '').replace(/\/+$/, '');
+  const out = [];
+  for (const s of overview.shares || []) {
+    if (s.envZId !== envZId || !s.shareToken) continue;
+    const sTarget = String(s.target || s.backendProxyEndpoint || '').replace(/\/+$/, '');
+    const named = (s.frontendEndpoints || []).some((ep) => String(ep).replace(/^https?:\/\//, '').split('.')[0] === reservedName);
+    if (named || sTarget === t) out.push(s.shareToken);
+  }
+  return out;
+}
 
 class ZrokManager {
   constructor(options = {}) {
@@ -18,7 +65,9 @@ class ZrokManager {
     this.token = realToken(options.token) || realToken(process.env.ZROK_TOKEN) || null;
     this.enabled = options.enabled !== undefined ? options.enabled : !!this.token;
 
-    this.reservedName = options.reservedName || process.env.ZROK_RESERVED_NAME || 'mailsocket';
+    this.reservedName = options.reservedName || process.env.ZROK_RESERVED_NAME || defaultReservedName();
+    // which zrok environment is this computer (so another computer's shares on the same account are never touched)
+    this.envZId = options.envZId !== undefined ? options.envZId : ownEnvZId();
     this.namespace = options.namespace || 'public';
     this.nameSelection = `${this.namespace}:${this.reservedName}`;
 
@@ -78,6 +127,7 @@ class ZrokManager {
    */
   async ensureEnvironment() {
     if (!this.enabled) return false;
+    if (!this.envZId) this.envZId = ownEnvZId(); // set up since MailSocket started
 
     try {
       const statusOutput = execSync(`"${this.binPath}" status`, {
@@ -102,6 +152,8 @@ class ZrokManager {
           timeout: 15000,
           windowsHide: true
         });
+        // the environment id exists only now (first time zrok is set up on this computer)
+        if (!this.envZId) this.envZId = ownEnvZId();
         return true;
       } catch (err) {
         const detail = String((err && err.stderr) || '').split(this.token).join('***').split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
@@ -227,21 +279,19 @@ class ZrokManager {
       const shares = overview.shares || [];
       const names = overview.names || [];
 
-      // 1. Delete active shares targeting our port or carrying our reserved name
-      for (const share of shares) {
-        const sTarget = (share.target || share.backendProxyEndpoint || '').replace(/\/+$/, '');
-        const hasEndpoint = (share.frontendEndpoints || []).some((ep) => ep.includes(this.reservedName));
-        // Exact target or our reserved name only: matching by port alone could delete someone else's share
-        if ((sTarget === normalizedTarget || hasEndpoint) && share.shareToken) {
-          this.logger.log(`[ZrokManager] Cleaning up stale share '${share.shareToken}' (target: ${sTarget})...`);
-          this.deleteShare(share.shareToken);
-        }
+      // Only THIS computer's shares (its zrok environment), with our name or our exact target. Several computers often
+      // share one zrok account: their shares are never touched.
+      const tokens = staleShareTokens(overview, { envZId: this.envZId, reservedName: this.reservedName, target: normalizedTarget });
+      if (!this.envZId) this.logger.warn('[ZrokManager] Could not tell which zrok shares belong to this computer: none are cleaned up.');
+      for (const token of tokens) {
+        this.logger.log(`[ZrokManager] Cleaning up this computer's stale share '${token}'...`);
+        this.deleteShare(token);
       }
-
-      // 2. Clear any lingering shareToken bound to the reserved name in names
+      // A share token still bound to our reserved name is released only when that share is this computer's own
+      const ownTokens = new Set((shares || []).filter(s => this.envZId && s.envZId === this.envZId).map(s => s.shareToken));
       for (const n of names) {
-        if (n.name === this.reservedName && n.shareToken && n.shareToken !== '-') {
-          this.logger.log(`[ZrokManager] Releasing shareToken '${n.shareToken}' from reserved name '${n.name}'...`);
+        if (n.name === this.reservedName && n.shareToken && n.shareToken !== '-' && ownTokens.has(n.shareToken) && !tokens.includes(n.shareToken)) {
+          this.logger.log(`[ZrokManager] Releasing this computer's share '${n.shareToken}' from name '${n.name}'...`);
           this.deleteShare(n.shareToken);
         }
       }
@@ -365,12 +415,8 @@ class ZrokManager {
         const overview = this.getOverview();
         const shares = overview.shares || [];
 
-        // Check for share targeting our port or matching our reserved name
-        const matchingShare = shares.find((s) => {
-          const sTarget = (s.target || s.backendProxyEndpoint || '').replace(/\/+$/, '');
-          const hasEndpoint = (s.frontendEndpoints || []).some((ep) => ep.includes(this.reservedName));
-          return sTarget.includes(`:${this._targetPort()}`) || hasEndpoint;
-        });
+        // Our own share: this computer's environment and exactly our name (never another computer's share on the port)
+        const matchingShare = pickOwnShare(shares, { envZId: this.envZId, reservedName: this.reservedName });
 
         if (matchingShare) {
           this.shareToken = matchingShare.shareToken;
@@ -469,3 +515,7 @@ class ZrokManager {
 }
 
 module.exports = ZrokManager;
+module.exports.defaultReservedName = defaultReservedName;
+module.exports.ownEnvZId = ownEnvZId;
+module.exports.pickOwnShare = pickOwnShare;
+module.exports.staleShareTokens = staleShareTokens;

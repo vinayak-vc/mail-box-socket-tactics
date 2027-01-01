@@ -33,6 +33,7 @@ const { computeMessageChecksum, detectIntegrityViolations } = require('../domain
 const { computeFlowMetrics } = require('../domain/FlowMetricsService');
 const { ownedBy: workerBelongsTo, isHolder } = require('../domain/TaskDomainService');
 const AgentKeyStore = require('./AgentKeyStore');
+const JoinRequests = require('./JoinRequests');
 const MailboxDomainService = require('../domain/MailboxDomainService');
 const { backupProject } = require('../ops/BackupManager');
 const { runDoctor } = require('../ops/Doctor');
@@ -128,6 +129,8 @@ class EventBroker {
     });
     // Keys for agents on other computers ("Claude-Officelaptop"), made in the dashboard: only their sha256 is stored
     this.agentKeys = new AgentKeyStore({ filePath: config.agentKeysPath || path.join(gatewayDataDir, 'agent_keys.json'), logger: this.logger });
+    // other computers asking to join (approved by the owner); kept in memory only
+    this.joinRequests = new JoinRequests({ now: () => Date.now() });
     this.appRequestSockets = new Map(); // "app:requestId" -> socket that sent it
     this.appSweepIntervalMs = config.appSweepIntervalMs || 1000;
     this.appSweepTimer = null;
@@ -1400,6 +1403,17 @@ class EventBroker {
         summary: `App '${app}' sent ${u.count} request(s) in the last 30 minutes that no AI answered. Open a Claude or Antigravity chat and start npm run app-watch (see the Apps tab).`
       });
     }
+    // Computers asking to join this team wait for the owner (Needs You lists them once, in the default project)
+    for (const r of this.joinRequests.list()) {
+      items.push({
+        kind: 'join_request',
+        requestId: r.id,
+        computer: r.computer,
+        agents: r.agents,
+        code: r.code,
+        summary: `"${r.computer}" wants to join with ${r.agents.join(', ')}. Check that it shows the code ${r.code}, then approve it in AI Agents.`
+      });
+    }
     return items;
   }
 
@@ -2183,19 +2197,21 @@ class EventBroker {
   }
 
   /**
-   * The address another computer uses to reach this one: the remote-access (zrok) link while it is connected, else the
-   * address the owner saved ("Address other computers use", e.g. a tailscale serve https address), else null.
+   * The address another computer uses to reach this one: the address the owner saved (their explicit choice, e.g. a
+   * tailscale serve address, or a corrected zrok address) wins; otherwise the remote-access (zrok) link while it is
+   * connected; else null.
    */
   _hostAddress() {
     try {
-      const z = this.zrokManager ? this.zrokManager.getStatus() : null;
-      if (z && z.status === 'CONNECTED' && z.publicUrl) return String(z.publicUrl).replace(/\/+$/, '');
-    } catch (_) { /* fall back to the saved address */ }
-    try {
       const saved = readJsonFile(this.localConfigPath);
       const addr = saved && saved.team && typeof saved.team.hostAddress === 'string' ? saved.team.hostAddress : null;
-      return addr ? addr.replace(/\/+$/, '') : null;
-    } catch (_) { return null; }
+      if (addr) return addr.replace(/\/+$/, '');
+    } catch (_) { /* fall back to the remote-access address */ }
+    try {
+      const z = this.zrokManager ? this.zrokManager.getStatus() : null;
+      if (z && z.status === 'CONNECTED' && z.publicUrl) return String(z.publicUrl).replace(/\/+$/, '');
+    } catch (_) { /* none */ }
+    return null;
   }
 
   /** Saves "Address other computers use" after the same safety checks the joining computer makes (https, or Tailscale) */
@@ -2268,6 +2284,174 @@ class EventBroker {
       send(200, { ok: true, zrok: this._publicZrokStatus() });
       later(() => z.start());
       return;
+    } catch (err) {
+      return send(err.statusCode || 400, { error: err.message });
+    }
+  }
+
+  /** The three "ask to join" endpoints another computer calls before it has a key (see JoinRequests.js) */
+  async _handleJoinAnonymous(req, res, url, readJsonBody) {
+    const send = (status, payload) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(payload));
+    };
+    try {
+      if (url.pathname === '/api/v1/join/info') {
+        if (!this.joinRequests.allow()) return send(429, { error: 'Too many requests. Wait a minute and try again.' });
+        if (req.method !== 'GET') return send(405, { error: 'Use GET' });
+        // only what the join form needs: this computer's name and its AI helpers (no version, no project details)
+        return send(200, { ok: true, protocol: 1, name: require('os').hostname(), agents: JoinRequests.AGENTS });
+      }
+      if (req.method !== 'POST') return send(405, { error: 'Use POST' });
+      const body = await readJsonBody();
+      // a waiting computer checking its own request (right id and secret) is not counted: only strangers are limited
+      const ownCheck = url.pathname === '/api/v1/join/status' && this.joinRequests.owns(body && body.requestId, body && body.secret);
+      if (!ownCheck && !this.joinRequests.allow()) return send(429, { error: 'Too many requests. Wait a minute and try again.' });
+      if (url.pathname === '/api/v1/join/request') {
+        const made = this.joinRequests.create({ computer: body && body.computer, agents: body && body.agents });
+        this.broadcastDashboardEvent('JOIN_REQUESTS_CHANGED', {});
+        try { this.logger.log({ level: 'INFO', type: 'JOIN_REQUESTED', summary: `A computer called "${String(body.computer).slice(0, 40)}" asked to join` }); } catch (_) { /* logging never blocks */ }
+        return send(200, { ok: true, requestId: made.id, secret: made.secret, code: made.code });
+      }
+      const out = this.joinRequests.status(body && body.requestId, body && body.secret);
+      return send(200, { ok: true, ...out });
+    } catch (err) {
+      return send(400, { error: err.message });
+    }
+  }
+
+  /** Owner answers a computer that asked to join: approve makes its keys (like Add a computer) and hands them over once */
+  async _handleJoinRequests(req, res, url) {
+    const send = (status, payload) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    const parts = url.pathname.split('/').filter(Boolean); // ['api', 'join-requests', id?, 'approve'|'deny'?]
+    try {
+      if (parts.length === 2 && req.method === 'GET') return send(200, { ok: true, requests: this.joinRequests.list() });
+      const id = parts[2] ? decodeURIComponent(parts[2]) : null;
+      if (!id || parts.length !== 4 || req.method !== 'POST') return send(405, { error: 'Not supported' });
+      const r = this.joinRequests.get(id);
+      if (!r || r.state !== 'pending') return send(404, { error: 'That request is gone (it was answered already or ran out after 15 minutes).' });
+      if (parts[3] === 'deny') {
+        this.joinRequests.deny(id);
+        this.broadcastDashboardEvent('JOIN_REQUESTS_CHANGED', {});
+        return send(200, { ok: true });
+      }
+      if (parts[3] !== 'approve') return send(405, { error: 'Not supported' });
+      if (!this._hostAddress()) {
+        return send(409, { error: "Set this computer's address first (turn on remote access, or save a Tailscale address), then approve again." });
+      }
+      // the same keys Add a computer makes. A helper this computer already has a key for (it asked again, e.g. after a
+      // failed first try) gets a NEW key: the old one stops working
+      const keys = [];
+      const fresh = r.agents.filter(agent => !this.agentKeys.get(AgentKeyStore.instanceIdFor(agent, r.computer)));
+      if (fresh.length) keys.push(...this.agentKeys.createMany({ label: r.computer, agents: fresh }).keys);
+      for (const agent of r.agents.filter(a => !fresh.includes(a))) {
+        const { entry, key } = this.agentKeys.rotate(AgentKeyStore.instanceIdFor(agent, r.computer));
+        this._forgetInstance(entry.id);
+        keys.push({ id: entry.id, agent: entry.agent, key });
+      }
+      const made = { keys };
+      const { joinFile } = this._joinFile(made.keys);
+      this.joinRequests.approve(id, joinFile);
+      try { this.logger.log({ level: 'INFO', type: 'JOIN_APPROVED', summary: `Approved "${r.computer}" (${r.agents.join(', ')})` }); } catch (_) { /* logging never blocks */ }
+      this.broadcastDashboardEvent('JOIN_REQUESTS_CHANGED', {});
+      this.broadcastDashboardEvent('AGENT_KEYS_CHANGED', {});
+      return send(200, { ok: true, keys: made.keys.map(k => ({ id: k.id, agent: k.agent })) });
+    } catch (err) {
+      return send(err.statusCode || 400, { error: err.message });
+    }
+  }
+
+  /**
+   * The joining side (this computer asks a host to join). The dashboard cannot call another computer directly, so this
+   * broker does it: look up the host, send the request, then check it until the owner answers. On approval the join text
+   * goes through the same checks as a pasted one (tested first, only saved when the host answers).
+   */
+  async _handleTeamRequest(req, res, url, readJsonBody) {
+    const send = (status, payload) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    const { checkRemoteUrl } = require('../mcp/RemoteMcpServer');
+    const call = async (base, apiPath, body) => {
+      const r = await fetch(base + apiPath, {
+        method: body ? 'POST' : 'GET',
+        headers: body ? { 'Content-Type': 'application/json' } : {},
+        body: body ? JSON.stringify(body) : undefined,
+        redirect: 'error',
+        signal: AbortSignal.timeout(10000)
+      });
+      let json = null;
+      try { json = await r.json(); } catch (_) { /* not MailSocket */ }
+      if (!json) throw new Error('That address did not answer like a MailSocket host. Check the address (it is shown on the host in AI Agents).');
+      if (r.status === 404) throw new Error('The host runs an older MailSocket that cannot take join requests. Update MailSocket on the host, or paste a join text instead.');
+      if (r.status === 429) { const e = new Error(json.error || 'The host is busy.'); e.busy = true; throw e; }
+      if (!r.ok || json.ok === false) throw new Error(json.error || `The host answered with an error (HTTP ${r.status}).`);
+      return json;
+    };
+    const TeamConfig = require('../setup/TeamConfig');
+    const dir = path.dirname(this.localConfigPath);
+    const unreachable = (err) => (err && /fetch failed|abort|timeout|ENOTFOUND|ECONNREFUSED/i.test(String(err.message || err.name || err)))
+      ? "Can't reach that address. Check that the host computer is on, MailSocket is running there, and remote access is on."
+      : err.message;
+    try {
+      const body = await readJsonBody();
+      if (url.pathname === '/api/team/lookup' || url.pathname === '/api/team/request') {
+        const checked = checkRemoteUrl(String((body && body.hostUrl) || '').trim(), {});
+        if (checked.error) return send(400, { error: checked.error });
+        let info;
+        try { info = await call(checked.url, '/api/v1/join/info'); } catch (err) { return send(400, { error: unreachable(err) }); }
+        if (url.pathname === '/api/team/lookup') return send(200, { ok: true, host: checked.url, name: info.name, agents: info.agents, version: info.version || null });
+        // already part of ANOTHER host's team: ask first (like pasting a join text does)
+        const current = TeamConfig.readTeamFile(dir);
+        const originOf = (u) => { try { return new URL(String(u)).origin; } catch (_) { return null; } };
+        if (current.exists && current.data && originOf(current.data.url) && originOf(current.data.url) !== originOf(checked.url) && !(body && body.replace === true)) {
+          const currentHost = TeamConfig.hostOf(current.data.url);
+          const newHost = TeamConfig.hostOf(checked.url);
+          return send(409, { needsConfirm: true, currentHost, newHost, error: `This computer is already part of ${currentHost}'s team. Joining ${newHost} will leave that team.` });
+        }
+        let made;
+        try { made = await call(checked.url, '/api/v1/join/request', { computer: body.computer, agents: body.agents }); } catch (err) { return send(400, { error: unreachable(err) }); }
+        // remembered in memory until answered: the secret never goes to the dashboard
+        this._pendingJoin = { hostUrl: checked.url, requestId: made.requestId, secret: made.secret, code: made.code, name: info.name };
+        return send(200, { ok: true, state: 'pending', code: made.code, name: info.name });
+      }
+      // POST /api/team/request/check
+      const p = this._pendingJoin;
+      if (!p) return send(404, { error: 'There is no request waiting. Ask to join again.' });
+      // the approved join text is kept here until it works: a failed connection test can simply be tried again
+      if (!p.joinText) {
+        let st;
+        try { st = await call(p.hostUrl, '/api/v1/join/status', { requestId: p.requestId, secret: p.secret }); } catch (err) {
+          // a busy host or a short network problem is not the end: keep waiting
+          if (err.busy || /fetch failed|abort|timeout/i.test(String(err.message || err.name || ''))) return send(200, { ok: true, state: 'pending', code: p.code, name: p.name, retrying: true });
+          return send(400, { error: unreachable(err) });
+        }
+        if (st.state === 'pending') return send(200, { ok: true, state: 'pending', code: p.code, name: p.name });
+        if (st.state === 'denied') { this._pendingJoin = null; return send(200, { ok: true, state: 'denied' }); }
+        if (st.state !== 'approved' || !st.joinText) { this._pendingJoin = null; return send(200, { ok: true, state: 'expired' }); }
+        p.joinText = st.joinText;
+      }
+      // approved: save it like a pasted join text, tested first
+      const incoming = TeamConfig.parseJoinText(p.joinText);
+      // use the address this computer just reached the host on (the host may list another one it cannot reach)
+      try { if (new URL(incoming.url).origin !== new URL(p.hostUrl).origin) incoming.url = p.hostUrl; } catch (_) { incoming.url = p.hostUrl; }
+      const current = TeamConfig.readTeamFile(dir);
+      const merged = TeamConfig.mergeTeam(current.exists && current.data ? current.data : null, incoming);
+      const result = await TeamConfig.testTeam(merged.data, { timeoutMs: 8000 });
+      if (!result.agents || !result.agents.some(a => a.ok)) {
+        const firstError = (result.agents || []).map(a => a.error).find(Boolean);
+        return send(400, { state: result.state, approved: true, error: `The host approved, but the connection test failed: ${firstError || result.state}. Click Try again.` });
+      }
+      this._pendingJoin = null;
+      for (const a of result.agents) if (a.refused) delete merged.data.tokens[a.agent];
+      TeamConfig.writeTeamFile(dir, merged.data);
+      try { this.logger.log({ level: 'INFO', type: 'TEAM_JOINED', summary: `Joined ${result.host}'s team after approval` }); } catch (_) { /* logging never blocks */ }
+      this.broadcastDashboardEvent('TEAM_CHANGED', {});
+      // state "joined"; testState is the connection result (connected, project_replaced, a helper refused...)
+      return send(200, { ok: true, ...result, testState: result.state, state: 'joined' });
     } catch (err) {
       return send(err.statusCode || 400, { error: err.message });
     }
@@ -2703,6 +2887,14 @@ class EventBroker {
       req.on('error', reject);
     });
 
+    // ─── Ask to join (another computer, no key yet): rate limited, answered by the owner on this computer ───
+    // GET  /api/v1/join/info      this computer's name and AI helpers (so the other computer can pick)
+    // POST /api/v1/join/request   { computer, agents } -> { requestId, secret, code }
+    // POST /api/v1/join/status    { requestId, secret } -> pending | denied | approved (join text, once)
+    if (url.pathname === '/api/v1/join/info' || url.pathname === '/api/v1/join/request' || url.pathname === '/api/v1/join/status') {
+      return this._handleJoinAnonymous(req, res, url, readJsonBody);
+    }
+
     // Read-only data endpoints: a tunnelled/remote viewer must present the token.
     // A browser on this machine keeps working without it.
     if (req.method === 'GET' &&
@@ -2730,6 +2922,26 @@ class EventBroker {
         return res.end(JSON.stringify({ error: 'This can only be done in MailSocket on this computer.' }));
       }
       return this._handleZrok(req, res, readJsonBody);
+    }
+
+    // ─── Computers asking to join (owner answers): GET /api/join-requests, POST /api/join-requests/:id/approve|deny ───
+    if (url.pathname === '/api/join-requests' || url.pathname.startsWith('/api/join-requests/')) {
+      if (denyUnlessOwner()) return;
+      if (req.method !== 'GET' && (!this.isLocalBrowserRequest(req) || !req.headers.origin)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'This can only be done in MailSocket on this computer.' }));
+      }
+      return this._handleJoinRequests(req, res, url);
+    }
+
+    // ─── Ask a host to join (this computer): look up, ask, check. Owner, on this computer only ───
+    if (req.method === 'POST' && (url.pathname === '/api/team/lookup' || url.pathname === '/api/team/request' || url.pathname === '/api/team/request/check')) {
+      if (denyUnlessOwner()) return;
+      if (!this.isLocalBrowserRequest(req) || !req.headers.origin) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'This can only be done in MailSocket on this computer.' }));
+      }
+      return this._handleTeamRequest(req, res, url, readJsonBody);
     }
 
     // ─── Team (this computer joins another computer's team): owner, on this computer only ───
@@ -3242,6 +3454,8 @@ class EventBroker {
             lastError: this.lastError
           },
           zrok: this._publicZrokStatus(),
+          // the MailSocket version running here (shown at the bottom of the sidebar)
+          appVersion: this._appVersion(),
           // this computer's team (Phase 5): joined, host name and AI helpers; never the keys
           // joined only with a usable file (a damaged one means the AI helpers use this computer's own board)
           team: (({ joined, host, agents, fileProblem }) => ({ joined: joined && !fileProblem, host, agents, damaged: Boolean(fileProblem) }))(this._teamStatus()),

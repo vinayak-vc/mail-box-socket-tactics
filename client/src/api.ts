@@ -3,7 +3,7 @@
  * Real-time WebSocket connection manager and REST client for MailSocketTactics Control Center.
  */
 
-import { SystemSnapshot, Agent, Task, ActivityEvent, UsageSummary, ProgressData, BoardData, BoardTask, BoardComment, BoardEvidenceKind, ProjectsResponse, CreateProjectInput, CreateProjectResponse, AgentSetupResponse, ProjectInspection, AgentKey, AgentKeysResponse, AddComputerResponse, NewComputerKeyResponse, TeamStatus, TeamTestResult } from './types';
+import { SystemSnapshot, Agent, Task, ActivityEvent, UsageSummary, ProgressData, BoardData, BoardTask, BoardComment, BoardEvidenceKind, ProjectsResponse, CreateProjectInput, CreateProjectResponse, AgentSetupResponse, ProjectInspection, AgentKey, AgentKeysResponse, AddComputerResponse, NewComputerKeyResponse, TeamStatus, TeamTestResult, TeamLookupResult, TeamRequestCheck, JoinRequest } from './types';
 
 // Vite dev server: the page is on Vite's own port, so API calls go to the broker directly. The broker's HTTP port is
 // read by vite.config.ts from the live broker's runtime file (it moves off busy ports). The built dashboard is served
@@ -766,6 +766,32 @@ class ControlCenterClient {
   /** Leaves the team (deletes this computer's team settings; the key on the host is not revoked) */
   public async leaveTeam(): Promise<void> {
     await this.ownerCall('DELETE', '/api/team');
+  }
+  // ── Join by the host's address (no join text to copy). This computer's broker makes the network calls. ──
+  /** Looks up the host: its name and its AI helpers. Errors keep the server's plain words. */
+  public async teamLookup(hostUrl: string): Promise<TeamLookupResult> {
+    return this.ownerCall('POST', '/api/team/lookup', { hostUrl });
+  }
+  /** Asks the host to let this computer join. Answers with the code both computers show. */
+  public async teamRequest(hostUrl: string, computer: string, agents: string[], replace = false): Promise<TeamRequestCheck> {
+    return this.ownerCall('POST', '/api/team/request', { hostUrl, computer, agents, ...(replace ? { replace: true } : {}) });
+  }
+  /** Checks whether the host approved, said no, or the request ran out. 404 = no request waiting. */
+  public async teamRequestCheck(): Promise<TeamRequestCheck> {
+    return this.ownerCall('POST', '/api/team/request/check', {});
+  }
+  /** Host side: computers asking to join this one */
+  public async listJoinRequests(): Promise<JoinRequest[]> {
+    const data = await this.ownerCall('GET', '/api/join-requests');
+    return Array.isArray(data.requests) ? (data.requests as JoinRequest[]) : [];
+  }
+  /** Host side: lets the computer join (one key per AI helper). 409 = this computer has no address yet. */
+  public async approveJoinRequest(id: string): Promise<{ ok: true; keys: { id: string; agent: string }[] }> {
+    return this.ownerCall('POST', `/api/join-requests/${encodeURIComponent(id)}/approve`, {});
+  }
+  /** Host side: says no to the request */
+  public async denyJoinRequest(id: string): Promise<void> {
+    await this.ownerCall('POST', `/api/join-requests/${encodeURIComponent(id)}/deny`, {});
   }
   public async removeComputer(id: string): Promise<void> {
     await this.ownerCall('DELETE', `/api/agent-keys/${encodeURIComponent(id)}`);
